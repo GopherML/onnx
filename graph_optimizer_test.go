@@ -1,0 +1,833 @@
+package onnx
+
+import (
+	"context"
+	"errors"
+	"math"
+	"slices"
+	"testing"
+
+	"github.com/itsmontoya/onnx/internal/decode"
+	"github.com/itsmontoya/onnx/internal/graph"
+	"github.com/itsmontoya/onnx/internal/onnxpb"
+	"github.com/itsmontoya/onnx/internal/operators"
+	"google.golang.org/protobuf/proto"
+)
+
+func loadUnoptimizedModel(t *testing.T, data []byte, options Options) (out *Model) {
+	t.Helper()
+	var err error
+	if out, err = loadBytesUnoptimized(context.Background(), data, options); err != nil {
+		t.Fatal(err)
+	}
+
+	return out
+}
+
+func loadBytesUnoptimized(ctx context.Context, data []byte, options Options) (out *Model, err error) {
+	if options, err = validateLoad(ctx, options); err != nil {
+		return nil, operationError("load", err, "")
+	}
+
+	var (
+		wire     *onnxpb.ModelProto
+		source   *graph.Graph
+		compiled *operators.Plan
+		plan     *executionPlan
+	)
+
+	if wire, err = decode.ParseModel(ctx, data, options.Limits.wire()); err != nil {
+		return nil, operationError("load", err, "")
+	}
+
+	if source, err = graph.BuildWithResolver(ctx, wire, int64(len(data)), options.Limits.graph(), options.ExternalData); err != nil {
+		return nil, operationError("load", err, "")
+	}
+
+	if compiled, err = compileGraph(ctx, source, options.Limits.compilation()); err != nil {
+		return nil, operationError("load", err, "")
+	}
+
+	if plan, err = newExecutionPlanWithOptimize(ctx, compiled, options.Limits, options.Execution, false); err != nil {
+		return nil, operationError("load", err, "")
+	}
+
+	return newModel(plan), nil
+}
+
+// buildPyTorchStyleBlockGraph constructs a realistic PyTorch-exported opset-20
+// Transformer encoder block containing:
+//   - static shape-calculation subgraphs (Shape -> Gather -> Unsqueeze -> Concat -> Reshape)
+//   - constant weight Transpose nodes (nn.Linear [out, in] -> [in, out])
+//   - redundant Identity, identity-permutation Transpose, and no-op Reshape nodes.
+func buildPyTorchStyleBlockGraph(tb testing.TB, batch, seqLen, heads, headDim, ffn int64) (data []byte) {
+	tb.Helper()
+	hidden := heads * headDim
+	scaleVal := float32(1.0 / math.Sqrt(float64(headDim)))
+
+	ones := func(n int64) []float32 {
+		out := make([]float32, n)
+		for i := range out {
+			out[i] = 1
+		}
+
+		return out
+	}
+
+	zeros := func(n int64) []float32 {
+		return make([]float32, n)
+	}
+
+	floatInit := func(name string, dims []int64, values []float32) *onnxpb.TensorProto {
+		return &onnxpb.TensorProto{
+			Name:      proto.String(name),
+			DataType:  proto.Int32(1),
+			Dims:      dims,
+			FloatData: values,
+		}
+	}
+
+	int64Const := func(name string, dims []int64, values []int64) *onnxpb.NodeProto {
+		return &onnxpb.NodeProto{
+			Name:   proto.String("const_" + name),
+			OpType: proto.String("Constant"),
+			Output: []string{name},
+			Attribute: []*onnxpb.AttributeProto{
+				{
+					Name: proto.String("value"),
+					Type: onnxpb.AttributeProto_TENSOR.Enum(),
+					T: &onnxpb.TensorProto{
+						DataType:  proto.Int32(7),
+						Dims:      dims,
+						Int64Data: values,
+					},
+				},
+			},
+		}
+	}
+
+	permAttr := func(perm ...int64) []*onnxpb.AttributeProto {
+		return []*onnxpb.AttributeProto{
+			{
+				Name: proto.String("perm"),
+				Type: onnxpb.AttributeProto_INTS.Enum(),
+				Ints: perm,
+			},
+		}
+	}
+
+	axisAttr := func(axis int64) []*onnxpb.AttributeProto {
+		return []*onnxpb.AttributeProto{
+			{
+				Name: proto.String("axis"),
+				Type: onnxpb.AttributeProto_INT.Enum(),
+				I:    proto.Int64(axis),
+			},
+		}
+	}
+
+	initializers := []*onnxpb.TensorProto{
+		floatInit("ln1_scale", []int64{hidden}, ones(hidden)),
+		floatInit("ln1_bias", []int64{hidden}, zeros(hidden)),
+		floatInit("wq_raw", []int64{hidden, hidden}, deterministicFloats(int(hidden*hidden), 2101)),
+		floatInit("bq", []int64{hidden}, deterministicFloats(int(hidden), 2102)),
+		floatInit("wk_raw", []int64{hidden, hidden}, deterministicFloats(int(hidden*hidden), 2103)),
+		floatInit("bk", []int64{hidden}, deterministicFloats(int(hidden), 2104)),
+		floatInit("wv_raw", []int64{hidden, hidden}, deterministicFloats(int(hidden*hidden), 2105)),
+		floatInit("bv", []int64{hidden}, deterministicFloats(int(hidden), 2106)),
+		floatInit("wo_raw", []int64{hidden, hidden}, deterministicFloats(int(hidden*hidden), 2107)),
+		floatInit("bo", []int64{hidden}, deterministicFloats(int(hidden), 2108)),
+		floatInit("attn_scale", []int64{1}, []float32{scaleVal}),
+		floatInit("ln2_scale", []int64{hidden}, ones(hidden)),
+		floatInit("ln2_bias", []int64{hidden}, zeros(hidden)),
+		floatInit("w1_raw", []int64{ffn, hidden}, deterministicFloats(int(ffn*hidden), 2109)),
+		floatInit("b1", []int64{ffn}, deterministicFloats(int(ffn), 2110)),
+		floatInit("w2_raw", []int64{hidden, ffn}, deterministicFloats(int(hidden*ffn), 2111)),
+		floatInit("b2", []int64{hidden}, deterministicFloats(int(hidden), 2112)),
+	}
+
+	nodes := []*onnxpb.NodeProto{
+		// Pre-LN 1
+		{Name: proto.String("ln1"), OpType: proto.String("LayerNormalization"), Input: []string{"x", "ln1_scale", "ln1_bias"}, Output: []string{"ln1_out"}},
+		{Name: proto.String("ln1_id"), OpType: proto.String("Identity"), Input: []string{"ln1_out"}, Output: []string{"ln1_alias"}},
+
+		// PyTorch-style shape math from ln1_alias: Shape -> Gather -> Unsqueeze -> Concat
+		int64Const("idx_0", nil, []int64{0}),
+		int64Const("idx_1", nil, []int64{1}),
+		int64Const("axes_0", []int64{1}, []int64{0}),
+		int64Const("const_heads", []int64{1}, []int64{heads}),
+		int64Const("const_head_dim", []int64{1}, []int64{headDim}),
+		int64Const("const_hidden", []int64{1}, []int64{hidden}),
+		{Name: proto.String("shape_ln1"), OpType: proto.String("Shape"), Input: []string{"ln1_alias"}, Output: []string{"ln1_shape"}},
+		{Name: proto.String("gather_b"), OpType: proto.String("Gather"), Input: []string{"ln1_shape", "idx_0"}, Output: []string{"dim_b"}, Attribute: axisAttr(0)},
+		{Name: proto.String("unsq_b"), OpType: proto.String("Unsqueeze"), Input: []string{"dim_b", "axes_0"}, Output: []string{"b_1d"}},
+		{Name: proto.String("gather_s"), OpType: proto.String("Gather"), Input: []string{"ln1_shape", "idx_1"}, Output: []string{"dim_s"}, Attribute: axisAttr(0)},
+		{Name: proto.String("unsq_s"), OpType: proto.String("Unsqueeze"), Input: []string{"dim_s", "axes_0"}, Output: []string{"s_1d"}},
+		{Name: proto.String("concat_qkv_shape"), OpType: proto.String("Concat"), Input: []string{"b_1d", "s_1d", "const_heads", "const_head_dim"}, Output: []string{"qkv_shape"}, Attribute: axisAttr(0)},
+		{Name: proto.String("concat_merge_shape"), OpType: proto.String("Concat"), Input: []string{"b_1d", "s_1d", "const_hidden"}, Output: []string{"merge_shape"}, Attribute: axisAttr(0)},
+
+		// Constant weight Transpose (PyTorch nn.Linear pattern) + Identity
+		{Name: proto.String("wq_id"), OpType: proto.String("Identity"), Input: []string{"wq_raw"}, Output: []string{"wq_alias"}},
+		{Name: proto.String("wq_t"), OpType: proto.String("Transpose"), Input: []string{"wq_alias"}, Output: []string{"wq"}, Attribute: permAttr(1, 0)},
+		{Name: proto.String("wk_t"), OpType: proto.String("Transpose"), Input: []string{"wk_raw"}, Output: []string{"wk"}, Attribute: permAttr(1, 0)},
+		{Name: proto.String("wv_t"), OpType: proto.String("Transpose"), Input: []string{"wv_raw"}, Output: []string{"wv"}, Attribute: permAttr(1, 0)},
+		{Name: proto.String("wo_t"), OpType: proto.String("Transpose"), Input: []string{"wo_raw"}, Output: []string{"wo"}, Attribute: permAttr(1, 0)},
+		{Name: proto.String("w1_t"), OpType: proto.String("Transpose"), Input: []string{"w1_raw"}, Output: []string{"w1"}, Attribute: permAttr(1, 0)},
+		{Name: proto.String("w2_t"), OpType: proto.String("Transpose"), Input: []string{"w2_raw"}, Output: []string{"w2"}, Attribute: permAttr(1, 0)},
+
+		// Q, K, V projections
+		{Name: proto.String("q_mm"), OpType: proto.String("MatMul"), Input: []string{"ln1_alias", "wq"}, Output: []string{"q_lin"}},
+		{Name: proto.String("q_add"), OpType: proto.String("Add"), Input: []string{"q_lin", "bq"}, Output: []string{"q_proj"}},
+		{Name: proto.String("q_reshape"), OpType: proto.String("Reshape"), Input: []string{"q_proj", "qkv_shape"}, Output: []string{"q_4d"}},
+		{Name: proto.String("q_noop_t"), OpType: proto.String("Transpose"), Input: []string{"q_4d"}, Output: []string{"q_4d_noop"}, Attribute: permAttr(0, 1, 2, 3)},
+		{Name: proto.String("q_perm"), OpType: proto.String("Transpose"), Input: []string{"q_4d_noop"}, Output: []string{"q"}, Attribute: permAttr(0, 2, 1, 3)},
+
+		{Name: proto.String("k_mm"), OpType: proto.String("MatMul"), Input: []string{"ln1_alias", "wk"}, Output: []string{"k_lin"}},
+		{Name: proto.String("k_add"), OpType: proto.String("Add"), Input: []string{"k_lin", "bk"}, Output: []string{"k_proj"}},
+		{Name: proto.String("k_reshape"), OpType: proto.String("Reshape"), Input: []string{"k_proj", "qkv_shape"}, Output: []string{"k_4d"}},
+		{Name: proto.String("k_perm"), OpType: proto.String("Transpose"), Input: []string{"k_4d"}, Output: []string{"k_t"}, Attribute: permAttr(0, 2, 3, 1)},
+
+		{Name: proto.String("v_mm"), OpType: proto.String("MatMul"), Input: []string{"ln1_alias", "wv"}, Output: []string{"v_lin"}},
+		{Name: proto.String("v_add"), OpType: proto.String("Add"), Input: []string{"v_lin", "bv"}, Output: []string{"v_proj"}},
+		{Name: proto.String("v_reshape"), OpType: proto.String("Reshape"), Input: []string{"v_proj", "qkv_shape"}, Output: []string{"v_4d"}},
+		{Name: proto.String("v_perm"), OpType: proto.String("Transpose"), Input: []string{"v_4d"}, Output: []string{"v"}, Attribute: permAttr(0, 2, 1, 3)},
+
+		// Attention
+		{Name: proto.String("attn_scores"), OpType: proto.String("MatMul"), Input: []string{"q", "k_t"}, Output: []string{"scores"}},
+		{Name: proto.String("attn_scale_mul"), OpType: proto.String("Mul"), Input: []string{"scores", "attn_scale"}, Output: []string{"scaled_scores"}},
+		{Name: proto.String("attn_softmax"), OpType: proto.String("Softmax"), Input: []string{"scaled_scores"}, Output: []string{"attn_probs"}, Attribute: axisAttr(-1)},
+		{Name: proto.String("attn_ctx"), OpType: proto.String("MatMul"), Input: []string{"attn_probs", "v"}, Output: []string{"ctx_4d"}},
+		{Name: proto.String("ctx_perm"), OpType: proto.String("Transpose"), Input: []string{"ctx_4d"}, Output: []string{"ctx_perm_out"}, Attribute: permAttr(0, 2, 1, 3)},
+		{Name: proto.String("ctx_merge"), OpType: proto.String("Reshape"), Input: []string{"ctx_perm_out", "merge_shape"}, Output: []string{"ctx_merged"}},
+
+		// Output projection + residual 1
+		{Name: proto.String("o_mm"), OpType: proto.String("MatMul"), Input: []string{"ctx_merged", "wo"}, Output: []string{"o_lin"}},
+		{Name: proto.String("o_add"), OpType: proto.String("Add"), Input: []string{"o_lin", "bo"}, Output: []string{"o_proj"}},
+		{Name: proto.String("res1"), OpType: proto.String("Add"), Input: []string{"x", "o_proj"}, Output: []string{"res1_out"}},
+
+		// Pre-LN 2 + GELU FFN + residual 2 + no-op Reshape
+		{Name: proto.String("ln2"), OpType: proto.String("LayerNormalization"), Input: []string{"res1_out", "ln2_scale", "ln2_bias"}, Output: []string{"ln2_out"}},
+		{Name: proto.String("ffn_mm1"), OpType: proto.String("MatMul"), Input: []string{"ln2_out", "w1"}, Output: []string{"ffn_lin1"}},
+		{Name: proto.String("ffn_add1"), OpType: proto.String("Add"), Input: []string{"ffn_lin1", "b1"}, Output: []string{"ffn_pre"}},
+		{Name: proto.String("ffn_gelu"), OpType: proto.String("Gelu"), Input: []string{"ffn_pre"}, Output: []string{"ffn_act"}},
+		{Name: proto.String("ffn_mm2"), OpType: proto.String("MatMul"), Input: []string{"ffn_act", "w2"}, Output: []string{"ffn_lin2"}},
+		{Name: proto.String("ffn_add2"), OpType: proto.String("Add"), Input: []string{"ffn_lin2", "b2"}, Output: []string{"ffn_out"}},
+		{Name: proto.String("res2"), OpType: proto.String("Add"), Input: []string{"res1_out", "ffn_out"}, Output: []string{"res2_out"}},
+		{Name: proto.String("res2_noop_reshape"), OpType: proto.String("Reshape"), Input: []string{"res2_out", "merge_shape"}, Output: []string{"y"}},
+	}
+
+	makeTensorInfo := func(name string, dims []int64) *onnxpb.ValueInfoProto {
+		shapeDims := make([]*onnxpb.TensorShapeProto_Dimension, len(dims))
+		for i, d := range dims {
+			shapeDims[i] = &onnxpb.TensorShapeProto_Dimension{
+				Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: d},
+			}
+		}
+
+		return &onnxpb.ValueInfoProto{
+			Name: proto.String(name),
+			Type: &onnxpb.TypeProto{
+				Value: &onnxpb.TypeProto_TensorType{
+					TensorType: &onnxpb.TypeProto_Tensor{
+						ElemType: proto.Int32(1),
+						Shape:    &onnxpb.TensorShapeProto{Dim: shapeDims},
+					},
+				},
+			},
+		}
+	}
+
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(20)}},
+		Graph: &onnxpb.GraphProto{
+			Name:        proto.String("pytorch_style_block"),
+			Input:       []*onnxpb.ValueInfoProto{makeTensorInfo("x", []int64{batch, seqLen, hidden})},
+			Output:      []*onnxpb.ValueInfoProto{makeTensorInfo("y", []int64{batch, seqLen, hidden})},
+			Initializer: initializers,
+			Node:        nodes,
+		},
+	}
+
+	var err error
+	if data, err = proto.Marshal(wire); err != nil {
+		tb.Fatal(err)
+	}
+
+	return data
+}
+
+func TestGraphOptimizerStaticShapeMathSubgraph(t *testing.T) {
+	const (
+		batch   int64 = 2
+		seqLen  int64 = 8
+		heads   int64 = 4
+		headDim int64 = 16
+		ffn     int64 = 128
+	)
+
+	data := buildPyTorchStyleBlockGraph(t, batch, seqLen, heads, headDim, ffn)
+	hidden := heads * headDim
+	x := floatTensor(t, []int64{batch, seqLen, hidden}, deterministicFloats(int(batch*seqLen*hidden), 1301))
+	inputs := map[string]*Tensor{"x": x}
+
+	optModel := loadedModel(t, data, Options{Limits: largeModelLimits()})
+	unoptModel := loadUnoptimizedModel(t, data, Options{Limits: largeModelLimits()})
+
+	if len(optModel.plan.steps) >= len(unoptModel.plan.steps) {
+		t.Fatalf("expected step count reduction, got opt=%d unopt=%d", len(optModel.plan.steps), len(unoptModel.plan.steps))
+	}
+
+	// Verify all static Shape/Gather/Unsqueeze/Concat int64 shape-math ops were folded away.
+	for _, step := range optModel.plan.steps {
+		switch step.Operator {
+		case "Shape", "Gather", "Unsqueeze", "Concat":
+			t.Fatalf("expected %s (%s) to be folded away at load time", step.Operator, step.Name)
+		}
+	}
+
+	// Verify bit-for-bit IEEE-754 float32 parity on CPU against unoptimized plan.
+	optOut, err := modelSession(t, optModel).Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unoptOut, err := modelSession(t, unoptModel).Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertExactFloat32Bits(t, optOut[0].Tensor, unoptOut[0].Tensor)
+
+	if !metalAvailable() {
+		return
+	}
+
+	// Verify Metal 100% residency (HostFallbackOps==0, ScopeSubmits==1) and parity across FP32/FP16/BF16.
+	precisions := []struct {
+		prec WeightPrecision
+		atol float64
+		rtol float64
+	}{
+		{WeightFloat32, 5e-6, 5e-6},
+		{WeightFloat16, 3e-3, 3e-3},
+		{WeightBFloat16, 2e-2, 2e-2},
+	}
+
+	for _, tc := range precisions {
+		t.Run("Metal_"+tc.prec.String(), func(t *testing.T) {
+			gpuModel := loadedModel(t, data, Options{
+				Limits: largeModelLimits(),
+				Execution: ExecutionOptions{
+					Device:          DeviceMetal,
+					WeightPrecision: tc.prec,
+				},
+			})
+			sess := modelSession(t, gpuModel)
+			gpuOut, gpuErr := sess.Run(context.Background(), inputs, RunOptions{})
+			if gpuErr != nil {
+				t.Fatal(gpuErr)
+			}
+
+			ms := gpuModel.GPUStats()
+			ss, statsErr := sess.GPUStats()
+			if statsErr != nil {
+				t.Fatal(statsErr)
+			}
+
+			if ss.HostFallbackOps != 0 || ss.ScopeSubmits != 1 || ss.HostDownloads != 1 {
+				t.Fatalf("expected 100%% GPU-resident 1-Scope execution, got %+v", ss)
+			}
+
+			if tc.prec != WeightFloat32 && ms.ReducedPrecisionTensors != 10 {
+				t.Fatalf("expected all 10 eligible weights (4 LN + 6 folded transposed MatMul weights) in %s, got %d", tc.prec, ms.ReducedPrecisionTensors)
+			}
+
+			compareOutputsAgainstCPU(t, unoptOut, gpuOut, tc.atol, tc.rtol)
+		})
+	}
+}
+
+func TestGraphOptimizerShapeStartEndAndDynamic(t *testing.T) {
+	makeShapeWire := func(dims []*onnxpb.TensorShapeProto_Dimension, start, end *int64) *onnxpb.ModelProto {
+		attrs := []*onnxpb.AttributeProto{}
+		if start != nil {
+			attrs = append(attrs, &onnxpb.AttributeProto{Name: proto.String("start"), Type: onnxpb.AttributeProto_INT.Enum(), I: start})
+		}
+
+		if end != nil {
+			attrs = append(attrs, &onnxpb.AttributeProto{Name: proto.String("end"), Type: onnxpb.AttributeProto_INT.Enum(), I: end})
+		}
+
+		return &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("shape_slice"),
+				Input: []*onnxpb.ValueInfoProto{
+					{
+						Name: proto.String("x"),
+						Type: &onnxpb.TypeProto{
+							Value: &onnxpb.TypeProto_TensorType{
+								TensorType: &onnxpb.TypeProto_Tensor{
+									ElemType: proto.Int32(1),
+									Shape:    &onnxpb.TensorShapeProto{Dim: dims},
+								},
+							},
+						},
+					},
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					{
+						Name: proto.String("y"),
+						Type: &onnxpb.TypeProto{
+							Value: &onnxpb.TypeProto_TensorType{
+								TensorType: &onnxpb.TypeProto_Tensor{
+									ElemType: proto.Int32(7),
+								},
+							},
+						},
+					},
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("shape"), OpType: proto.String("Shape"), Input: []string{"x"}, Output: []string{"y"}, Attribute: attrs},
+				},
+			},
+		}
+	}
+
+	fixedDims := []*onnxpb.TensorShapeProto_Dimension{
+		{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 2}},
+		{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 3}},
+		{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 4}},
+		{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 5}},
+	}
+
+	t.Run("static_start_end_folded", func(t *testing.T) {
+		wire := makeShapeWire(fixedDims, proto.Int64(1), proto.Int64(-1))
+		data := modelBytes(t, wire)
+		model := loadedModel(t, data, Options{})
+		if len(model.plan.steps) != 1 || model.plan.steps[0].Operator != "Constant" {
+			t.Fatalf("expected Shape(start=1, end=-1) to fold to Constant, got %+v", model.plan.steps)
+		}
+
+		x := floatTensor(t, []int64{2, 3, 4, 5}, make([]float32, 120))
+		out, err := modelSession(t, model).Run(context.Background(), map[string]*Tensor{"x": x}, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := out[0].Tensor.Int64Values()
+		if err != nil || !slices.Equal(got, []int64{3, 4}) {
+			t.Fatalf("got %v, %v; want [3 4]", got, err)
+		}
+	})
+
+	t.Run("symbolic_shape_stays_dynamic", func(t *testing.T) {
+		symDims := []*onnxpb.TensorShapeProto_Dimension{
+			{Value: &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "B"}},
+			{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 3}},
+		}
+		wire := makeShapeWire(symDims, nil, nil)
+		data := modelBytes(t, wire)
+		model := loadedModel(t, data, Options{})
+		if len(model.plan.steps) != 1 || model.plan.steps[0].Operator != "Shape" {
+			t.Fatalf("expected symbolic Shape to stay unfolded, got %+v", model.plan.steps)
+		}
+
+		sess := modelSession(t, model)
+		for _, batch := range []int64{2, 5} {
+			x := floatTensor(t, []int64{batch, 3}, make([]float32, batch*3))
+			out, err := sess.Run(context.Background(), map[string]*Tensor{"x": x}, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := out[0].Tensor.Int64Values()
+			if err != nil || !slices.Equal(got, []int64{batch, 3}) {
+				t.Fatalf("got %v, %v; want [%d 3]", got, err, batch)
+			}
+		}
+	})
+}
+
+func TestGraphOptimizerConstantWeightTransposePrecision(t *testing.T) {
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+		Graph: &onnxpb.GraphProto{
+			Name: proto.String("const_weight_transpose"),
+			Input: []*onnxpb.ValueInfoProto{
+				{
+					Name: proto.String("x"),
+					Type: &onnxpb.TypeProto{
+						Value: &onnxpb.TypeProto_TensorType{
+							TensorType: &onnxpb.TypeProto_Tensor{
+								ElemType: proto.Int32(1),
+								Shape: &onnxpb.TensorShapeProto{
+									Dim: []*onnxpb.TensorShapeProto_Dimension{
+										{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 2}},
+										{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 4}},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			Output: []*onnxpb.ValueInfoProto{
+				{
+					Name: proto.String("y"),
+					Type: &onnxpb.TypeProto{
+						Value: &onnxpb.TypeProto_TensorType{
+							TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(1)},
+						},
+					},
+				},
+			},
+			Initializer: []*onnxpb.TensorProto{
+				{
+					Name:      proto.String("w_raw"),
+					DataType:  proto.Int32(1),
+					Dims:      []int64{6, 4},
+					FloatData: deterministicFloats(24, 99),
+				},
+			},
+			Node: []*onnxpb.NodeProto{
+				{
+					Name:   proto.String("t_w"),
+					OpType: proto.String("Transpose"),
+					Input:  []string{"w_raw"},
+					Output: []string{"w_t"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1, 0}},
+					},
+				},
+				{
+					Name:   proto.String("mm"),
+					OpType: proto.String("MatMul"),
+					Input:  []string{"x", "w_t"},
+					Output: []string{"y"},
+				},
+			},
+		},
+	}
+
+	data := modelBytes(t, wire)
+	x := floatTensor(t, []int64{2, 4}, deterministicFloats(8, 77))
+	inputs := map[string]*Tensor{"x": x}
+
+	optModel := loadedModel(t, data, Options{})
+	unoptModel := loadUnoptimizedModel(t, data, Options{})
+
+	if len(optModel.plan.steps) != 2 || optModel.plan.steps[0].Operator != "Constant" || optModel.plan.steps[1].Operator != "MatMul" {
+		t.Fatalf("expected [Constant, MatMul], got %+v", optModel.plan.steps)
+	}
+
+	if optModel.plan.values[optModel.plan.indices["w_raw"]].Default != nil {
+		t.Fatal("dead untransposed initializer was not released")
+	}
+
+	optOut, err := modelSession(t, optModel).Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unoptOut, err := modelSession(t, unoptModel).Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertExactFloat32Bits(t, optOut[0].Tensor, unoptOut[0].Tensor)
+
+	if !metalAvailable() {
+		return
+	}
+
+	for _, prec := range []WeightPrecision{WeightFloat16, WeightBFloat16} {
+		t.Run(prec.String(), func(t *testing.T) {
+			gpuModel := loadedModel(t, data, Options{
+				Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: prec},
+			})
+			sess := modelSession(t, gpuModel)
+			gpuOut, runErr := sess.Run(context.Background(), inputs, RunOptions{})
+			if runErr != nil {
+				t.Fatal(runErr)
+			}
+
+			ms := gpuModel.GPUStats()
+			ss, statsErr := sess.GPUStats()
+			if statsErr != nil {
+				t.Fatal(statsErr)
+			}
+
+			if ms.WeightTensors != 1 || ms.ReducedPrecisionTensors != 1 {
+				t.Fatalf("expected 1 folded reduced-precision weight, got %+v", ms)
+			}
+
+			if ss.DeviceOps != 1 || ss.HostFallbackOps != 0 || ss.ScopeSubmits != 1 {
+				t.Fatalf("expected single GPU MatMul dispatch, got %+v", ss)
+			}
+
+			compareOutputsAgainstCPU(t, unoptOut, gpuOut, 2e-2, 2e-2)
+		})
+	}
+}
+
+func TestGraphOptimizerNoopEliminationAndContracts(t *testing.T) {
+	t.Run("aliased_outputs_remain_independent", func(t *testing.T) {
+		wire := modelWire(t, "profile/identity")
+		wire.Graph.Input[0].Type.GetTensorType().Shape.Dim[0].Value = &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 1}
+		wire.Graph.Output[0].Type.GetTensorType().Shape.Dim[0].Value = &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 1}
+		wire.Graph.Node = []*onnxpb.NodeProto{
+			{Name: proto.String("id_mid"), OpType: proto.String("Identity"), Input: []string{"x"}, Output: []string{"mid"}},
+			{Name: proto.String("t_noop"), OpType: proto.String("Transpose"), Input: []string{"mid"}, Output: []string{"t_out"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{0, 1}}}},
+			{Name: proto.String("r_noop"), OpType: proto.String("Reshape"), Input: []string{"t_out", "same_shape"}, Output: []string{"r_out"}},
+			{Name: proto.String("out1"), OpType: proto.String("Identity"), Input: []string{"r_out"}, Output: []string{"y"}},
+			{Name: proto.String("out2"), OpType: proto.String("Identity"), Input: []string{"r_out"}, Output: []string{"y2"}},
+		}
+		wire.Graph.Initializer = []*onnxpb.TensorProto{
+			{Name: proto.String("same_shape"), DataType: proto.Int32(7), Dims: []int64{2}, Int64Data: []int64{1, 2}},
+		}
+		out2 := proto.Clone(wire.Graph.Output[0]).(*onnxpb.ValueInfoProto)
+		out2.Name = proto.String("y2")
+		wire.Graph.Output = append(wire.Graph.Output, out2)
+
+		model := loadedModel(t, modelBytes(t, wire), Options{})
+		if len(model.plan.steps) != 2 {
+			t.Fatalf("expected only the 2 graph-output Identity steps, got %d: %+v", len(model.plan.steps), model.plan.steps)
+		}
+
+		x := floatTensor(t, []int64{1, 2}, []float32{3.5, -2.25})
+		outputs, err := modelSession(t, model).Run(context.Background(), map[string]*Tensor{"x": x}, RunOptions{})
+		if err != nil || len(outputs) != 2 {
+			t.Fatalf("outputs: %v, %v", outputs, err)
+		}
+
+		if outputs[0].Tensor.value == outputs[1].Tensor.value || outputs[0].Tensor.value == x.value || outputs[1].Tensor.value == x.value {
+			t.Fatal("aliased graph outputs must own independent tensor copies")
+		}
+
+		assertFloats(t, outputs[0].Tensor, []int64{1, 2}, []float32{3.5, -2.25})
+		assertFloats(t, outputs[1].Tensor, []int64{1, 2}, []float32{3.5, -2.25})
+	})
+
+	t.Run("unconsumed_invalid_node_preserves_runtime_error", func(t *testing.T) {
+		wire := modelWire(t, "m2/models/reshape_zero_infer_float32")
+		// Add a second valid output while keeping the Reshape unconsumed and fed an invalid runtime shape.
+		wire.Graph.Node = append(wire.Graph.Node, &onnxpb.NodeProto{
+			Name: proto.String("id_out"), OpType: proto.String("Identity"), Input: []string{"x"}, Output: []string{"out_x"},
+		})
+		wire.Graph.Output = []*onnxpb.ValueInfoProto{
+			{
+				Name: proto.String("out_x"),
+				Type: &onnxpb.TypeProto{
+					Value: &onnxpb.TypeProto_TensorType{
+						TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(1)},
+					},
+				},
+			},
+		}
+
+		model := loadedModel(t, modelBytes(t, wire), Options{})
+		sess := modelSession(t, model)
+		inputs := map[string]*Tensor{
+			"x":     floatTensor(t, []int64{2, 3, 4}, make([]float32, 24)),
+			"shape": intTensor(t, []int64{2}, []int64{-1, -1}),
+		}
+		if outputs, err := sess.Run(context.Background(), inputs, RunOptions{}); outputs != nil || !errors.Is(err, ErrInvalidModel) {
+			t.Fatalf("expected runtime error from unconsumed invalid Reshape, got %v, %v", outputs, err)
+		}
+	})
+}
+
+func TestGraphOptimizerLoadBudgetGuardAndCancellation(t *testing.T) {
+	// Build a constant MatMul [32, 32] x [32, 32] -> [32, 32] (4096 bytes).
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+		Graph: &onnxpb.GraphProto{
+			Name: proto.String("budget_fold"),
+			Output: []*onnxpb.ValueInfoProto{
+				{
+					Name: proto.String("y"),
+					Type: &onnxpb.TypeProto{
+						Value: &onnxpb.TypeProto_TensorType{
+							TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(1)},
+						},
+					},
+				},
+			},
+			Initializer: []*onnxpb.TensorProto{
+				{Name: proto.String("a"), DataType: proto.Int32(1), Dims: []int64{32, 32}, FloatData: deterministicFloats(1024, 1)},
+				{Name: proto.String("b"), DataType: proto.Int32(1), Dims: []int64{32, 32}, FloatData: deterministicFloats(1024, 2)},
+			},
+			Node: []*onnxpb.NodeProto{
+				{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"a", "b"}, Output: []string{"y"}},
+			},
+		},
+	}
+
+	data := modelBytes(t, wire)
+	unopt := loadUnoptimizedModel(t, data, Options{})
+	folded := loadedModel(t, data, Options{})
+	if len(folded.plan.steps) != 1 || folded.plan.steps[0].Operator != "Constant" {
+		t.Fatalf("expected constant MatMul to fold under default budget, got %+v", folded.plan.steps)
+	}
+
+	// Set MaxLoadBytes to allow loading the unoptimized plan, but NOT the extra 4096B folded constant.
+	tightLimit := unopt.plan.loadBytes + 512
+	skipped := loadedModel(t, data, Options{Limits: Limits{MaxLoadBytes: tightLimit}})
+	if len(skipped.plan.steps) != 1 || skipped.plan.steps[0].Operator != "MatMul" {
+		t.Fatalf("expected oversized fold to be skipped gracefully under MaxLoadBytes=%d, got %+v", tightLimit, skipped.plan.steps)
+	}
+
+	foldedOut, err := modelSession(t, folded).Run(context.Background(), nil, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	skippedOut, err := modelSession(t, skipped).Run(context.Background(), nil, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertExactFloat32Bits(t, foldedOut[0].Tensor, skippedOut[0].Tensor)
+
+	// Cancelled context fails Load cleanly.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if model, loadErr := LoadBytes(ctx, data, Options{}); model != nil || !errors.Is(loadErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v, %v", model, loadErr)
+	}
+}
+
+func TestGraphOptimizerPureOpsBitExact(t *testing.T) {
+	// Exercise a chain of pure ops: Add -> Relu -> Sigmoid -> Tanh -> Gelu -> Softmax -> Flatten -> Unsqueeze -> Squeeze -> Concat.
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(20)}},
+		Graph: &onnxpb.GraphProto{
+			Name: proto.String("pure_ops_fold"),
+			Output: []*onnxpb.ValueInfoProto{
+				{
+					Name: proto.String("y"),
+					Type: &onnxpb.TypeProto{
+						Value: &onnxpb.TypeProto_TensorType{
+							TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(1)},
+						},
+					},
+				},
+			},
+			Initializer: []*onnxpb.TensorProto{
+				{Name: proto.String("a"), DataType: proto.Int32(1), Dims: []int64{2, 4}, FloatData: []float32{-1.5, -0.25, 0, 0.5, 1.0, 2.0, -3.0, 0.75}},
+				{Name: proto.String("b"), DataType: proto.Int32(1), Dims: []int64{2, 4}, FloatData: []float32{0.5, 0.5, 0.5, 0.5, -0.5, 0.25, 4.0, -0.25}},
+				{Name: proto.String("axes0"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{0}},
+			},
+			Node: []*onnxpb.NodeProto{
+				{Name: proto.String("n0"), OpType: proto.String("Add"), Input: []string{"a", "b"}, Output: []string{"v0"}},
+				{Name: proto.String("n1"), OpType: proto.String("Sub"), Input: []string{"v0", "b"}, Output: []string{"v1"}},
+				{Name: proto.String("n2"), OpType: proto.String("Mul"), Input: []string{"v1", "a"}, Output: []string{"v2"}},
+				{Name: proto.String("n3"), OpType: proto.String("Div"), Input: []string{"v2", "b"}, Output: []string{"v3"}},
+				{Name: proto.String("n4"), OpType: proto.String("Relu"), Input: []string{"v3"}, Output: []string{"v4"}},
+				{Name: proto.String("n5"), OpType: proto.String("Sigmoid"), Input: []string{"v4"}, Output: []string{"v5"}},
+				{Name: proto.String("n6"), OpType: proto.String("Tanh"), Input: []string{"v5"}, Output: []string{"v6"}},
+				{Name: proto.String("n7"), OpType: proto.String("Gelu"), Input: []string{"v6"}, Output: []string{"v7"}},
+				{Name: proto.String("n8"), OpType: proto.String("Softmax"), Input: []string{"v7"}, Output: []string{"v8"}},
+				{Name: proto.String("n9"), OpType: proto.String("Flatten"), Input: []string{"v8"}, Output: []string{"v9"}},
+				{Name: proto.String("n10"), OpType: proto.String("Unsqueeze"), Input: []string{"v9", "axes0"}, Output: []string{"v10"}},
+				{Name: proto.String("n11"), OpType: proto.String("Squeeze"), Input: []string{"v10", "axes0"}, Output: []string{"v11"}},
+				{Name: proto.String("n12"), OpType: proto.String("Concat"), Input: []string{"v11", "v9"}, Output: []string{"y"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(0)}}},
+			},
+		},
+	}
+
+	data := modelBytes(t, wire)
+	opt := loadedModel(t, data, Options{})
+	unopt := loadUnoptimizedModel(t, data, Options{})
+
+	if len(opt.plan.steps) != 1 || opt.plan.steps[0].Operator != "Constant" {
+		t.Fatalf("expected entire pure chain to fold into 1 Constant, got %d steps: %+v", len(opt.plan.steps), opt.plan.steps)
+	}
+
+	optOut, err := modelSession(t, opt).Run(context.Background(), nil, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unoptOut, err := modelSession(t, unopt).Run(context.Background(), nil, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertExactFloat32Bits(t, optOut[0].Tensor, unoptOut[0].Tensor)
+}
+
+func assertExactFloat32Bits(t *testing.T, got, want *Tensor) {
+	t.Helper()
+	if !slices.Equal(got.Shape(), want.Shape()) {
+		t.Fatalf("shape mismatch: got %v, want %v", got.Shape(), want.Shape())
+	}
+
+	gv, err := got.Float32Values()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wv, err := want.Float32Values()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i := range wv {
+		if math.Float32bits(gv[i]) != math.Float32bits(wv[i]) {
+			t.Fatalf("index %d bit mismatch: got %g (0x%08x), want %g (0x%08x)", i, gv[i], math.Float32bits(gv[i]), wv[i], math.Float32bits(wv[i]))
+		}
+	}
+}
+
+func TestPyTorchStyleBlockResidencyLog(t *testing.T) {
+	if !metalAvailable() {
+		t.Skip("Metal device unavailable")
+	}
+
+	const (
+		batch   int64 = 1
+		seqLen  int64 = 16
+		heads   int64 = 8
+		headDim int64 = 64
+		ffn     int64 = 2048
+	)
+
+	graphBytes := buildPyTorchStyleBlockGraph(t, batch, seqLen, heads, headDim, ffn)
+	hidden := heads * headDim
+	x, err := NewFloat32([]int64{batch, seqLen, hidden}, deterministicFloats(int(batch*seqLen*hidden), 1301))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inputs := map[string]*Tensor{"x": x}
+	for _, prec := range []WeightPrecision{WeightFloat32, WeightFloat16, WeightBFloat16} {
+		model := loadedModel(t, graphBytes, Options{
+			Limits: largeModelLimits(),
+			Execution: ExecutionOptions{
+				Device:          DeviceMetal,
+				WeightPrecision: prec,
+			},
+		})
+		sess := modelSession(t, model)
+		if _, err = sess.Run(context.Background(), inputs, RunOptions{}); err != nil {
+			t.Fatal(err)
+		}
+
+		ms := model.GPUStats()
+		ss, err := sess.GPUStats()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		t.Logf("PyTorchStyleBlock (%s): steps=%d DeviceOps=%d HostFallbackOps=%d ScopeSubmits=%d HostDownloads=%d ActivationBuffers=%d ActivationBytes=%d WeightTensors=%d WeightBytes=%d ReducedPrec=%d",
+			prec, len(model.plan.steps), ss.DeviceOps, ss.HostFallbackOps, ss.ScopeSubmits, ss.HostDownloads,
+			ss.ActivationBuffers, ss.ActivationBytes, ms.WeightTensors, ms.WeightBytes, ms.ReducedPrecisionTensors)
+	}
+}

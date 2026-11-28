@@ -314,3 +314,50 @@ Medians of 5 runs (`-benchtime=5x -count=5`, `GOWORK=off`, `hidden=512, heads=8,
 - Added `TestGeluAttributeValidation` and `TestGeluCPUReference` (`numerical_call_test.go`).
 - Added `TestMetalGeluParity` and `TestMetalGeluTransformerBlockParity` (`metal_execution_test.go`), plus `GeluTransformerBlock_B1_S16`, `GeluTransformerBlock_B4_S32`, and `GeluTanhTransformerBlock_B4_S32` benchmarks (`metal_benchmark_test.go`).
 - All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-07/run1/test-matrix.log`).
+
+## 11. `ONNX-08` Update: ORT Level 1 Load-Time Graph Optimizations (Constant Folding & Redundant/Dead Node Elimination)
+
+**Task:** `ONNX-08` (`github.com/itsmontoya/onnx`, branch `gpu-onnx-08`)  
+**Raw artifacts:** `.benchmarks/gpu-onnx-08/run1/` (gitignored: `before-cpu-neon.txt`, `before-metal.txt`, `after-cpu-neon.txt`, `after-metal.txt`, `before-residency.txt`, `after-residency.txt`, `test-matrix.log`)
+
+### Design Summary (`graph_optimizer.go`, `execution_plan.go`, `evaluation.go`, `value_lifetimes.go`, `internal/graph/constant.go`)
+
+- **Budget-bounded load-time constant folding (`graphOptimizer`):** Runs at `Load*` time inside `newExecutionPlan` before `prepareCalls`, `newValueLifetimes`, `destinationBudget`, and `newMetalPlan`, benefiting both `DeviceCPU` and `DeviceMetal` with zero public API changes. Evaluates pure constant-input operators (`Add`, `Sub`, `Mul`, `Div`, `Relu`, `Sigmoid`, `Tanh`, `Softmax`, `Gelu`, `Transpose`, `Reshape`, `Flatten`, `Squeeze`, `Unsqueeze`, `Gather`, `Concat`, `MatMul`, `Gemm`, plus `Shape` on statically fixed concrete shapes with opset 15+/17/20 `start`/`end` support) to a topological fixed point using `onnx`'s own reference evaluator. Checks `ctx.Err()`, respects `Limits.MaxLoadBytes` / `MaxTensorBytes` / `MaxWorkspaceBytes` (gracefully skipping oversized folds without failing `Load`), and never swallows runtime errors (failing candidates stay unfolded).
+- **Redundant & dead node elimination:** Bypasses intermediate `Identity`, identity-permutation `Transpose`, and statically identical no-op `Reshape` (validated under schema-13/14 `allowzero` rules) while preserving graph-output naming, independent output-copy contracts, and original ONNX `step.Index` diagnostics. Prunes dead `Constant` steps and releases dead non-input initializers made unreferenced by folding/bypass while never pruning potentially failing unconsumed dynamic nodes.
+- **Metal weight-precision unlock:** Folded `Constant` steps are picked up automatically by `metalPlan.uploadConstants` and `classifyStepInputs`, so folded constant weight `Transpose` tensors (PyTorch `nn.Linear` pattern) are uploaded once directly in `WeightPrecision` (`Float16` / `BFloat16`) instead of executing per-run FP32 GPU `Transpose` dispatches.
+
+### Residency & Dispatch Reduction (`PyTorchStyleBlock_B1_S16`, `hidden=512, heads=8, headDim=64, ffn=2048`)
+
+| Metric | Before (`main` `5a2dd29`) | After (`gpu-onnx-08`) | Delta |
+| --- | ---: | ---: | ---: |
+| Compiled `steps` | 52 | **38** | **-14 steps (-26.9%)** |
+| `DeviceOps` (GPU dispatches) | 38 | **30** | **-8 dispatches (-21.1%)** |
+| `HostFallbackOps` (`int64` shape math) | 7 | **0** | **-7 (-100%)** |
+| `ScopeSubmits` / `HostDownloads` | 2 / 2 | **1 / 1** | **-1 mid-graph flush** |
+| `ActivationBuffers` | 16 | **9** | **-7 buffers (-43.8%)** |
+| `ActivationBytes` (`B1_S16`) | 14,073,856 B (13.42 MiB) | **442,368 B** (0.42 MiB) | **-96.9%** |
+| `ActivationBytes` (`B4_S32`) | 15,204,352 B (14.50 MiB) | **3,670,016 B** (3.50 MiB) | **-75.9%** |
+| `WeightTensors` / `ReducedPrecisionTensors` (FP16/BF16) | 16 / 4 | **17 / 10** | **+6 folded linear weights in FP16/BF16** |
+| `WeightBytes` (FP16 / BF16) | 11,556,868 B (11.02 MiB) | **6,313,988 B** (6.02 MiB) | **-45.4%** |
+
+### Paired Apple M3 Benchmarks: Before (`5a2dd29`) vs. After (`gpu-onnx-08`)
+
+Medians of 5 runs (`-benchtime=5x -count=5`, `GOWORK=off`).
+
+| Workload | Backend / Precision | Before Median | After Median | Speedup | Host Memory / Allocs Delta |
+| --- | --- | ---: | ---: | ---: | --- |
+| `PyTorchStyleBlock_B1_S16` | CPU NEON (`CGO=0`) | 35.999 ms (`13.82 MiB/op`, 575 allocs) | **27.995 ms** (`1.74 MiB/op`, 387 allocs) | **1.29× faster** | **-87.4% B/op, -32.7% allocs** |
+| `PyTorchStyleBlock_B1_S16` | Metal FP32 | 1.989 ms (365 allocs) | **1.614 ms** (225 allocs) | **1.23× faster** | **-38.4% allocs**, 2→1 submits |
+| `PyTorchStyleBlock_B1_S16` | Metal FP16 | 2.950 ms (365 allocs) | **2.057 ms** (225 allocs) | **1.43× faster** | **-45.4% wt B**, **-96.9% act B** |
+| `PyTorchStyleBlock_B1_S16` | Metal BF16 | 2.894 ms (365 allocs) | **2.082 ms** (225 allocs) | **1.39× faster** | **-45.4% wt B**, **-96.9% act B** |
+| `PyTorchStyleBlock_B4_S32` | CPU NEON (`CGO=0`) | 232.094 ms (`26.42 MiB/op`, 556 allocs) | **226.198 ms** (`13.90 MiB/op`, 358 allocs) | **1.03× faster** | **-47.4% B/op, -35.6% allocs** |
+| `PyTorchStyleBlock_B4_S32` | Metal FP32 | 3.884 ms (379 allocs) | **3.000 ms** (217 allocs) | **1.29× faster** | **-42.7% allocs**, 2→1 submits |
+| `PyTorchStyleBlock_B4_S32` | Metal FP16 | 3.863 ms (379 allocs) | **2.117 ms** (217 allocs) | **1.83× faster** | **-45.4% wt B**, **-75.9% act B** |
+| `PyTorchStyleBlock_B4_S32` | Metal BF16 | 3.903 ms (379 allocs) | **1.871 ms** (217 allocs) | **2.09× faster** | **120.9× vs CPU NEON** |
+| `TransformerBlock_B4_S32` (control) | Metal FP32 / FP16 / BF16 | 1.105 / 1.067 / 1.879 ms | 1.125 / 1.084 / 1.767 ms | 0.98×–1.06× | unchanged (9 act bufs, 1 submit) |
+| `ResNetBottleneck_B16` (control) | Metal FP32 / FP16 / BF16 | 1.882 / 1.898 / 1.881 ms | 1.866 / 1.870 / 1.862 ms | 1.01× | unchanged (10 act bufs, 1 submit) |
+
+### Verification & Test Matrix
+
+- Added `graph_optimizer_test.go` covering static `Shape -> Gather -> Unsqueeze -> Concat -> Reshape` folding & Metal residency (`TestGraphOptimizerStaticShapeMathSubgraph`), opset-17 `Shape(start, end)` & symbolic dynamic fallback (`TestGraphOptimizerShapeStartEndAndDynamic`), constant weight `Transpose` folding with `WeightFloat16`/`WeightBFloat16` upload (`TestGraphOptimizerConstantWeightTransposePrecision`), `Identity`/identity-perm `Transpose`/no-op `Reshape` elimination & independent output-copy / error contracts (`TestGraphOptimizerNoopEliminationAndContracts`), `MaxLoadBytes` budget guard & cancellation (`TestGraphOptimizerLoadBudgetGuardAndCancellation`), and bit-exact IEEE-754 folding across pure ops (`TestGraphOptimizerPureOpsBitExact`).
+- All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-08/run1/test-matrix.log`).

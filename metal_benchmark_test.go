@@ -187,6 +187,40 @@ func BenchmarkMetalVsCPU(b *testing.B) {
 		})
 	}
 
+	pytorchStyleConfigs := []struct {
+		name    string
+		batch   int64
+		seqLen  int64
+		heads   int64
+		headDim int64
+		ffn     int64
+	}{
+		{"PyTorchStyleBlock_B1_S16", 1, 16, 8, 64, 2048},
+		{"PyTorchStyleBlock_B4_S32", 4, 32, 8, 64, 2048},
+	}
+
+	for _, cfg := range pytorchStyleConfigs {
+		b.Run(cfg.name, func(group *testing.B) {
+			graph := buildPyTorchStyleBlockGraph(group, cfg.batch, cfg.seqLen, cfg.heads, cfg.headDim, cfg.ffn)
+			hiddenDim := cfg.heads * cfg.headDim
+			x, err := NewFloat32([]int64{cfg.batch, cfg.seqLen, hiddenDim}, deterministicFloats(int(cfg.batch*cfg.seqLen*hiddenDim), 1301))
+			if err != nil {
+				group.Fatal(err)
+			}
+
+			inputs := map[string]*Tensor{"x": x}
+			for _, mode := range modes {
+				group.Run(mode.name, func(sub *testing.B) {
+					if mode.execution.Device == DeviceMetal && !metalAvailable() {
+						sub.Skip("Metal device unavailable in this build or host")
+					}
+
+					benchmarkModelMode(sub, graph, inputs, mode.execution)
+				})
+			}
+		})
+	}
+
 	for _, batch := range []int64{1, 32} {
 		b.Run(fmt.Sprintf("MNIST_CNN_B%d", batch), func(group *testing.B) {
 			graph := buildMNISTCNNGraph(group, batch)

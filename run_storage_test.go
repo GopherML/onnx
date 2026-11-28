@@ -30,7 +30,7 @@ func TestRunStorageZeroContractionOverwritesReusedDestination(t *testing.T) {
 }
 
 func TestRunStorageReusesOnlyAfterEveryAliasConsumer(t *testing.T) {
-	plan := loadedModel(t, modelBytes(t, reuseWire(t)), Options{}).plan
+	plan := loadUnoptimizedModel(t, modelBytes(t, reuseWire(t)), Options{}).plan
 	run, err := newEvaluation(context.Background(), plan)
 	if err != nil {
 		t.Fatal(err)
@@ -43,7 +43,7 @@ func TestRunStorageReusesOnlyAfterEveryAliasConsumer(t *testing.T) {
 
 	left, alias, right, join := plan.indices["a"], plan.indices["alias"], plan.indices["b"], plan.indices["join"]
 	for position := 0; position <= 3; position++ {
-		if err = run.execute(plan.steps[position]); err != nil {
+		if err = run.execute(position, plan.steps[position]); err != nil {
 			t.Fatal(err)
 		}
 
@@ -66,7 +66,7 @@ func TestRunStorageReusesOnlyAfterEveryAliasConsumer(t *testing.T) {
 	}
 
 	first := run.storage.free
-	if err = run.execute(plan.steps[4]); err != nil {
+	if err = run.execute(4, plan.steps[4]); err != nil {
 		t.Fatal(err)
 	}
 
@@ -76,7 +76,7 @@ func TestRunStorageReusesOnlyAfterEveryAliasConsumer(t *testing.T) {
 	}
 
 	run.storage.after(4)
-	if err = run.execute(plan.steps[5]); err != nil {
+	if err = run.execute(5, plan.steps[5]); err != nil {
 		t.Fatal(err)
 	}
 

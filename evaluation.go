@@ -56,7 +56,7 @@ func (e *evaluation) run(inputs map[string]*Tensor, options RunOptions) (outputs
 			return nil, e.nodeError(step, err)
 		}
 
-		if err = e.execute(step); err != nil {
+		if err = e.execute(position, step); err != nil {
 			return nil, e.nodeError(step, err)
 		}
 
@@ -125,6 +125,10 @@ func (e *evaluation) bind(inputs map[string]*Tensor) (err error) {
 			continue
 		}
 
+		if !value.Input && value.Default == nil {
+			continue
+		}
+
 		var backend *tensor.Tensor
 
 		if provided, exists := inputs[value.Name]; value.Input && exists {
@@ -158,7 +162,7 @@ func (e *evaluation) bind(inputs map[string]*Tensor) (err error) {
 	return nil
 }
 
-func (e *evaluation) execute(step operators.Step) (err error) {
+func (e *evaluation) execute(position int, step operators.Step) (err error) {
 	if e.metal != nil {
 		var handled bool
 		if handled, err = e.metal.tryStep(e, step); err != nil {
@@ -204,9 +208,9 @@ func (e *evaluation) execute(step operators.Step) (err error) {
 				inputs[slot] = e.storage.values[valueIndex]
 			}
 		}
-		if step.Index >= 0 && step.Index < len(e.plan.calls) && e.plan.calls[step.Index] != nil {
-			e.storage.slot = step.Index
-			if backend, err = e.plan.calls[step.Index].run(e, inputs); err != nil {
+		if position >= 0 && position < len(e.plan.calls) && e.plan.calls[position] != nil {
+			e.storage.slot = position
+			if backend, err = e.plan.calls[position].run(e, inputs); err != nil {
 				return err
 			}
 
