@@ -3,7 +3,11 @@ package onnx
 import (
 	"context"
 	"fmt"
+	"math"
 	"testing"
+
+	"github.com/itsmontoya/onnx/internal/onnxpb"
+	"google.golang.org/protobuf/proto"
 )
 
 // BenchmarkMetalVsCPU compares warm CPU and opt-in Metal execution across
@@ -262,6 +266,160 @@ func BenchmarkMetalVsCPU(b *testing.B) {
 			}
 		})
 	}
+
+	b.Run("AttentionQKTranspose_B4_S32", func(group *testing.B) {
+		const (
+			batch   int64 = 4
+			heads   int64 = 8
+			seqLen  int64 = 32
+			headDim int64 = 64
+		)
+
+		graph := buildAttentionQKTransposeGraph(group, batch, heads, seqLen, headDim)
+		elemCount := int(batch * heads * seqLen * headDim)
+		q, err := NewFloat32([]int64{batch, heads, seqLen, headDim}, deterministicFloats(elemCount, 1601))
+		if err != nil {
+			group.Fatal(err)
+		}
+
+		k, err := NewFloat32([]int64{batch, heads, seqLen, headDim}, deterministicFloats(elemCount, 1602))
+		if err != nil {
+			group.Fatal(err)
+		}
+
+		v, err := NewFloat32([]int64{batch, heads, seqLen, headDim}, deterministicFloats(elemCount, 1603))
+		if err != nil {
+			group.Fatal(err)
+		}
+
+		inputs := map[string]*Tensor{"q": q, "k": k, "v": v}
+		for _, mode := range modes {
+			group.Run(mode.name, func(sub *testing.B) {
+				if mode.execution.Device == DeviceMetal && !metalAvailable() {
+					sub.Skip("Metal device unavailable in this build or host")
+				}
+
+				benchmarkModelMode(sub, graph, inputs, mode.execution)
+			})
+		}
+	})
+
+	matMulAddMLPGraph := buildMatMulAddMLPGraph(b, hidden, ffn)
+	for _, batch := range []int64{1, 32} {
+		b.Run(fmt.Sprintf("MatMulAddMLP_M%d", batch), func(group *testing.B) {
+			features, err := NewFloat32([]int64{batch, hidden}, deterministicFloats(int(batch*hidden), 1701))
+			if err != nil {
+				group.Fatal(err)
+			}
+
+			inputs := map[string]*Tensor{"features": features}
+			for _, mode := range modes {
+				group.Run(mode.name, func(sub *testing.B) {
+					if mode.execution.Device == DeviceMetal && !metalAvailable() {
+						sub.Skip("Metal device unavailable in this build or host")
+					}
+
+					benchmarkModelMode(sub, matMulAddMLPGraph, inputs, mode.execution)
+				})
+			}
+		})
+	}
+}
+
+func buildAttentionQKTransposeGraph(tb testing.TB, batch, heads, seqLen, headDim int64) (data []byte) {
+	tb.Helper()
+	invSqrtD := float32(1.0 / math.Sqrt(float64(headDim)))
+	model := &onnxpb.ModelProto{
+		IrVersion:    proto.Int64(8),
+		ProducerName: proto.String("onnx-gpu-bench"),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{
+			{Domain: proto.String(""), Version: proto.Int64(17)},
+		},
+		Graph: &onnxpb.GraphProto{
+			Name: proto.String("attention_qk_transpose"),
+			Input: []*onnxpb.ValueInfoProto{
+				makeFixedFloatValueInfo("q", []int64{batch, heads, seqLen, headDim}),
+				makeFixedFloatValueInfo("k", []int64{batch, heads, seqLen, headDim}),
+				makeFixedFloatValueInfo("v", []int64{batch, heads, seqLen, headDim}),
+			},
+			Output: []*onnxpb.ValueInfoProto{
+				makeFixedFloatValueInfo("out", []int64{batch, heads, seqLen, headDim}),
+			},
+			Initializer: []*onnxpb.TensorProto{
+				makeFloatInitializer("attn_scale", nil, []float32{invSqrtD}),
+			},
+			Node: []*onnxpb.NodeProto{
+				{
+					Name:   proto.String("k_tr"),
+					OpType: proto.String("Transpose"),
+					Input:  []string{"k"},
+					Output: []string{"k_t"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{0, 1, 3, 2}},
+					},
+				},
+				{Name: proto.String("scores_mm"), OpType: proto.String("MatMul"), Input: []string{"q", "k_t"}, Output: []string{"scores"}},
+				{Name: proto.String("scores_scale"), OpType: proto.String("Mul"), Input: []string{"scores", "attn_scale"}, Output: []string{"scaled"}},
+				{
+					Name:   proto.String("scores_sm"),
+					OpType: proto.String("Softmax"),
+					Input:  []string{"scaled"},
+					Output: []string{"probs"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(-1)},
+					},
+				},
+				{Name: proto.String("ctx_mm"), OpType: proto.String("MatMul"), Input: []string{"probs", "v"}, Output: []string{"out"}},
+			},
+		},
+	}
+
+	var err error
+	if data, err = proto.Marshal(model); err != nil {
+		tb.Fatal(err)
+	}
+
+	return data
+}
+
+func buildMatMulAddMLPGraph(tb testing.TB, hidden, ffn int64) (data []byte) {
+	tb.Helper()
+	model := &onnxpb.ModelProto{
+		IrVersion:    proto.Int64(8),
+		ProducerName: proto.String("onnx-gpu-bench"),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{
+			{Domain: proto.String(""), Version: proto.Int64(17)},
+		},
+		Graph: &onnxpb.GraphProto{
+			Name: proto.String("matmul_add_mlp"),
+			Input: []*onnxpb.ValueInfoProto{
+				makeDynamicFloatValueInfo("features", "batch", hidden),
+			},
+			Output: []*onnxpb.ValueInfoProto{
+				makeDynamicFloatValueInfo("logits", "batch", hidden),
+			},
+			Initializer: []*onnxpb.TensorProto{
+				makeFloatInitializer("w1", []int64{hidden, ffn}, deterministicFloats(int(hidden*ffn), 1711)),
+				makeFloatInitializer("b1", []int64{ffn}, deterministicFloats(int(ffn), 1712)),
+				makeFloatInitializer("w2", []int64{ffn, hidden}, deterministicFloats(int(ffn*hidden), 1713)),
+				makeFloatInitializer("b2", []int64{hidden}, deterministicFloats(int(hidden), 1714)),
+			},
+			Node: []*onnxpb.NodeProto{
+				{Name: proto.String("fc1_mm"), OpType: proto.String("MatMul"), Input: []string{"features", "w1"}, Output: []string{"h1_mm"}},
+				{Name: proto.String("fc1_add"), OpType: proto.String("Add"), Input: []string{"h1_mm", "b1"}, Output: []string{"h1"}},
+				{Name: proto.String("fc1_relu"), OpType: proto.String("Relu"), Input: []string{"h1"}, Output: []string{"h1_act"}},
+				{Name: proto.String("fc2_mm"), OpType: proto.String("MatMul"), Input: []string{"h1_act", "w2"}, Output: []string{"h2_mm"}},
+				{Name: proto.String("fc2_add"), OpType: proto.String("Add"), Input: []string{"h2_mm", "b2"}, Output: []string{"logits"}},
+			},
+		},
+	}
+
+	var err error
+	if data, err = proto.Marshal(model); err != nil {
+		tb.Fatal(err)
+	}
+
+	return data
 }
 
 func benchmarkModelMode(b *testing.B, modelBytesData []byte, inputs map[string]*Tensor, execution ExecutionOptions) {
@@ -312,6 +470,8 @@ func benchmarkModelMode(b *testing.B, modelBytesData []byte, inputs map[string]*
 	}
 
 	b.ReportMetric(float64(modelStats.WeightBytes), "gpu_wt_B")
+	b.ReportMetric(float64(sessStats.DeviceOps), "device_ops")
+	b.ReportMetric(float64(sessStats.HostFallbackOps), "fallback_ops")
 	b.ReportMetric(float64(sessStats.ActivationBuffers), "gpu_act_bufs")
 	b.ReportMetric(float64(sessStats.ActivationBytes), "gpu_act_B")
 	b.ReportMetric(float64(sessStats.ScopeSubmits), "submits/op")

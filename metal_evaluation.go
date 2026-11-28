@@ -26,21 +26,30 @@ func newMetalEvaluation(ctx context.Context, plan *metalPlan, cache *metalCache,
 	return &m
 }
 
+type deferredTranspose struct {
+	trStepIndex int
+	srcIdx      int
+	srcTensor   *gpu.Tensor
+	srcShape    []int64
+	perm        []int64
+}
+
 // metalEvaluation tracks resident Metal tensors and batches consecutive
 // GPU-supported operators into one gpu.Scope during a single Session.Run.
 type metalEvaluation struct {
-	ctx           context.Context
-	plan          *metalPlan
-	cache         *metalCache
-	scope         *gpu.Scope
-	values        []*gpu.Tensor
-	roots         []*gpu.Tensor
-	shapes        [][]int64
-	refs          map[*gpu.Tensor]int
-	scopeLeased   map[*gpu.Tensor]bool
-	views         []*gpu.Tensor
-	foldedConvRan map[int]bool
-	stats         SessionGPUStats
+	ctx                context.Context
+	plan               *metalPlan
+	cache              *metalCache
+	scope              *gpu.Scope
+	values             []*gpu.Tensor
+	roots              []*gpu.Tensor
+	shapes             [][]int64
+	refs               map[*gpu.Tensor]int
+	scopeLeased        map[*gpu.Tensor]bool
+	views              []*gpu.Tensor
+	foldedConvRan      map[int]bool
+	deferredTransposes map[int]deferredTranspose
+	stats              SessionGPUStats
 }
 
 func (m *metalEvaluation) tryStep(e *evaluation, step operators.Step) (handled bool, err error) {
@@ -215,10 +224,22 @@ func (m *metalEvaluation) tryMatMul(e *evaluation, step operators.Step) (handled
 		leftShape  []int64
 		rightShape []int64
 		outShape   []int64
+		deferred   deferredTranspose
+		isDeferred bool
 	)
 
 	leftType, leftShape = m.valueMeta(e, leftIdx)
-	rightType, rightShape = m.valueMeta(e, rightIdx)
+	if m.deferredTransposes != nil {
+		deferred, isDeferred = m.deferredTransposes[rightIdx]
+	}
+
+	if isDeferred {
+		rightType = Float32
+		rightShape = m.shapes[rightIdx]
+	} else {
+		rightType, rightShape = m.valueMeta(e, rightIdx)
+	}
+
 	if leftType != Float32 || rightType != Float32 {
 		return false, nil
 	}
@@ -250,8 +271,12 @@ func (m *metalEvaluation) tryMatMul(e *evaluation, step operators.Step) (handled
 		return true, err
 	}
 
-	if right, err = m.ensureDeviceInput(e, rightIdx); err != nil {
-		return true, err
+	if isDeferred {
+		right = deferred.srcTensor
+	} else {
+		if right, err = m.ensureDeviceInput(e, rightIdx); err != nil {
+			return true, err
+		}
 	}
 
 	if dst, dstRoot, err = m.acquireBuffer(outShape); err != nil {
@@ -262,7 +287,13 @@ func (m *metalEvaluation) tryMatMul(e *evaluation, step operators.Step) (handled
 		return true, err
 	}
 
-	if len(leftShape) == 2 && len(rightShape) == 2 {
+	if isDeferred {
+		if len(leftShape) == 2 && len(deferred.srcShape) == 2 {
+			err = m.scope.MatMulRightTranspose(left, right, dst)
+		} else {
+			err = m.scope.BatchedMatMulRightTranspose(left, right, dst)
+		}
+	} else if len(leftShape) == 2 && len(rightShape) == 2 {
 		err = m.scope.MatMul(left, right, dst)
 	} else {
 		err = m.scope.BatchedMatMul(left, right, dst)
@@ -661,6 +692,12 @@ func (m *metalEvaluation) tryLayerNorm(e *evaluation, step operators.Step) (hand
 }
 
 func (m *metalEvaluation) tryTranspose(e *evaluation, step operators.Step) (handled bool, err error) {
+	if fused, ok := m.plan.fusedTransposeStep[step.Index]; ok {
+		if handled, err = m.tryDeferTranspose(e, step, fused); handled || err != nil {
+			return handled, err
+		}
+	}
+
 	var (
 		inIdx    = step.Inputs[0]
 		inType   DataType
@@ -718,6 +755,64 @@ func (m *metalEvaluation) tryTranspose(e *evaluation, step operators.Step) (hand
 	}
 
 	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
+}
+
+func (m *metalEvaluation) tryDeferTranspose(e *evaluation, step operators.Step, fused fusedTransposeInfo) (handled bool, err error) {
+	var (
+		inIdx    = step.Inputs[0]
+		outIdx   = step.Outputs[0]
+		inType   DataType
+		inShape  []int64
+		outShape []int64
+	)
+
+	inType, inShape = m.valueMeta(e, inIdx)
+	if inType != Float32 || len(inShape) < 2 || len(inShape) > 6 || !validGPUShape(inShape) {
+		return false, nil
+	}
+
+	if fused.requiresRank2 && len(inShape) != 2 {
+		return false, nil
+	}
+
+	rawPerm := step.Permutation
+	if !step.PermutationSet {
+		rawPerm = operators.ReversePermutation(len(inShape))
+	}
+
+	if len(rawPerm) != len(inShape) || !isLastTwoAxesSwap(rawPerm) {
+		return false, nil
+	}
+
+	if outShape, err = tensor.TransposeShape(inShape, rawPerm); err != nil || !validGPUShape(outShape) {
+		return false, nil
+	}
+
+	if err = e.checkValueShape(e.plan.values[outIdx], Float32, outShape, ErrInvalidModel); err != nil {
+		return true, operationError("run", err, e.plan.values[outIdx].Name)
+	}
+
+	var srcTensor *gpu.Tensor
+	if srcTensor, err = m.ensureDeviceInput(e, inIdx); err != nil {
+		return true, err
+	}
+
+	if m.deferredTransposes == nil {
+		m.deferredTransposes = make(map[int]deferredTranspose, len(m.plan.fusedTransposeStep))
+	}
+
+	m.deferredTransposes[outIdx] = deferredTranspose{
+		trStepIndex: step.Index,
+		srcIdx:      inIdx,
+		srcTensor:   srcTensor,
+		srcShape:    inShape,
+		perm:        rawPerm,
+	}
+	m.shapes[outIdx] = outShape
+	e.storage.values[outIdx] = nil
+	// Retain the source root buffer until the paired MatMul retires outIdx.
+	m.bindAlias(outIdx, inIdx)
+	return true, nil
 }
 
 func (m *metalEvaluation) tryShapeView(e *evaluation, step operators.Step) (handled bool, err error) {
@@ -1408,6 +1503,10 @@ func (m *metalEvaluation) retireValue(index int) {
 	root := m.roots[index]
 	m.values[index] = nil
 	m.roots[index] = nil
+	if m.deferredTransposes != nil {
+		delete(m.deferredTransposes, index)
+	}
+
 	m.releaseBuffer(root)
 }
 
@@ -1496,6 +1595,12 @@ func (m *metalEvaluation) materialize(e *evaluation, valueIndex int) (out *tenso
 		return e.storage.values[valueIndex], nil
 	}
 
+	if m.deferredTransposes != nil {
+		if dt, ok := m.deferredTransposes[valueIndex]; ok {
+			return m.materializeDeferredTranspose(e, valueIndex, dt)
+		}
+	}
+
 	resident := m.values[valueIndex]
 	if resident == nil {
 		return nil, nil
@@ -1527,7 +1632,16 @@ func (m *metalEvaluation) materialize(e *evaluation, valueIndex int) (out *tenso
 
 func (m *metalEvaluation) materializeInputs(e *evaluation, step operators.Step) (err error) {
 	for _, valueIndex := range step.Inputs {
-		if valueIndex < 0 || e.storage.values[valueIndex] != nil || m.values[valueIndex] == nil {
+		if valueIndex < 0 || e.storage.values[valueIndex] != nil {
+			continue
+		}
+
+		isDeferred := false
+		if m.deferredTransposes != nil {
+			_, isDeferred = m.deferredTransposes[valueIndex]
+		}
+
+		if m.values[valueIndex] == nil && !isDeferred {
 			continue
 		}
 
@@ -1537,6 +1651,42 @@ func (m *metalEvaluation) materializeInputs(e *evaluation, step operators.Step) 
 	}
 
 	return nil
+}
+
+func (m *metalEvaluation) materializeDeferredTranspose(e *evaluation, valueIndex int, dt deferredTranspose) (out *tensor.Tensor, err error) {
+	srcHost := e.storage.values[dt.srcIdx]
+	if srcHost == nil {
+		if err = m.flush(); err != nil {
+			return nil, err
+		}
+
+		var elements int64
+		if elements, _, err = tensor.ValidateShape(dt.srcShape, Float32); err != nil {
+			return nil, err
+		}
+
+		buf := make([]float32, elements)
+		if err = dt.srcTensor.DownloadInto(buf); err != nil {
+			return nil, fmt.Errorf("download Metal deferred transpose source: %w", err)
+		}
+
+		if srcHost, err = tensor.FromFloat32(dt.srcShape, buf); err != nil {
+			return nil, fmt.Errorf("construct host tensor from Metal download: %w", err)
+		}
+
+		m.stats.HostDownloads++
+	}
+
+	if out, err = tensor.New(Float32, m.shapes[valueIndex]); err != nil {
+		return nil, fmt.Errorf("allocate deferred transpose destination: %w", err)
+	}
+
+	if err = tensor.TransposeInto(srcHost, out, dt.perm); err != nil {
+		return nil, fmt.Errorf("materialize deferred transpose: %w", err)
+	}
+
+	e.storage.values[valueIndex] = out
+	return out, nil
 }
 
 func (m *metalEvaluation) flush() (err error) {

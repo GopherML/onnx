@@ -42,8 +42,10 @@ func newNumericalCall(step operators.Step, inputs []*tensor.Tensor, limits Limit
 
 func newPreparedNumericalCall(step operators.Step, shapes [][]int64, limits Limits) (out *numericalCall) {
 	var (
-		c     numericalCall
-		right []int64
+		c       numericalCall
+		right   []int64
+		bias    []int64
+		hasBias bool
 	)
 
 	c.step = step
@@ -51,7 +53,12 @@ func newPreparedNumericalCall(step operators.Step, shapes [][]int64, limits Limi
 		right = shapes[1]
 	}
 
-	if c.plan(shapes[0], right, nil, false, limits) != nil {
+	if len(shapes) > 2 && len(step.Inputs) > 2 && step.Inputs[2] >= 0 {
+		bias = shapes[2]
+		hasBias = true
+	}
+
+	if c.plan(shapes[0], right, bias, hasBias, limits) != nil {
 		return nil
 	}
 

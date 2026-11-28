@@ -455,7 +455,9 @@ func TestDestinationStorageMNISTBoundAndLifetimeMap(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if assertDestinationState(t, session) != 9 || session.destinations.bytes != 83664 || session.destinations.limit != 121296 {
+	// ONNX-09 fuses MNIST's final 2D MatMul+Add into Gemm, eliminating one
+	// intermediate [1, 10] float32 buffer (9->8 slots, 83664->83624 B, 121296->121256 B).
+	if assertDestinationState(t, session) != 8 || session.destinations.bytes != 83624 || session.destinations.limit != 121256 {
 		t.Fatalf("MNIST retained bound: %+v", session.destinations)
 	}
 

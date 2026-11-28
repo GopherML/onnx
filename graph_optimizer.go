@@ -69,6 +69,10 @@ func (o *graphOptimizer) optimize() (err error) {
 		}
 	}
 
+	if err = o.fuseMatMulAdd(); err != nil {
+		return err
+	}
+
 	if err = o.pruneDeadSteps(); err != nil {
 		return err
 	}
@@ -624,6 +628,187 @@ func (o *graphOptimizer) refineConcreteInfo(valueIdx int, dataType DataType, sha
 	info.Dimensions = dims
 	o.plan.values[valueIdx].Info = info
 	o.plan.values[valueIdx].Deferred = false
+}
+
+func (o *graphOptimizer) fuseMatMulAdd() (err error) {
+	consumers := make([]int, len(o.plan.values))
+	matmulPosByOutput := make(map[int]int)
+	for pos, step := range o.plan.steps {
+		if err = o.ctx.Err(); err != nil {
+			return err
+		}
+
+		if o.eliminated[pos] {
+			continue
+		}
+
+		for _, index := range step.Inputs {
+			if index >= 0 {
+				consumers[index]++
+			}
+		}
+
+		if step.Operator == "MatMul" && len(step.Inputs) == 2 && step.Inputs[0] >= 0 && step.Inputs[1] >= 0 && len(step.Outputs) == 1 && step.Outputs[0] >= 0 {
+			matmulPosByOutput[step.Outputs[0]] = pos
+		}
+	}
+
+	if len(matmulPosByOutput) == 0 {
+		return nil
+	}
+
+	for addPos := range o.plan.steps {
+		if err = o.ctx.Err(); err != nil {
+			return err
+		}
+
+		if o.eliminated[addPos] {
+			continue
+		}
+
+		addStep := o.plan.steps[addPos]
+		if addStep.Operator != "Add" || len(addStep.Inputs) != 2 || addStep.Inputs[0] < 0 || addStep.Inputs[1] < 0 || len(addStep.Outputs) != 1 || addStep.Outputs[0] < 0 {
+			continue
+		}
+
+		if addStep.Inputs[0] == addStep.Inputs[1] {
+			continue
+		}
+
+		if o.tryFuseMatMulAddSlot(addPos, addStep.Inputs[0], addStep.Inputs[1], consumers, matmulPosByOutput) {
+			continue
+		}
+
+		o.tryFuseMatMulAddSlot(addPos, addStep.Inputs[1], addStep.Inputs[0], consumers, matmulPosByOutput)
+	}
+
+	return nil
+}
+
+func (o *graphOptimizer) tryFuseMatMulAddSlot(
+	addPos int,
+	prodIdx int,
+	biasIdx int,
+	consumers []int,
+	matmulPosByOutput map[int]int,
+) (fused bool) {
+	mmPos, hasMM := matmulPosByOutput[prodIdx]
+	if !hasMM || o.eliminated[mmPos] {
+		return false
+	}
+
+	if o.isOutput[prodIdx] || consumers[prodIdx] != 1 || o.aliases[prodIdx] != prodIdx || o.plan.values[prodIdx].Input {
+		return false
+	}
+
+	mmStep := o.plan.steps[mmPos]
+	aIdx, bIdx := mmStep.Inputs[0], mmStep.Inputs[1]
+	aInfo := o.plan.values[aIdx].Info
+	bInfo := o.plan.values[bIdx].Info
+	if !isStaticRank2Float32(aInfo) || !isStaticRank2Float32(bInfo) {
+		return false
+	}
+
+	aK, bK := aInfo.Dimensions[1], bInfo.Dimensions[0]
+	if aK.Kind == graph.FixedDimension && bK.Kind == graph.FixedDimension && aK.Value != bK.Value {
+		return false
+	}
+
+	mDim, nDim := aInfo.Dimensions[0], bInfo.Dimensions[1]
+	if !matMulDeclarationsSafe(o.plan.values[prodIdx].Declarations, mDim, nDim) {
+		return false
+	}
+
+	cInfo := o.plan.values[biasIdx].Info
+	if !isUnidirectionalBroadcast2D(cInfo, mDim, nDim) {
+		return false
+	}
+
+	addStep := o.plan.steps[addPos]
+	o.eliminated[mmPos] = true
+	o.plan.steps[addPos] = operators.Step{
+		Index:         addStep.Index,
+		Name:          addStep.Name,
+		Domain:        addStep.Domain,
+		Operator:      "Gemm",
+		Opset:         addStep.Opset,
+		SchemaVersion: addStep.SchemaVersion,
+		Inputs:        []int{aIdx, bIdx, biasIdx},
+		Outputs:       addStep.Outputs,
+		Gemm: tensor.GemmConfig{
+			Alpha: 1,
+			Beta:  1,
+		},
+	}
+	return true
+}
+
+func isStaticRank2Float32(info graph.ValueInfo) (ok bool) {
+	return info.DataType == Float32 && info.ShapeKnown && len(info.Dimensions) == 2
+}
+
+func isUnidirectionalBroadcast2D(cInfo graph.ValueInfo, mDim, nDim graph.Dimension) (ok bool) {
+	if cInfo.DataType != Float32 || !cInfo.ShapeKnown {
+		return false
+	}
+
+	switch len(cInfo.Dimensions) {
+	case 0:
+		return true
+	case 1:
+		return isFixedOneDim(cInfo.Dimensions[0]) || sameStaticDim(cInfo.Dimensions[0], nDim)
+	case 2:
+		rowOK := isFixedOneDim(cInfo.Dimensions[0]) || sameStaticDim(cInfo.Dimensions[0], mDim)
+		colOK := isFixedOneDim(cInfo.Dimensions[1]) || sameStaticDim(cInfo.Dimensions[1], nDim)
+		return rowOK && colOK
+	default:
+		return false
+	}
+}
+
+func isFixedOneDim(dim graph.Dimension) (ok bool) {
+	return dim.Kind == graph.FixedDimension && dim.Value == 1
+}
+
+func sameStaticDim(left, right graph.Dimension) (ok bool) {
+	if left.Kind != right.Kind {
+		return false
+	}
+
+	switch left.Kind {
+	case graph.FixedDimension:
+		return left.Value >= 0 && left.Value == right.Value
+	case graph.SymbolicDimension:
+		return left.Symbol != "" && left.Symbol == right.Symbol
+	default:
+		return false
+	}
+}
+
+func matMulDeclarationsSafe(decls []graph.ValueInfo, mDim, nDim graph.Dimension) (ok bool) {
+	for _, decl := range decls {
+		if decl.DataType != Invalid && decl.DataType != Float32 {
+			return false
+		}
+
+		if !decl.ShapeKnown {
+			continue
+		}
+
+		if len(decl.Dimensions) != 2 {
+			return false
+		}
+
+		if decl.Dimensions[0].Kind != graph.UnknownDimension && !sameStaticDim(decl.Dimensions[0], mDim) {
+			return false
+		}
+
+		if decl.Dimensions[1].Kind != graph.UnknownDimension && !sameStaticDim(decl.Dimensions[1], nDim) {
+			return false
+		}
+	}
+
+	return true
 }
 
 func (o *graphOptimizer) pruneDeadSteps() (err error) {
