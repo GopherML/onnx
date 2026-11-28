@@ -26,14 +26,15 @@ func newMetalEvaluation(ctx context.Context, plan *metalPlan, cache *metalCache,
 // metalEvaluation tracks resident Metal tensors and batches consecutive
 // GPU-supported operators into one gpu.Scope during a single Session.Run.
 type metalEvaluation struct {
-	ctx    context.Context
-	plan   *metalPlan
-	cache  *metalCache
-	scope  *gpu.Scope
-	values []*gpu.Tensor
-	shapes [][]int64
-	views  []*gpu.Tensor
-	stats  SessionGPUStats
+	ctx           context.Context
+	plan          *metalPlan
+	cache         *metalCache
+	scope         *gpu.Scope
+	values        []*gpu.Tensor
+	shapes        [][]int64
+	views         []*gpu.Tensor
+	foldedConvRan map[int]bool
+	stats         SessionGPUStats
 }
 
 func (m *metalEvaluation) tryStep(e *evaluation, step operators.Step) (handled bool, err error) {
@@ -911,13 +912,19 @@ func (m *metalEvaluation) tryConv(e *evaluation, step operators.Step) (handled b
 		return true, err
 	}
 
-	if weights, err = m.ensureDeviceInput(e, step.Index, 1, wIdx); err != nil {
-		return true, err
-	}
-
-	if hasBias {
-		if bias, err = m.ensureDeviceInput(e, step.Index, 2, bIdx); err != nil {
+	folded, isFolded := m.plan.foldedConvs[step.Index]
+	if isFolded {
+		weights = folded.weights
+		bias = folded.bias
+	} else {
+		if weights, err = m.ensureDeviceInput(e, step.Index, 1, wIdx); err != nil {
 			return true, err
+		}
+
+		if hasBias {
+			if bias, err = m.ensureDeviceInput(e, step.Index, 2, bIdx); err != nil {
+				return true, err
+			}
 		}
 	}
 
@@ -933,10 +940,38 @@ func (m *metalEvaluation) tryConv(e *evaluation, step operators.Step) (handled b
 		return true, fmt.Errorf("encode Metal Conv: %w", err)
 	}
 
-	return true, m.publishGPUValue(e, step.Outputs[0], dst, outShape)
+	if err = m.publishGPUValue(e, step.Outputs[0], dst, outShape); err != nil {
+		return true, err
+	}
+
+	if isFolded {
+		if m.foldedConvRan == nil {
+			m.foldedConvRan = make(map[int]bool, len(m.plan.foldedConvs))
+		}
+
+		m.foldedConvRan[step.Index] = true
+	}
+
+	return true, nil
 }
 
 func (m *metalEvaluation) tryBatchNorm(e *evaluation, step operators.Step) (handled bool, err error) {
+	if convStepIdx, folded := m.plan.foldedBNStep[step.Index]; folded && m.foldedConvRan[convStepIdx] {
+		inIdx := step.Inputs[0]
+		if m.values[inIdx] != nil {
+			outIdx := step.Outputs[0]
+			shape := m.shapes[inIdx]
+			if err = e.checkValueShape(e.plan.values[outIdx], Float32, shape, ErrInvalidModel); err != nil {
+				return true, operationError("run", err, e.plan.values[outIdx].Name)
+			}
+
+			m.values[outIdx] = m.values[inIdx]
+			m.shapes[outIdx] = shape
+			e.storage.values[outIdx] = nil
+			return true, nil
+		}
+	}
+
 	if len(step.Outputs) > 1 && step.Outputs[1] >= 0 {
 		return false, nil
 	}
