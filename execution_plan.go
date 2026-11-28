@@ -11,6 +11,10 @@ import (
 )
 
 func newExecutionPlan(ctx context.Context, compiled *operators.Plan, limits Limits, execution ExecutionOptions) (out *executionPlan, err error) {
+	return newExecutionPlanWithOptimize(ctx, compiled, limits, execution, true)
+}
+
+func newExecutionPlanWithOptimize(ctx context.Context, compiled *operators.Plan, limits Limits, execution ExecutionOptions, optimize bool) (out *executionPlan, err error) {
 	var p executionPlan
 	p.refs = 1
 	p.limits = limits
@@ -72,6 +76,12 @@ func newExecutionPlan(ctx context.Context, compiled *operators.Plan, limits Limi
 	}
 
 	p.loadBytes += lifetimeBytes + int64(len(p.steps))*8
+	if optimize {
+		if err = newGraphOptimizer(ctx, &p).optimize(); err != nil {
+			return nil, err
+		}
+	}
+
 	if err = p.prepareCalls(ctx); err != nil {
 		return nil, err
 	}

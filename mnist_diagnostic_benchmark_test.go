@@ -60,8 +60,8 @@ func BenchmarkMNISTNodes(b *testing.B) {
 		b.Fatal(err)
 	}
 
-	for _, step := range session.plan.steps {
-		if err = run.execute(step); err != nil {
+	for position, step := range session.plan.steps {
+		if err = run.execute(position, step); err != nil {
 			b.Fatal(err)
 		}
 

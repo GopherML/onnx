@@ -50,6 +50,14 @@ func newAttributeConstant(ctx context.Context, decoder *decode.TensorDecoder, at
 	return &c, nil
 }
 
+// NewConstant wraps an owned immutable tensor as a Constant.
+func NewConstant(name string, value *tensor.Tensor) (out *Constant) {
+	var c Constant
+	c.name = name
+	c.value = value
+	return &c
+}
+
 // Constant owns an immutable decoded tensor. Execution may borrow it only as a
 // read-only source; writable consumers must Clone and budget the copy first.
 // Typed accessors also copy and require budgeted snapshots.

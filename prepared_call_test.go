@@ -329,7 +329,7 @@ func TestPreparedConstantReshapeEligibilityAndOverrides(t *testing.T) {
 			t.Run(source+"/"+target, func(t *testing.T) {
 				wire := preparedConstantReshapeWire(t, source, target)
 				data := modelBytes(t, wire)
-				prepared := modelSession(t, loadedModel(t, data, Options{}))
+				prepared := modelSession(t, loadUnoptimizedModel(t, data, Options{}))
 				control := preparedReshapeControl(t, data)
 				position := len(prepared.plan.steps) - 1
 				eligible := !strings.HasPrefix(source, "default") && source != "input" && !strings.HasPrefix(target, "default") && target != "input"
@@ -449,7 +449,7 @@ func TestPreparedConstantReshapeShapesAndTypes(t *testing.T) {
 			}
 
 			data := modelBytes(t, wire)
-			prepared := modelSession(t, loadedModel(t, data, Options{}))
+			prepared := modelSession(t, loadUnoptimizedModel(t, data, Options{}))
 			control := preparedReshapeControl(t, data)
 			if prepared.plan.calls[0].retained == nil {
 				t.Fatal("valid constant shape was not prepared")
@@ -467,7 +467,7 @@ func TestPreparedConstantReshapeShapesAndTypes(t *testing.T) {
 func TestPreparedConstantReshapeLimits(t *testing.T) {
 	wire := preparedConstantReshapeWire(t, "initializer", "initializer")
 	data := modelBytes(t, wire)
-	baseline := loadedModel(t, data, Options{})
+	baseline := loadUnoptimizedModel(t, data, Options{})
 	call := baseline.plan.calls[0]
 	if call.retained == nil {
 		t.Fatal("missing prepared result")
@@ -490,7 +490,7 @@ func TestPreparedConstantReshapeLimits(t *testing.T) {
 		{name: "tight runtime live", limits: Limits{MaxLiveBytes: 416, MaxWorkspaceBytes: 16}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			model := loadedModel(t, data, Options{Limits: test.limits})
+			model := loadUnoptimizedModel(t, data, Options{Limits: test.limits})
 			retained := len(model.plan.calls) != 0 && model.plan.calls[0] != nil && model.plan.calls[0].retained != nil
 			if retained != test.prepared {
 				t.Fatal("optional preparation budget boundary changed")
@@ -502,7 +502,7 @@ func TestPreparedConstantReshapeLimits(t *testing.T) {
 			}
 		})
 	}
-	if model, err := LoadBytes(context.Background(), data, Options{Limits: Limits{MaxLoadBytes: loadMinimum - baseline.plan.callBytes - 1}}); model != nil || !errors.Is(err, ErrLimit) {
+	if model, err := loadBytesUnoptimized(context.Background(), data, Options{Limits: Limits{MaxLoadBytes: loadMinimum - baseline.plan.callBytes - 1}}); model != nil || !errors.Is(err, ErrLimit) {
 		t.Fatalf("original required load limit was bypassed: %v, %v", model, err)
 	}
 
@@ -513,7 +513,7 @@ func TestPreparedConstantReshapeLimits(t *testing.T) {
 		assertPreparedRun(t, prepared, control, nil)
 	}
 	for _, workspace := range []int64{15, 16} {
-		limited := modelSession(t, loadedModel(t, data, Options{Limits: Limits{MaxWorkspaceBytes: workspace}}))
+		limited := modelSession(t, loadUnoptimizedModel(t, data, Options{Limits: Limits{MaxWorkspaceBytes: workspace}}))
 		if (limited.plan.calls[0].retained != nil) != (workspace == 16) {
 			t.Fatal("optional preparation ignored the load-time workspace limit")
 		}
@@ -530,7 +530,7 @@ func TestPreparedConstantReshapeLifetimeAndBits(t *testing.T) {
 		wire.Graph.Initializer[0].FloatData[index] = math.Float32frombits(bits[index%len(bits)])
 	}
 	for cycle := 0; cycle < 3; cycle++ {
-		model := loadedModel(t, modelBytes(t, wire), Options{})
+		model := loadUnoptimizedModel(t, modelBytes(t, wire), Options{})
 		sessions := []*Session{modelSession(t, model), modelSession(t, model)}
 		position := len(model.plan.steps) - 1
 		retained := model.plan.calls[position].retained
@@ -584,7 +584,7 @@ func TestPreparedConstantReshapeLifetimeAndBits(t *testing.T) {
 func TestPreparedConstantReshapeReclaimed(t *testing.T) {
 	for _, withSession := range []bool{false, true} {
 		t.Run(fmt.Sprint(withSession), func(t *testing.T) {
-			model := loadedModel(t, modelBytes(t, preparedConstantReshapeWire(t, "initializer", "initializer")), Options{})
+			model := loadUnoptimizedModel(t, modelBytes(t, preparedConstantReshapeWire(t, "initializer", "initializer")), Options{})
 			var session *Session
 			if withSession {
 				session = modelSession(t, model)
@@ -631,12 +631,12 @@ func TestPreparedConstantReshapeCumulativeBudgetAndAliases(t *testing.T) {
 		&onnxpb.NodeProto{OpType: proto.String("Add"), Input: []string{"alias", "second"}, Output: []string{"sum"}})
 	wire.Graph.Output[0].Name = proto.String("sum")
 	data := modelBytes(t, wire)
-	baseline := loadedModel(t, data, Options{})
+	baseline := loadUnoptimizedModel(t, data, Options{})
 	if baseline.plan.calls[0].retained == nil || baseline.plan.calls[1].retained == nil {
 		t.Fatal("two immutable results were not prepared")
 	}
 
-	limited := loadedModel(t, data, Options{Limits: Limits{MaxLoadBytes: baseline.plan.loadBytes - 1}})
+	limited := loadUnoptimizedModel(t, data, Options{Limits: Limits{MaxLoadBytes: baseline.plan.loadBytes - 1}})
 	count := 0
 	for _, call := range limited.plan.calls {
 		if call != nil && call.retained != nil {
@@ -715,7 +715,7 @@ func TestPreparedConstantReshapeConservativeLiveFallback(t *testing.T) {
 			}
 
 			data := modelBytes(t, wire)
-			prepared := modelSession(t, loadedModel(t, data, Options{}))
+			prepared := modelSession(t, loadUnoptimizedModel(t, data, Options{}))
 			control := preparedReshapeControl(t, data)
 			if prepared.plan.calls[0].retained != nil {
 				t.Fatal("unbounded live storage enabled optional preparation")
@@ -734,7 +734,7 @@ func TestPreparedConstantReshapeInvalidBindingBudget(t *testing.T) {
 	input.Type.GetTensorType().Shape.Dim[0].Value = &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 1}
 	wire.Graph.Input = append(wire.Graph.Input, input)
 	data := modelBytes(t, wire)
-	model := loadedModel(t, data, Options{Limits: Limits{MaxLiveBytes: 532, MaxWorkspaceBytes: 16, MaxTensorBytes: 1024}})
+	model := loadUnoptimizedModel(t, data, Options{Limits: Limits{MaxLiveBytes: 532, MaxWorkspaceBytes: 16, MaxTensorBytes: 1024}})
 	prepared := modelSession(t, model)
 	control := preparedReshapeControl(t, data)
 	control.plan.limits = prepared.plan.limits
@@ -752,7 +752,7 @@ func TestPreparedConstantReshapeInvalidBindingBudget(t *testing.T) {
 }
 
 func preparedReshapeControl(t *testing.T, data []byte) (session *Session) {
-	session = modelSession(t, loadedModel(t, data, Options{}))
+	session = modelSession(t, loadUnoptimizedModel(t, data, Options{}))
 	for _, call := range session.plan.calls {
 		if call != nil && call.retained != nil {
 			session.plan.residentBytes -= call.retained.ByteSize()

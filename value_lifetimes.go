@@ -49,7 +49,7 @@ func (l *valueLifetimes) aliases(ctx context.Context, plan *executionPlan) (err 
 		l.owners[index] = index
 		l.pinned[index] = value.Producer < 0
 	}
-	for _, step := range plan.steps {
+	for position, step := range plan.steps {
 		if err = ctx.Err(); err != nil {
 			return err
 		}
@@ -62,7 +62,7 @@ func (l *valueLifetimes) aliases(ctx context.Context, plan *executionPlan) (err 
 			l.pinned[step.Outputs[0]] = true
 		}
 
-		if step.Index >= 0 && step.Index < len(plan.calls) && plan.calls[step.Index] != nil && plan.calls[step.Index].retained != nil {
+		if position < len(plan.calls) && plan.calls[position] != nil && plan.calls[position].retained != nil {
 			l.pinned[step.Outputs[0]] = true
 		}
 	}

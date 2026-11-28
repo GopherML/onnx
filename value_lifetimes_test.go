@@ -25,7 +25,7 @@ func reuseWire(t *testing.T) (out *onnxpb.ModelProto) {
 }
 
 func TestValueLifetimesConsumerOccurrencesAndAliasRetirement(t *testing.T) {
-	plan := loadedModel(t, modelBytes(t, reuseWire(t)), Options{}).plan
+	plan := loadUnoptimizedModel(t, modelBytes(t, reuseWire(t)), Options{}).plan
 	lifetimes := plan.lifetimes
 	input, left, alias := plan.indices["x"], plan.indices["a"], plan.indices["alias"]
 	if lifetimes.consumers[input] != 6 || lifetimes.consumers[left] != 1 || lifetimes.consumers[alias] != 1 {

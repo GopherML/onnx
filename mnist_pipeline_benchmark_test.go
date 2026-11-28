@@ -85,8 +85,8 @@ func BenchmarkMNISTPipeline(b *testing.B) {
 			prepared.Fatal(preparedErr)
 		}
 
-		for _, step := range session.plan.steps {
-			if preparedErr = run.execute(step); preparedErr != nil {
+		for position, step := range session.plan.steps {
+			if preparedErr = run.execute(position, step); preparedErr != nil {
 				prepared.Fatal(preparedErr)
 			}
 

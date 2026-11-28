@@ -21,7 +21,7 @@ func TestShapeCallExactWorkspaceAndLiveBounds(t *testing.T) {
 				t.Fatal(inputErr)
 			}
 
-			model := loadedModel(t, data, Options{})
+			model := loadUnoptimizedModel(t, data, Options{})
 			session := modelSession(t, model)
 			step := session.plan.steps[0]
 			arguments := make([]*tensor.Tensor, len(step.Inputs))

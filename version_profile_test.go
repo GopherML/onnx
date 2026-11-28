@@ -325,7 +325,7 @@ func TestVersionProfileShapeWorkspaceAndDiagnostics(t *testing.T) {
 	wire := modelWire(t, "profiles/models/opset17_shape")
 	wire.Graph.Node[0].Attribute = []*onnxpb.AttributeProto{m3Attribute("start", 1), m3Attribute("end", 2)}
 	wire.Graph.Output[0].Type.GetTensorType().Shape = nil
-	model := loadedModel(t, modelBytes(t, wire), Options{})
+	model := loadUnoptimizedModel(t, modelBytes(t, wire), Options{})
 	session := modelSession(t, model)
 	inputs := map[string]*Tensor{"x": floatTensor(t, []int64{2, 2}, []float32{1, 2, 3, 4})}
 	original := session.plan.limits

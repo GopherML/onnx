@@ -467,7 +467,7 @@ func TestDestinationStorageMNISTBoundAndLifetimeMap(t *testing.T) {
 	// Static default/initializer overrides keep the same shapes; all retained
 	// immutable defaults and prepared weight Reshape remain separate destinations.
 	for position, call := range model.plan.calls {
-		if call.retained != nil && session.destinations.values[position] != nil {
+		if call != nil && call.retained != nil && session.destinations.values[position] != nil {
 			t.Fatal("immutable retained reshape became mutable")
 		}
 	}

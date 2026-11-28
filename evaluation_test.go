@@ -229,7 +229,7 @@ func TestEvaluationRetainedConstantsNeverBecomeDestinations(t *testing.T) {
 			for _, output := range wire.Graph.Output {
 				output.Type = &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(tt.dataType)}}}
 			}
-			model := loadedModel(t, modelBytes(t, wire), Options{})
+			model := loadUnoptimizedModel(t, modelBytes(t, wire), Options{})
 			plan := model.plan
 			sources := []*tensor.Tensor{plan.values[plan.indices["x"]].Default.Borrow(), plan.steps[0].Constant.Borrow()}
 			for repeat := 0; repeat < 3; repeat++ {
@@ -252,7 +252,7 @@ func TestEvaluationRetainedConstantsNeverBecomeDestinations(t *testing.T) {
 				}
 
 				for position, step := range plan.steps {
-					if err = run.execute(step); err != nil {
+					if err = run.execute(position, step); err != nil {
 						t.Fatal(err)
 					}
 
