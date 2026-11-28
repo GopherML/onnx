@@ -65,6 +65,9 @@ func (e *evaluation) run(inputs map[string]*Tensor, options RunOptions) (outputs
 		}
 
 		e.storage.after(position)
+		if e.metal != nil {
+			e.metal.after(position, e.plan.lifetimes)
+		}
 	}
 	e.storage.trim()
 	return e.publish(requested)

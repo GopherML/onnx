@@ -91,6 +91,7 @@ func (s *Session) Run(ctx context.Context, inputs map[string]*Tensor, options Ru
 	}
 
 	if s.plan.metal != nil {
+		s.metalCache.beginRun()
 		run.metal = newMetalEvaluation(ctx, s.plan.metal, s.metalCache, len(s.plan.values))
 	}
 
@@ -116,6 +117,11 @@ func (s *Session) Run(ctx context.Context, inputs map[string]*Tensor, options Ru
 		if closeErr := run.metal.close(); closeErr != nil {
 			_ = s.metalCache.close()
 			return nil, operationError("run", closeErr, "")
+		}
+
+		if trimErr := s.metalCache.trimUnused(); trimErr != nil {
+			_ = s.metalCache.close()
+			return nil, operationError("run", trimErr, "")
 		}
 
 		s.gpuStats = run.metal.stats

@@ -233,9 +233,6 @@ func benchmarkModelMode(b *testing.B, modelBytesData []byte, inputs map[string]*
 		b.Fatal(err)
 	}
 
-	b.ReportMetric(float64(modelStats.WeightBytes), "gpu_wt_B")
-	b.ReportMetric(float64(sessStats.ActivationBytes), "gpu_act_B")
-	b.ReportMetric(float64(sessStats.ScopeSubmits), "submits/op")
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
@@ -243,4 +240,9 @@ func benchmarkModelMode(b *testing.B, modelBytesData []byte, inputs map[string]*
 			b.Fatal(err)
 		}
 	}
+
+	b.ReportMetric(float64(modelStats.WeightBytes), "gpu_wt_B")
+	b.ReportMetric(float64(sessStats.ActivationBuffers), "gpu_act_bufs")
+	b.ReportMetric(float64(sessStats.ActivationBytes), "gpu_act_B")
+	b.ReportMetric(float64(sessStats.ScopeSubmits), "submits/op")
 }
