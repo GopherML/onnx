@@ -41,6 +41,8 @@ func newMetalPlan(
 	p.weights = make(map[int]*gpu.Tensor)
 	p.foldedConvs = make(map[int]foldedConv)
 	p.foldedBNStep = make(map[int]int)
+	p.fusedTransposeStep = make(map[int]fusedTransposeInfo)
+	p.fusedMatMulStep = make(map[int]int)
 	p.stats = GPUStats{
 		Active:          true,
 		WeightPrecision: options.WeightPrecision,
@@ -59,15 +61,24 @@ type foldedConv struct {
 	bias    *gpu.Tensor
 }
 
+type fusedTransposeInfo struct {
+	matMulStepIndex int
+	inputIndex      int
+	outputIndex     int
+	requiresRank2   bool
+}
+
 // metalPlan owns the immutable Metal device handle and pre-uploaded constant
 // weights shared across sessions of one loaded Model.
 type metalPlan struct {
-	device       *gpu.Device
-	options      ExecutionOptions
-	weights      map[int]*gpu.Tensor
-	foldedConvs  map[int]foldedConv
-	foldedBNStep map[int]int
-	stats        GPUStats
+	device             *gpu.Device
+	options            ExecutionOptions
+	weights            map[int]*gpu.Tensor
+	foldedConvs        map[int]foldedConv
+	foldedBNStep       map[int]int
+	fusedTransposeStep map[int]fusedTransposeInfo
+	fusedMatMulStep    map[int]int
+	stats              GPUStats
 }
 
 func (p *metalPlan) uploadConstants(
@@ -114,6 +125,10 @@ func (p *metalPlan) uploadConstants(
 		return err
 	}
 
+	if err = p.detectFusedTransposeMatMul(ctx, values, steps, lifetimes, outputNames); err != nil {
+		return err
+	}
+
 	for _, step := range steps {
 		if err = ctx.Err(); err != nil {
 			return err
@@ -134,6 +149,32 @@ func (p *metalPlan) uploadConstants(
 				if input := step.Inputs[0]; input >= 0 {
 					usedGeneral[input] = true
 					needsFloat32[input] = true
+				}
+
+				continue
+			}
+		}
+
+		if step.Operator == "Transpose" {
+			if _, fused := p.fusedTransposeStep[step.Index]; fused {
+				continue
+			}
+		}
+
+		if step.Operator == "MatMul" {
+			if trStepIdx, fused := p.fusedMatMulStep[step.Index]; fused {
+				if left := step.Inputs[0]; left >= 0 {
+					usedGeneral[left] = true
+					needsFloat32[left] = true
+				}
+
+				if right := p.fusedTransposeStep[trStepIdx].inputIndex; right >= 0 {
+					usedGeneral[right] = true
+					if constants[right] != nil && constants[right].Rank() >= 2 && constants[right].Rank() <= 6 {
+						reducedEligible[right] = true
+					} else {
+						needsFloat32[right] = true
+					}
 				}
 
 				continue
@@ -381,6 +422,125 @@ func (p *metalPlan) tryFoldPair(
 	p.recordWeight(wTensor, uint64(len(foldedWeights))*4)
 	p.recordWeight(bTensor, uint64(len(foldedBias))*4)
 	return nil
+}
+
+func (p *metalPlan) detectFusedTransposeMatMul(
+	ctx context.Context,
+	values []operators.Value,
+	steps []operators.Step,
+	lifetimes *valueLifetimes,
+	outputNames map[string]int,
+) (err error) {
+	if lifetimes == nil {
+		return nil
+	}
+
+	transposeByOutput := make(map[int]operators.Step)
+	for _, step := range steps {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+
+		if step.Operator == "Transpose" && len(step.Inputs) == 1 && step.Inputs[0] >= 0 && len(step.Outputs) == 1 && step.Outputs[0] >= 0 {
+			transposeByOutput[step.Outputs[0]] = step
+		}
+	}
+
+	if len(transposeByOutput) == 0 {
+		return nil
+	}
+
+	for _, mmStep := range steps {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+
+		if mmStep.Operator != "MatMul" || len(mmStep.Inputs) != 2 || mmStep.Inputs[0] < 0 || mmStep.Inputs[1] < 0 {
+			continue
+		}
+
+		leftIdx, btIdx := mmStep.Inputs[0], mmStep.Inputs[1]
+		if leftIdx == btIdx || btIdx >= len(values) || btIdx >= len(lifetimes.consumers) {
+			continue
+		}
+
+		trStep, hasTr := transposeByOutput[btIdx]
+		if !hasTr {
+			continue
+		}
+
+		if _, isOutput := outputNames[values[btIdx].Name]; isOutput {
+			continue
+		}
+
+		if lifetimes.consumers[btIdx] != 1 || lifetimes.owners[btIdx] != btIdx || lifetimes.pinned[btIdx] {
+			continue
+		}
+
+		bIdx := trStep.Inputs[0]
+		if bIdx < 0 || bIdx >= len(values) || leftIdx >= len(values) {
+			continue
+		}
+
+		leftInfo := values[leftIdx].Info
+		if leftInfo.DataType != Invalid && leftInfo.DataType != Float32 {
+			continue
+		}
+
+		if leftInfo.ShapeKnown && (len(leftInfo.Dimensions) < 2 || len(leftInfo.Dimensions) > 6) {
+			continue
+		}
+
+		bInfo := values[bIdx].Info
+		if bInfo.DataType != Invalid && bInfo.DataType != Float32 {
+			continue
+		}
+
+		if bInfo.ShapeKnown && (len(bInfo.Dimensions) < 2 || len(bInfo.Dimensions) > 6) {
+			continue
+		}
+
+		var requiresRank2 bool
+		if trStep.PermutationSet {
+			if len(trStep.Permutation) > 6 || !isLastTwoAxesSwap(trStep.Permutation) {
+				continue
+			}
+
+			if bInfo.ShapeKnown && len(bInfo.Dimensions) != len(trStep.Permutation) {
+				continue
+			}
+		} else {
+			requiresRank2 = true
+			if bInfo.ShapeKnown && len(bInfo.Dimensions) != 2 {
+				continue
+			}
+		}
+
+		p.fusedTransposeStep[trStep.Index] = fusedTransposeInfo{
+			matMulStepIndex: mmStep.Index,
+			inputIndex:      bIdx,
+			outputIndex:     btIdx,
+			requiresRank2:   requiresRank2,
+		}
+		p.fusedMatMulStep[mmStep.Index] = trStep.Index
+	}
+
+	return nil
+}
+
+func isLastTwoAxesSwap(perm []int64) (ok bool) {
+	rank := len(perm)
+	if rank < 2 {
+		return false
+	}
+
+	for axis := range rank - 2 {
+		if perm[axis] != int64(axis) {
+			return false
+		}
+	}
+
+	return perm[rank-2] == int64(rank-1) && perm[rank-1] == int64(rank-2)
 }
 
 func (p *metalPlan) classifyStepInputs(

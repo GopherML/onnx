@@ -3235,3 +3235,511 @@ func buildGeluTransformerEncoderBlockGraph(tb testing.TB, batch, seqLen, heads, 
 
 	return data
 }
+
+func TestMetalTransposeMatMulFusionParity(t *testing.T) {
+	requireMetal(t)
+
+	t.Run("attention_4d_last_two_axes", func(t *testing.T) {
+		const (
+			batch   int64 = 2
+			heads   int64 = 4
+			seqLen  int64 = 16
+			headDim int64 = 32
+		)
+
+		graphBytes := buildAttentionQKTransposeGraph(t, batch, heads, seqLen, headDim)
+		elemCount := int(batch * heads * seqLen * headDim)
+		inputs := map[string]*Tensor{
+			"q": floatTensor(t, []int64{batch, heads, seqLen, headDim}, deterministicFloats(elemCount, 5001)),
+			"k": floatTensor(t, []int64{batch, heads, seqLen, headDim}, deterministicFloats(elemCount, 5002)),
+			"v": floatTensor(t, []int64{batch, heads, seqLen, headDim}, deterministicFloats(elemCount, 5003)),
+		}
+
+		cpuModel := loadedModel(t, graphBytes, Options{Limits: largeModelLimits()})
+		cpuOutputs, err := modelSession(t, cpuModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuModel := loadedModel(t, graphBytes, Options{
+			Limits:    largeModelLimits(),
+			Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat32},
+		})
+		gpuSess := modelSession(t, gpuModel)
+		gpuOutputs, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sStats, err := gpuSess.GPUStats()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 5 graph ops (Transpose, MatMul, Mul, Softmax, MatMul) fuse to 4 DeviceOps
+		// (Transpose [0,1,3,2] eliminated via BatchedMatMulRightTranspose).
+		if sStats.DeviceOps != 4 || sStats.HostFallbackOps != 0 || sStats.ScopeSubmits != 1 || sStats.HostDownloads != 1 {
+			t.Fatalf("expected 4 fused DeviceOps in 1 scope with 0 fallbacks, got %+v", sStats)
+		}
+
+		// 3 uploaded inputs (q, k, v) + 2 pooled [B,H,S,S] buffers (scores/scaled/probs) + 1 output = 6 buffers
+		// (no [B,H,D,S] intermediate buffer allocated for K^T).
+		if sStats.ActivationBuffers != 6 {
+			t.Fatalf("expected 6 activation buffers (no K^T intermediate buffer), got %+v", sStats)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOutputs, gpuOutputs, 1e-5, 1e-5)
+	})
+
+	t.Run("rank2_explicit_perm_and_pooled_source_lifetime", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("rank2_tr_mm_pooled"),
+				Input: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("a", []int64{4, 8}),
+					makeFixedFloatValueInfo("b_in", []int64{6, 8}),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("y", []int64{4, 6}),
+				},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("b_bias", []int64{8}, deterministicFloats(8, 5101)),
+					makeFloatInitializer("a_bias", []int64{8}, deterministicFloats(8, 5102)),
+				},
+				Node: []*onnxpb.NodeProto{
+					// b_act is a non-pinned GPU activation whose only consumer is Transpose.
+					{Name: proto.String("b_add"), OpType: proto.String("Add"), Input: []string{"b_in", "b_bias"}, Output: []string{"b_act"}},
+					{
+						Name:   proto.String("b_tr"),
+						OpType: proto.String("Transpose"),
+						Input:  []string{"b_act"},
+						Output: []string{"b_t"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1, 0}},
+						},
+					},
+					// Intervening op between Transpose and MatMul verifies b_act root buffer is not retired early.
+					{Name: proto.String("a_add"), OpType: proto.String("Add"), Input: []string{"a", "a_bias"}, Output: []string{"a_act"}},
+					{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"a_act", "b_t"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		graphBytes := modelBytes(t, wire)
+		inputs := map[string]*Tensor{
+			"a":    floatTensor(t, []int64{4, 8}, deterministicFloats(32, 5103)),
+			"b_in": floatTensor(t, []int64{6, 8}, deterministicFloats(48, 5104)),
+		}
+
+		cpuModel := loadedModel(t, graphBytes, Options{})
+		cpuOutputs, err := modelSession(t, cpuModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuModel := loadedModel(t, graphBytes, Options{
+			Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat32},
+		})
+		gpuSess := modelSession(t, gpuModel)
+		gpuOutputs, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sStats, err := gpuSess.GPUStats()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Add(b) + Add(a) + fused MatMulRightTranspose = 3 DeviceOps (Transpose skipped).
+		if sStats.DeviceOps != 3 || sStats.HostFallbackOps != 0 || sStats.ScopeSubmits != 1 {
+			t.Fatalf("expected 3 DeviceOps (Transpose skipped), got %+v", sStats)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOutputs, gpuOutputs, 1e-5, 1e-5)
+	})
+
+	t.Run("rank2_omitted_perm", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("rank2_omitted_perm"),
+				Input: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("a", []int64{3, 5}),
+					makeFixedFloatValueInfo("b", []int64{7, 5}),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("y", []int64{3, 7}),
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("b_tr"), OpType: proto.String("Transpose"), Input: []string{"b"}, Output: []string{"b_t"}},
+					{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"a", "b_t"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		graphBytes := modelBytes(t, wire)
+		inputs := map[string]*Tensor{
+			"a": floatTensor(t, []int64{3, 5}, deterministicFloats(15, 5201)),
+			"b": floatTensor(t, []int64{7, 5}, deterministicFloats(35, 5202)),
+		}
+
+		cpuModel := loadedModel(t, graphBytes, Options{})
+		cpuOutputs, err := modelSession(t, cpuModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuModel := loadedModel(t, graphBytes, Options{
+			Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat32},
+		})
+		gpuSess := modelSession(t, gpuModel)
+		gpuOutputs, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sStats, err := gpuSess.GPUStats()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if sStats.DeviceOps != 1 || sStats.HostFallbackOps != 0 || sStats.ScopeSubmits != 1 {
+			t.Fatalf("expected 1 fused DeviceOp for omitted rank-2 perm, got %+v", sStats)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOutputs, gpuOutputs, 1e-5, 1e-5)
+	})
+}
+
+func TestMetalTransposeMatMulFusionSafety(t *testing.T) {
+	requireMetal(t)
+
+	t.Run("multi_consumer_transpose_not_fused", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("multi_consumer_tr"),
+				Input: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("a", []int64{3, 5}),
+					makeFixedFloatValueInfo("b", []int64{7, 5}),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("y", []int64{3, 7}),
+					makeFixedFloatValueInfo("r", []int64{5, 7}),
+				},
+				Node: []*onnxpb.NodeProto{
+					{
+						Name:      proto.String("b_tr"),
+						OpType:    proto.String("Transpose"),
+						Input:     []string{"b"},
+						Output:    []string{"b_t"},
+						Attribute: []*onnxpb.AttributeProto{{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1, 0}}},
+					},
+					{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"a", "b_t"}, Output: []string{"y"}},
+					{Name: proto.String("relu"), OpType: proto.String("Relu"), Input: []string{"b_t"}, Output: []string{"r"}},
+				},
+			},
+		}
+
+		graphBytes := modelBytes(t, wire)
+		inputs := map[string]*Tensor{
+			"a": floatTensor(t, []int64{3, 5}, deterministicFloats(15, 5301)),
+			"b": floatTensor(t, []int64{7, 5}, deterministicFloats(35, 5302)),
+		}
+
+		cpuOutputs, err := modelSession(t, loadedModel(t, graphBytes, Options{})).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuSess := modelSession(t, loadedModel(t, graphBytes, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+		gpuOutputs, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sStats, err := gpuSess.GPUStats()
+		if err != nil || sStats.DeviceOps != 3 || sStats.HostFallbackOps != 0 {
+			t.Fatalf("expected 3 unfolded DeviceOps, got %+v err=%v", sStats, err)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOutputs, gpuOutputs, 1e-5, 1e-5)
+	})
+
+	t.Run("graph_output_transpose_not_fused", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("graph_output_tr"),
+				Input: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("a", []int64{3, 5}),
+					makeFixedFloatValueInfo("b", []int64{7, 5}),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("y", []int64{3, 7}),
+					makeFixedFloatValueInfo("b_t", []int64{5, 7}),
+				},
+				Node: []*onnxpb.NodeProto{
+					{
+						Name:      proto.String("b_tr"),
+						OpType:    proto.String("Transpose"),
+						Input:     []string{"b"},
+						Output:    []string{"b_t"},
+						Attribute: []*onnxpb.AttributeProto{{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1, 0}}},
+					},
+					{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"a", "b_t"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		graphBytes := modelBytes(t, wire)
+		inputs := map[string]*Tensor{
+			"a": floatTensor(t, []int64{3, 5}, deterministicFloats(15, 5311)),
+			"b": floatTensor(t, []int64{7, 5}, deterministicFloats(35, 5312)),
+		}
+
+		cpuOutputs, err := modelSession(t, loadedModel(t, graphBytes, Options{})).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuSess := modelSession(t, loadedModel(t, graphBytes, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+		gpuOutputs, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sStats, err := gpuSess.GPUStats()
+		if err != nil || sStats.DeviceOps != 2 || sStats.HostFallbackOps != 0 {
+			t.Fatalf("expected 2 unfolded DeviceOps when Transpose output is graph output, got %+v err=%v", sStats, err)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOutputs, gpuOutputs, 1e-5, 1e-5)
+	})
+
+	t.Run("non_last_two_axes_not_fused", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("non_last_two_axes_tr"),
+				Input: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("q", []int64{2, 4, 6, 8}),
+					makeFixedFloatValueInfo("k", []int64{2, 6, 4, 8}),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("scores", []int64{2, 4, 6, 6}),
+				},
+				Node: []*onnxpb.NodeProto{
+					{
+						Name:      proto.String("k_tr"),
+						OpType:    proto.String("Transpose"),
+						Input:     []string{"k"},
+						Output:    []string{"k_t"},
+						Attribute: []*onnxpb.AttributeProto{{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{0, 2, 3, 1}}},
+					},
+					{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"q", "k_t"}, Output: []string{"scores"}},
+				},
+			},
+		}
+
+		graphBytes := modelBytes(t, wire)
+		inputs := map[string]*Tensor{
+			"q": floatTensor(t, []int64{2, 4, 6, 8}, deterministicFloats(2*4*6*8, 5321)),
+			"k": floatTensor(t, []int64{2, 6, 4, 8}, deterministicFloats(2*6*4*8, 5322)),
+		}
+
+		cpuOutputs, err := modelSession(t, loadedModel(t, graphBytes, Options{})).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuSess := modelSession(t, loadedModel(t, graphBytes, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+		gpuOutputs, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sStats, err := gpuSess.GPUStats()
+		if err != nil || sStats.DeviceOps != 2 || sStats.HostFallbackOps != 0 {
+			t.Fatalf("expected 2 unfolded DeviceOps for [0,2,3,1], got %+v err=%v", sStats, err)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOutputs, gpuOutputs, 1e-5, 1e-5)
+	})
+
+	t.Run("cpu_fallback_on_empty_dynamic_matmul_preserves_transpose", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("empty_dynamic_matmul_fallback"),
+				Input: []*onnxpb.ValueInfoProto{
+					makeDynamicFloatValueInfo("a", "m", 8),
+					makeFixedFloatValueInfo("b_in", []int64{6, 8}),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					makeDynamicFloatValueInfo("y", "m", 6),
+				},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("b_bias", []int64{8}, deterministicFloats(8, 5331)),
+				},
+				Node: []*onnxpb.NodeProto{
+					// b_act is GPU-resident when Transpose is deferred, then MatMul falls back to CPU on m=0.
+					{Name: proto.String("b_add"), OpType: proto.String("Add"), Input: []string{"b_in", "b_bias"}, Output: []string{"b_act"}},
+					{
+						Name:      proto.String("b_tr"),
+						OpType:    proto.String("Transpose"),
+						Input:     []string{"b_act"},
+						Output:    []string{"b_t"},
+						Attribute: []*onnxpb.AttributeProto{{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1, 0}}},
+					},
+					{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"a", "b_t"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		graphBytes := modelBytes(t, wire)
+		inputs := map[string]*Tensor{
+			"a":    floatTensor(t, []int64{0, 8}, nil),
+			"b_in": floatTensor(t, []int64{6, 8}, deterministicFloats(48, 5332)),
+		}
+
+		cpuOutputs, err := modelSession(t, loadedModel(t, graphBytes, Options{})).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuSess := modelSession(t, loadedModel(t, graphBytes, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+		gpuOutputs, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sStats, err := gpuSess.GPUStats()
+		if err != nil || sStats.HostFallbackOps != 1 {
+			t.Fatalf("expected 1 CPU fallback op for empty-batch MatMul, got %+v err=%v", sStats, err)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOutputs, gpuOutputs, 0, 0)
+	})
+}
+
+func TestMetalFoldedConstantConvBatchNormInterop(t *testing.T) {
+	requireMetal(t)
+
+	// Constant([4, 2, 3, 3]) -> Transpose([0, 1, 3, 2]) -> Conv -> BatchNormalization.
+	// ONNX-08 folds Constant+Transpose into a Constant, which ONNX-05 folds with BN
+	// into a single GPU Conv2D dispatch with 2 uploaded weight tensors (W_folded, B_folded).
+	const (
+		outC int64 = 4
+		inC  int64 = 2
+	)
+
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+		Graph: &onnxpb.GraphProto{
+			Name: proto.String("folded_const_conv_bn"),
+			Input: []*onnxpb.ValueInfoProto{
+				makeFixedFloatValueInfo("x", []int64{2, inC, 8, 8}),
+			},
+			Output: []*onnxpb.ValueInfoProto{
+				makeFixedFloatValueInfo("y", []int64{2, outC, 6, 6}),
+			},
+			Initializer: []*onnxpb.TensorProto{
+				makeFloatInitializer("bn_scale", []int64{outC}, []float32{1.2, 0.8, 1.5, 0.7}),
+				makeFloatInitializer("bn_bias", []int64{outC}, []float32{0.1, -0.2, 0.3, -0.4}),
+				makeFloatInitializer("bn_mean", []int64{outC}, []float32{0.05, -0.1, 0.2, 0.0}),
+				makeFloatInitializer("bn_var", []int64{outC}, []float32{0.5, 1.25, 0.75, 2.0}),
+			},
+			Node: []*onnxpb.NodeProto{
+				{
+					Name:   proto.String("const_w"),
+					OpType: proto.String("Constant"),
+					Output: []string{"w_raw"},
+					Attribute: []*onnxpb.AttributeProto{
+						{
+							Name: proto.String("value"),
+							Type: onnxpb.AttributeProto_TENSOR.Enum(),
+							T:    makeFloatInitializer("w_raw_t", []int64{outC, inC, 3, 3}, deterministicFloats(int(outC*inC*3*3), 5401)),
+						},
+					},
+				},
+				{
+					Name:   proto.String("tr_w"),
+					OpType: proto.String("Transpose"),
+					Input:  []string{"w_raw"},
+					Output: []string{"w_folded"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{0, 1, 3, 2}},
+					},
+				},
+				{
+					Name:   proto.String("conv"),
+					OpType: proto.String("Conv"),
+					Input:  []string{"x", "w_folded"},
+					Output: []string{"conv_out"},
+				},
+				{
+					Name:   proto.String("bn"),
+					OpType: proto.String("BatchNormalization"),
+					Input:  []string{"conv_out", "bn_scale", "bn_bias", "bn_mean", "bn_var"},
+					Output: []string{"y"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("epsilon"), Type: onnxpb.AttributeProto_FLOAT.Enum(), F: proto.Float32(1e-5)},
+					},
+				},
+			},
+		},
+	}
+
+	graphBytes := modelBytes(t, wire)
+	inputs := map[string]*Tensor{
+		"x": floatTensor(t, []int64{2, inC, 8, 8}, deterministicFloats(int(2*inC*8*8), 5402)),
+	}
+
+	cpuOutputs, err := modelSession(t, loadedModel(t, graphBytes, Options{})).Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, prec := range []struct {
+		precision WeightPrecision
+		atol      float64
+		rtol      float64
+	}{
+		{WeightFloat32, 1e-5, 1e-5},
+		{WeightFloat16, 1e-2, 1e-2},
+		{WeightBFloat16, 5e-2, 5e-2},
+	} {
+		t.Run(prec.precision.String(), func(t *testing.T) {
+			gpuModel := loadedModel(t, graphBytes, Options{
+				Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: prec.precision},
+			})
+			mStats := gpuModel.GPUStats()
+			if mStats.WeightTensors != 2 {
+				t.Fatalf("expected WeightTensors == 2 (folded weight + bias), got %+v", mStats)
+			}
+
+			gpuSess := modelSession(t, gpuModel)
+			gpuOutputs, runErr := gpuSess.Run(context.Background(), inputs, RunOptions{})
+			if runErr != nil {
+				t.Fatal(runErr)
+			}
+
+			sStats, statsErr := gpuSess.GPUStats()
+			if statsErr != nil || sStats.DeviceOps != 1 || sStats.HostFallbackOps != 0 || sStats.ScopeSubmits != 1 {
+				t.Fatalf("expected DeviceOps=1 HostFallbackOps=0 ScopeSubmits=1, got %+v err=%v", sStats, statsErr)
+			}
+
+			compareOutputsAgainstCPU(t, cpuOutputs, gpuOutputs, prec.atol, prec.rtol)
+		})
+	}
+}

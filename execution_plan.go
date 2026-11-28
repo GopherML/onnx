@@ -398,7 +398,7 @@ func (p *executionPlan) destinationBudget(ctx context.Context) (bytes int64) {
 			}
 
 			shape, size = call.cnn.shape, call.cnn.bytes
-		case "Add", "Relu", "MatMul":
+		case "Add", "Relu", "MatMul", "Gemm":
 			if call.numerical == nil {
 				return 0
 			}

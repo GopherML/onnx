@@ -831,3 +831,287 @@ func TestPyTorchStyleBlockResidencyLog(t *testing.T) {
 			ss.ActivationBuffers, ss.ActivationBytes, ms.WeightTensors, ms.WeightBytes, ms.ReducedPrecisionTensors)
 	}
 }
+
+func TestGraphOptimizerMatMulAddToGemmFusion(t *testing.T) {
+	type testcase struct {
+		name      string
+		aInfo     *onnxpb.ValueInfoProto
+		cShape    []int64
+		cFirst    bool
+		runBatch  int64
+		seedShift int
+	}
+
+	tests := []testcase{
+		{name: "bias_1d_right", aInfo: makeFixedFloatValueInfo("a", []int64{4, 8}), cShape: []int64{6}, runBatch: 4, seedShift: 1},
+		{name: "bias_1d_left_commutative", aInfo: makeFixedFloatValueInfo("a", []int64{4, 8}), cShape: []int64{6}, cFirst: true, runBatch: 4, seedShift: 2},
+		{name: "bias_scalar", aInfo: makeFixedFloatValueInfo("a", []int64{4, 8}), cShape: nil, runBatch: 4, seedShift: 3},
+		{name: "bias_1_n", aInfo: makeFixedFloatValueInfo("a", []int64{4, 8}), cShape: []int64{1, 6}, runBatch: 4, seedShift: 4},
+		{name: "bias_m_1", aInfo: makeFixedFloatValueInfo("a", []int64{4, 8}), cShape: []int64{4, 1}, runBatch: 4, seedShift: 5},
+		{name: "bias_m_n", aInfo: makeFixedFloatValueInfo("a", []int64{4, 8}), cShape: []int64{4, 6}, runBatch: 4, seedShift: 6},
+		{name: "dynamic_batch_bias_1d", aInfo: makeDynamicFloatValueInfo("a", "batch", 8), cShape: []int64{6}, runBatch: 5, seedShift: 7},
+		{name: "dynamic_batch_bias_1_n", aInfo: makeDynamicFloatValueInfo("a", "batch", 8), cShape: []int64{1, 6}, cFirst: true, runBatch: 5, seedShift: 8},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cCount := int64(1)
+			for _, d := range tt.cShape {
+				cCount *= d
+			}
+
+			addInputs := []string{"prod", "c"}
+			if tt.cFirst {
+				addInputs = []string{"c", "prod"}
+			}
+
+			outInfo := makeFixedFloatValueInfo("y", []int64{4, 6})
+			if tt.runBatch != 4 {
+				outInfo = makeDynamicFloatValueInfo("y", "batch", 6)
+			}
+
+			wire := &onnxpb.ModelProto{
+				IrVersion:   proto.Int64(8),
+				OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+				Graph: &onnxpb.GraphProto{
+					Name:   proto.String("matmul_add_gemm_" + tt.name),
+					Input:  []*onnxpb.ValueInfoProto{tt.aInfo},
+					Output: []*onnxpb.ValueInfoProto{outInfo},
+					Initializer: []*onnxpb.TensorProto{
+						makeFloatInitializer("b", []int64{8, 6}, deterministicFloats(48, 6100+tt.seedShift)),
+						makeFloatInitializer("c", tt.cShape, deterministicFloats(int(cCount), 6200+tt.seedShift)),
+					},
+					Node: []*onnxpb.NodeProto{
+						{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"a", "b"}, Output: []string{"prod"}},
+						{Name: proto.String("add"), OpType: proto.String("Add"), Input: addInputs, Output: []string{"y"}},
+					},
+				},
+			}
+
+			graphBytes := modelBytes(t, wire)
+			optModel := loadedModel(t, graphBytes, Options{})
+			if len(optModel.plan.steps) != 1 || optModel.plan.steps[0].Operator != "Gemm" {
+				t.Fatalf("expected 1 fused Gemm step, got %d steps (%v)", len(optModel.plan.steps), optModel.plan.steps)
+			}
+
+			step := optModel.plan.steps[0]
+			if step.Gemm.Alpha != 1 || step.Gemm.Beta != 1 || step.Gemm.TransposeA || step.Gemm.TransposeB {
+				t.Fatalf("unexpected fused Gemm config: %+v", step.Gemm)
+			}
+
+			inputs := map[string]*Tensor{
+				"a": floatTensor(t, []int64{tt.runBatch, 8}, deterministicFloats(int(tt.runBatch*8), 6300+tt.seedShift)),
+			}
+
+			unoptModel := loadUnoptimizedModel(t, graphBytes, Options{})
+			unoptOut, err := modelSession(t, unoptModel).Run(context.Background(), inputs, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			optOut, err := modelSession(t, optModel).Run(context.Background(), inputs, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			compareOutputsAgainstCPU(t, unoptOut, optOut, 1e-6, 1e-6)
+
+			if metalAvailable() {
+				for _, prec := range []struct {
+					precision WeightPrecision
+					atol      float64
+				}{
+					{WeightFloat32, 1e-5},
+					{WeightFloat16, 1e-2},
+					{WeightBFloat16, 5e-2},
+				} {
+					gpuModel := loadedModel(t, graphBytes, Options{
+						Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: prec.precision},
+					})
+					mStats := gpuModel.GPUStats()
+					if prec.precision != WeightFloat32 && mStats.ReducedPrecisionTensors != 1 {
+						t.Fatalf("%s: expected 1 reduced-precision weight (B only, C stays FP32), got %+v", prec.precision, mStats)
+					}
+
+					gpuSess := modelSession(t, gpuModel)
+					gpuOut, runErr := gpuSess.Run(context.Background(), inputs, RunOptions{})
+					if runErr != nil {
+						t.Fatal(runErr)
+					}
+
+					sStats, statsErr := gpuSess.GPUStats()
+					if statsErr != nil || sStats.DeviceOps != 1 || sStats.HostFallbackOps != 0 || sStats.ScopeSubmits != 1 {
+						t.Fatalf("%s: expected 1 Metal DeviceOp, got %+v err=%v", prec.precision, sStats, statsErr)
+					}
+
+					compareOutputsAgainstCPU(t, unoptOut, gpuOut, prec.atol, prec.atol)
+				}
+			}
+		})
+	}
+}
+
+func TestGraphOptimizerMatMulAddToGemmSafety(t *testing.T) {
+	t.Run("multi_consumer_matmul_not_fused", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("multi_consumer_mm"),
+				Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("a", []int64{3, 4})},
+				Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{3, 5}), makeFixedFloatValueInfo("r", []int64{3, 5})},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("b", []int64{4, 5}, deterministicFloats(20, 6401)),
+					makeFloatInitializer("c", []int64{5}, deterministicFloats(5, 6402)),
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"a", "b"}, Output: []string{"prod"}},
+					{Name: proto.String("add"), OpType: proto.String("Add"), Input: []string{"prod", "c"}, Output: []string{"y"}},
+					{Name: proto.String("relu"), OpType: proto.String("Relu"), Input: []string{"prod"}, Output: []string{"r"}},
+				},
+			},
+		}
+
+		model := loadedModel(t, modelBytes(t, wire), Options{})
+		if len(model.plan.steps) != 3 || model.plan.steps[0].Operator != "MatMul" || model.plan.steps[1].Operator != "Add" {
+			t.Fatalf("expected multi-consumer MatMul+Add to remain unfused, got %d steps", len(model.plan.steps))
+		}
+	})
+
+	t.Run("graph_output_matmul_not_fused", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("graph_output_mm"),
+				Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("a", []int64{3, 4})},
+				Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{3, 5}), makeFixedFloatValueInfo("prod", []int64{3, 5})},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("b", []int64{4, 5}, deterministicFloats(20, 6411)),
+					makeFloatInitializer("c", []int64{5}, deterministicFloats(5, 6412)),
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"a", "b"}, Output: []string{"prod"}},
+					{Name: proto.String("add"), OpType: proto.String("Add"), Input: []string{"prod", "c"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		model := loadedModel(t, modelBytes(t, wire), Options{})
+		if len(model.plan.steps) != 2 || model.plan.steps[0].Operator != "MatMul" || model.plan.steps[1].Operator != "Add" {
+			t.Fatalf("expected graph-output MatMul+Add to remain unfused, got %d steps", len(model.plan.steps))
+		}
+	})
+
+	t.Run("rank3_matmul_add_not_fused", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("rank3_mm_add"),
+				Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("a", []int64{2, 3, 4})},
+				Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{2, 3, 5})},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("b", []int64{4, 5}, deterministicFloats(20, 6421)),
+					makeFloatInitializer("c", []int64{5}, deterministicFloats(5, 6422)),
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"a", "b"}, Output: []string{"prod"}},
+					{Name: proto.String("add"), OpType: proto.String("Add"), Input: []string{"prod", "c"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		model := loadedModel(t, modelBytes(t, wire), Options{})
+		if len(model.plan.steps) != 2 || model.plan.steps[0].Operator != "MatMul" || model.plan.steps[1].Operator != "Add" {
+			t.Fatalf("expected rank-3 MatMul+Add to remain unfused, got %d steps", len(model.plan.steps))
+		}
+	})
+
+	t.Run("dynamic_rank_matmul_add_not_fused", func(t *testing.T) {
+		// Reshape with a dynamic-length target shape produces an intermediate with unknown rank.
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("dynamic_rank_mm_add"),
+				Input: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("x", []int64{8}),
+					makeDynamicInt64VectorValueInfo("target_shape", "rank"),
+				},
+				Output: []*onnxpb.ValueInfoProto{makeDynamicFloatValueInfo("y", "m", 5)},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("b", []int64{4, 5}, deterministicFloats(20, 6431)),
+					makeFloatInitializer("c", []int64{5}, deterministicFloats(5, 6432)),
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("resh"), OpType: proto.String("Reshape"), Input: []string{"x", "target_shape"}, Output: []string{"a"}},
+					{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"a", "b"}, Output: []string{"prod"}},
+					{Name: proto.String("add"), OpType: proto.String("Add"), Input: []string{"prod", "c"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		graphBytes := modelBytes(t, wire)
+		model := loadedModel(t, graphBytes, Options{})
+		if len(model.plan.steps) != 3 || model.plan.steps[1].Operator != "MatMul" || model.plan.steps[2].Operator != "Add" {
+			t.Fatalf("expected dynamic-rank MatMul+Add to remain unfused, got %d steps", len(model.plan.steps))
+		}
+
+		targetShape, err := NewInt64([]int64{2}, []int64{2, 4})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		inputs := map[string]*Tensor{
+			"x":            floatTensor(t, []int64{8}, deterministicFloats(8, 6433)),
+			"target_shape": targetShape,
+		}
+		if _, err = modelSession(t, model).Run(context.Background(), inputs, RunOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("bidirectional_broadcast_not_fused", func(t *testing.T) {
+		// MatMul([1, 3], [3, 4]) -> [1, 4]; Add([1, 4], [2, 4]) -> [2, 4].
+		// Gemm only allows unidirectional broadcast of C to [1, 4], so fusing would fail at runtime.
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("bidirectional_broadcast_mm_add"),
+				Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("a", []int64{1, 3})},
+				Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{2, 4})},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("b", []int64{3, 4}, deterministicFloats(12, 6441)),
+					makeFloatInitializer("c", []int64{2, 4}, deterministicFloats(8, 6442)),
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"a", "b"}, Output: []string{"prod"}},
+					{Name: proto.String("add"), OpType: proto.String("Add"), Input: []string{"prod", "c"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		graphBytes := modelBytes(t, wire)
+		optModel := loadedModel(t, graphBytes, Options{})
+		if len(optModel.plan.steps) != 2 || optModel.plan.steps[0].Operator != "MatMul" || optModel.plan.steps[1].Operator != "Add" {
+			t.Fatalf("expected bidirectional-broadcast MatMul+Add to remain unfused, got %d steps", len(optModel.plan.steps))
+		}
+
+		inputs := map[string]*Tensor{
+			"a": floatTensor(t, []int64{1, 3}, deterministicFloats(3, 6443)),
+		}
+		unoptOut, err := modelSession(t, loadUnoptimizedModel(t, graphBytes, Options{})).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		optOut, err := modelSession(t, optModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		compareOutputsAgainstCPU(t, unoptOut, optOut, 0, 0)
+	})
+}

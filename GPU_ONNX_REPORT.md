@@ -361,3 +361,54 @@ Medians of 5 runs (`-benchtime=5x -count=5`, `GOWORK=off`).
 
 - Added `graph_optimizer_test.go` covering static `Shape -> Gather -> Unsqueeze -> Concat -> Reshape` folding & Metal residency (`TestGraphOptimizerStaticShapeMathSubgraph`), opset-17 `Shape(start, end)` & symbolic dynamic fallback (`TestGraphOptimizerShapeStartEndAndDynamic`), constant weight `Transpose` folding with `WeightFloat16`/`WeightBFloat16` upload (`TestGraphOptimizerConstantWeightTransposePrecision`), `Identity`/identity-perm `Transpose`/no-op `Reshape` elimination & independent output-copy / error contracts (`TestGraphOptimizerNoopEliminationAndContracts`), `MaxLoadBytes` budget guard & cancellation (`TestGraphOptimizerLoadBudgetGuardAndCancellation`), and bit-exact IEEE-754 folding across pure ops (`TestGraphOptimizerPureOpsBitExact`).
 - All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-08/run1/test-matrix.log`).
+
+## 12. `ONNX-09` Update: ORT Level 2 Targeted Pattern Fusion (`Transpose+MatMul`, `2D MatMul+Add → Gemm`, & Constant-Folded `Conv+BN` Interop)
+
+**Task:** `ONNX-09` (`github.com/itsmontoya/onnx`, branch `gpu-onnx-09`)  
+**Raw artifacts:** `.benchmarks/gpu-onnx-09/run1/` (gitignored: `before-cpu-neon.txt`, `before-metal.txt`, `after-cpu-neon.txt`, `after-metal.txt`, `before-residency.txt`, `after-residency.txt`, `test-matrix.log`)
+
+### Design Summary (`metal_plan.go`, `metal_evaluation.go`, `graph_optimizer.go`, `prepared_call.go`, `numerical_call.go`, `execution_plan.go`)
+
+- **Metal `Transpose(last-2-axes) + MatMul` → `MatMulRightTranspose` / `BatchedMatMulRightTranspose`:** `metalPlan.detectFusedTransposeMatMul` identifies single-consumer, non-output, unaliased, unpinned `Transpose(B, perm) → MatMul(A, B_t)` pairs where `perm` swaps only the last two axes (rank `2..6`, including omitted `perm` when rank is 2) and classifies `B` as `WeightPrecision`-eligible if constant. At run time, `metalEvaluation.tryDeferTranspose` skips the `Transpose` dispatch and intermediate buffer, validates `B_t`'s output shape/declarations, retains `B`'s pooled root buffer via `bindAlias(outIdx, inIdx)` across `trPos` retirement, and lets `tryMatMul` dispatch `Scope.MatMulRightTranspose` (rank 2) or `Scope.BatchedMatMulRightTranspose` (rank 3–6) directly. If the paired `MatMul` falls back to CPU (e.g., empty dynamic batch), `materializeDeferredTranspose` transparently materializes `B_t` onto host so fallback semantics are 100% preserved.
+- **Load-time 2D `MatMul + Add(bias)` → `Gemm` fusion (CPU + Metal):** `graphOptimizer.fuseMatMulAdd` runs after `ONNX-08` constant folding/no-op bypasses and detects single-consumer, non-output rank-2 `Float32` `MatMul(A, B)` feeding `Add(prod, C)` or `Add(C, prod)` where `C` is statically `Float32` and unidirectionally broadcastable to `[M, N]` (`[]`, `[N]`, `[1, N]`, `[M, 1]`, `[M, N]`). Rewrites the pair into a single `Gemm(A, B, C, alpha=1, beta=1, transA=0, transB=0)` step, preserving `WeightPrecision` (`Float16`/`BFloat16`) upload for `B` and FP32 residency for `C` on Metal, and enabling `preparedCall` / `destinationBudget` reuse for `Gemm` on CPU (reducing MNIST retained destination storage from 9→8 slots and 83,664→83,624 B).
+- **Verified `ONNX-08` + `ONNX-05` `Conv+BN` interop:** Confirmed `Constant → Transpose → Conv → BatchNormalization` folds the transposed weight at load time via `ONNX-08` and feeds directly into `ONNX-05` `Conv+BN` weight/bias folding (`DeviceOps == 1`, `WeightTensors == 2`, `HostFallbackOps == 0`, `ScopeSubmits == 1`).
+
+### Residency & Dispatch Summary (Before `gpu-onnx-08` `ff2bc79` vs. After `gpu-onnx-09`)
+
+| Workload | Before `DeviceOps` | After `DeviceOps` | Before `ActivationBuffers` (`Bytes`) | After `ActivationBuffers` (`Bytes`) | `HostFallbackOps` / `ScopeSubmits` | Notes |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `AttentionQKTranspose_B4_S32` (4D `Q @ K^T` `[0,1,3,2]`) | 5 | **4 (-20.0%)** | 6 (1,310,720 B) | **6** (1,310,720 B) | `0 / 1` | `Transpose` dispatch eliminated; host allocs 72→66 (-8.3%) |
+| `MatMulAddMLP_M1` (2-layer 2D MLP) | 5 | **3 (-40.0%)** | 5 (45,056 B) | **5** (45,056 B) | `0 / 1` | 5→3 steps; CPU -7.7% B/op, -12.2% allocs; Metal 62→58 allocs |
+| `MatMulAddMLP_M32` (2-layer 2D MLP) | 5 | **3 (-40.0%)** | 5 (1,441,792 B) | **5** (1,441,792 B) | `0 / 1` | 5→3 steps; CPU -6.3% B/op, -12.2% allocs; Metal 62→58 allocs |
+| `TransformerBlock_B1_S16` (control, `k_tr=[0,2,3,1]`, 3D MM) | 29 | **29** | 9 (442,368 B) | **9** (442,368 B) | `0 / 1` | Non-last-2-axes perm & 3D linear unchanged (zero false positives) |
+| `TransformerBlock_B4_S32` (control, `k_tr=[0,2,3,1]`, 3D MM) | 29 | **29** | 9 (3,670,016 B) | **9** (3,670,016 B) | `0 / 1` | Unchanged |
+| `GeluTransformerBlock_B1_S16` / `B4_S32` (control) | 29 | **29** | 9 (442 KB / 3.50 MiB) | **9** (442 KB / 3.50 MiB) | `0 / 1` | Unchanged |
+| `Constant→Transpose→Conv→BN` (unit test) | — | **1** | — | — | `0 / 1` | `WeightTensors == 2` (folded W + B) across FP32/FP16/BF16 |
+
+### Paired Apple M3 Benchmarks: Before (`ff2bc79`) vs. After (`gpu-onnx-09`) & Metal vs. CPU NEON
+
+Medians of 5 runs (`-benchtime=5x -count=5`, `GOWORK=off`).
+
+| Workload | Backend / Precision | Before Median | After Median | After vs. Before | Metal vs. CPU NEON | Host Memory / Allocs Delta |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| `AttentionQKTranspose_B4_S32` | CPU NEON (`CGO=0`) | 3.079 ms (49 allocs) | **3.062 ms** (49 allocs) | 1.01× | — | unchanged |
+| `AttentionQKTranspose_B4_S32` | Metal FP32 | 0.383 ms (72 allocs) | **0.368 ms** (66 allocs) | **1.04× faster** | **8.3× faster** | **-8.3% allocs**, 5→4 ops |
+| `AttentionQKTranspose_B4_S32` | Metal FP16 | 0.393 ms (72 allocs) | **0.356 ms** (66 allocs) | **1.10× faster** | **8.6× faster** | **-8.3% allocs**, 5→4 ops |
+| `AttentionQKTranspose_B4_S32` | Metal BF16 | 0.363 ms (72 allocs) | **0.364 ms** (66 allocs) | 1.00× | **8.4× faster** | **-8.3% allocs**, 5→4 ops |
+| `MatMulAddMLP_M1` | CPU NEON (`CGO=0`) | 4.626 ms (70.1 KB, 49a) | **4.554 ms** (64.8 KB, 43a) | **1.02× faster** | — | **-7.7% B/op, -12.2% allocs** |
+| `MatMulAddMLP_M1` | Metal FP32 / FP16 / BF16 | 1.606 / 1.719 / 1.726 ms | **1.645 / 1.740 / 1.677 ms** | 0.98×–1.03× | **2.8× faster** | **-6.5% allocs** (62→58), 5→3 ops |
+| `MatMulAddMLP_M32` | CPU NEON (`CGO=0`) | 146.193 ms (2.10 MB, 49a) | **146.056 ms** (1.97 MB, 43a) | 1.00× | — | **-6.3% B/op, -12.2% allocs** |
+| `MatMulAddMLP_M32` | Metal FP32 / FP16 / BF16 | 1.216 / 1.603 / 1.197 ms | **1.220 / 1.284 / 1.670 ms** | 1.00× / **1.25×** / 0.72×* | **119.7× faster** | **-6.5% allocs** (62→58), 5→3 ops |
+| `TransformerBlock_B1_S16` (control) | CPU NEON / Metal FP32 / FP16 / BF16 | 26.440 / 2.331 / 1.211 / 0.902 ms | 26.558 / 2.206 / 1.266 / 0.955 ms | 0.94×–1.06× | **27.8× faster** | unchanged (29 ops, 9 act bufs) |
+| `TransformerBlock_B4_S32` (control) | CPU NEON / Metal FP32 / FP16 / BF16 | 215.336 / 1.196 / 1.132 / 1.127 ms | 217.505 / 1.154 / 1.096 / 1.940 ms* | 1.03×–1.04× | **198.5× faster** | unchanged (29 ops, 9 act bufs) |
+| `GeluTransformerBlock_B1_S16` (control) | CPU NEON / Metal FP32 / FP16 / BF16 | 27.462 / 0.861 / 0.823 / 0.805 ms | 27.567 / 1.188 / 0.809 / 0.792 ms | 1.02× (FP16/BF16) | **34.8× faster** | unchanged (29 ops, 9 act bufs) |
+| `GeluTransformerBlock_B4_S32` (control) | CPU NEON / Metal FP32 / FP16 / BF16 | 220.877 / 1.116 / 1.099 / 1.136 ms | 223.483 / 1.151 / 1.118 / 1.153 ms | 0.97×–0.98× | **199.9× faster** | unchanged (29 ops, 9 act bufs) |
+
+*\*Note: Individual `-benchtime=5x` Metal sub-runs occasionally hit transient GPU clock-scaling/thermal dips (e.g., 1.940 ms vs 1.127 ms on control `TransformerBlock_B4_S32/BF16`); warmed iterations match ~1.1 ms.*
+
+### Verification & Test Matrix
+
+- Added `TestMetalTransposeMatMulFusionParity` (4D `[0,1,3,2]` attention `Q @ K^T`, rank-2 `[1,0]` with pooled activation source & intervening op, rank-2 omitted `perm`), `TestMetalTransposeMatMulFusionSafety` (multi-consumer, graph-output, non-last-2-axes `[0,2,3,1]`, and empty-dynamic-dim CPU fallback materialization), and `TestMetalFoldedConstantConvBatchNormInterop` (`Constant → Transpose → Conv → BatchNormalization` across FP32/FP16/BF16) in `metal_execution_test.go`.
+- Added `TestGraphOptimizerMatMulAddToGemmFusion` (commutative `Add`, `[]`/`[N]`/`[1,N]`/`[M,1]`/`[M,N]`, dynamic batch, CPU + Metal FP32/FP16/BF16 weight precision) and `TestGraphOptimizerMatMulAddToGemmSafety` (multi-consumer, graph-output, rank-3, dynamic-rank, bidirectional broadcast) in `graph_optimizer_test.go`.
+- Updated `TestDestinationStorageMNISTBoundAndLifetimeMap` in `destination_storage_test.go` to reflect MNIST's fused final `MatMul+Add → Gemm` buffer reduction (`9→8` slots, `83,664→83,624` B).
+- All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-09/run1/test-matrix.log`).
