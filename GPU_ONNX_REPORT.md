@@ -243,3 +243,34 @@ Medians of 5 runs (`-benchtime=5x -count=5`, `GOWORK=off`).
 - Added `TestMetalConvBatchNormFoldingSafety` (graph-output `Conv`, multi-consumer skip-connection `Conv`, dynamic `BN` scale, non-positive `variance + epsilon`, and `Conv` CPU fallback on empty batch ensuring `BN` is not skipped).
 - Tightened `TestMetalConcatAndResNetBottleneckParity` to assert `DeviceOps == 13` (3 fewer dispatches) and `WeightTensors == 8`.
 - All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-05/run1/test-matrix.log`).
+
+## 9. `ONNX-06` Update: Lifetime-Aware `metalCache` Activation Buffer Pooling
+
+**Task:** `ONNX-06` (`github.com/itsmontoya/onnx`, branch `gpu-onnx-06`)  
+**Raw artifacts:** `.benchmarks/gpu-onnx-06/run1/` (gitignored: `before-metal.txt`, `after-metal.txt`, `before-stats.txt`, `test-matrix.log`)
+
+### Design Summary (`metal_cache.go`, `metal_evaluation.go`, `evaluation.go`, `session.go`)
+
+- **Element-count pooled free-list with exact-shape preference:** Replaced the per-`{step, slot}` activation buffer table in `metalCache` with a free-list keyed by element count (`free map[int64][]*gpu.Tensor`). Exact-shape hits are returned directly with zero view allocation; same-element-count buffers with a different shape (e.g. Transformer `[B, S, hidden]` ↔ `[B, heads, S, headDim]` ↔ `[B, heads, headDim, S]` ↔ `[B, S, heads, headDim]`, or ResNet `[B, 32, 32, 32]` ↔ `[B, 128, 16, 16]`) are reused via zero-copy `Tensor.View(shape)`.
+- **Refcounted root ownership for aliases & views:** `metalEvaluation` maps each live value index to its root pooled `*gpu.Tensor` (`roots`) and maintains a per-root reference count (`refs`). Zero-copy views (`Reshape`, `Flatten`, `Squeeze`, `Unsqueeze`), `Identity`, and folded `BatchNormalization` increment the root's reference count; `evaluation.run` calls `metalEvaluation.after(position, lifetimes)` *after* each step finishes encoding to retire dead values via `valueLifetimes.retire[position]`, and `tryGemm` releases step-local scratch buffers (`leftT`, `prodDst`, `scaleDst`, `scaledBias`) immediately after encoding. A root buffer returns to `metalCache` only when its live reference count reaches `0` (and pinned graph outputs never retire mid-run).
+- **Non-aliasing & `Scope` upload safety:** Destinations are always acquired *before* retiring the step's inputs, guaranteeing same-op non-aliasing while allowing subsequent GPU ops in the same `gpu.Scope` to reuse retired buffers safely. Buffers returned to the pool while `m.scope` is open are tracked in `m.scopeLeased` and skipped by `acquireForUpload` so host `Upload` calls never race against an unsubmitted `Scope` (`gpu.ErrBusy`), without adding extra `Scope` submits.
+- **Bounded dynamic-shape retention & clean error reset:** `metalCache.beginRun()` and `metalCache.trimUnused()` evict unused buffers after dynamic batch-size switches (O(1) fast path when all buffers are active). On run error or `Session.Close()`, `metalEvaluation.close()` closes the `Scope` and all per-run views before `metalCache.close()` releases every pooled buffer cleanly.
+
+### Paired Apple M3 GPU Activation Memory & Latency (Before `ccc8e7f` vs. After `gpu-onnx-06`)
+
+Medians of 5 runs (`-benchtime=5x -count=5`, `GOWORK=off`, `CGO_ENABLED=1 -tags=metal`).
+
+| Workload | Before `ActivationBuffers` | After `ActivationBuffers` | Buffer Delta | Before `ActivationBytes` | After `ActivationBytes` | Memory Saved | Before Median Latency (FP32 / FP16 / BF16) | After Median Latency (FP32 / FP16 / BF16) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `TransformerBlock_B1_S16` (29 ops) | 26 | **9** | **-65.4%** | 1,073,152 B (1.02 MiB) | **442,368 B** (0.42 MiB) | **-58.8%** | 2.164 / 1.064 / 0.928 ms | **2.159 / 1.031 / 0.825 ms** |
+| `TransformerBlock_B4_S32` (29 ops) | 26 | **9** | **-65.4%** | 8,781,824 B (8.38 MiB) | **3,670,016 B** (3.50 MiB) | **-58.2%** | 1.172 / 1.114 / 1.146 ms | **1.176 / 1.109 / 1.118 ms** |
+| `ResNetBottleneck_B1` (16 ops / 13 dispatches) | 14 | **10** | **-28.6%** | 1,835,584 B (1.75 MiB) | **1,180,224 B** (1.13 MiB) | **-35.7%** | 0.361 / 0.357 / 0.362 ms | **0.357 / 0.353 / 0.357 ms** |
+| `ResNetBottleneck_B16` (16 ops / 13 dispatches) | 14 | **10** | **-28.6%** | 29,369,344 B (28.01 MiB) | **18,883,584 B** (18.01 MiB) | **-35.7%** | 1.903 / 1.924 / 2.206 ms | **1.933 / 1.914 / 1.882 ms** |
+| `MNIST_CNN_B32` (shallow pyramid, control) | 9 | **9** | 0.0% | 2,744,832 B (2.62 MiB) | **2,744,832 B** (2.62 MiB) | 0.0% | 0.589 / 0.590 / 0.581 ms | **0.593 / 0.587 / 0.573 ms** |
+| `DeepResidualChain` (8 layers / 24 ops, unit test) | 25 | **4** | **-84.0%** | 25,600 B | **4,096 B** | **-84.0%** | — | — |
+
+### Verification & Test Matrix
+
+- Added `Test_metalCache_PoolReuseAndTrim` (`metal_cache_test.go`) covering exact-shape preference, same-element-count fallback, `acquireForUpload` skipping scope-leased buffers, `trimUnused`, and reset-on-close reuse.
+- Added `TestMetalLifetimePoolingMemoryReduction` (`transformer_block`, `resnet_bottleneck`, `deep_residual_chain`) and `TestMetalLifetimePoolingTrickyGraphs` (`parent_retires_before_chained_views_and_aliases`, `dynamic_batch_trim_and_concurrent_sessions`, `mid_run_error_resets_pool_and_recovers`).
+- All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-06/run1/test-matrix.log`).

@@ -18,7 +18,10 @@ func newMetalEvaluation(ctx context.Context, plan *metalPlan, cache *metalCache,
 	m.plan = plan
 	m.cache = cache
 	m.values = make([]*gpu.Tensor, valueCount)
+	m.roots = make([]*gpu.Tensor, valueCount)
 	m.shapes = make([][]int64, valueCount)
+	m.refs = make(map[*gpu.Tensor]int)
+	m.scopeLeased = make(map[*gpu.Tensor]bool)
 	m.stats.Active = true
 	return &m
 }
@@ -31,7 +34,10 @@ type metalEvaluation struct {
 	cache         *metalCache
 	scope         *gpu.Scope
 	values        []*gpu.Tensor
+	roots         []*gpu.Tensor
 	shapes        [][]int64
+	refs          map[*gpu.Tensor]int
+	scopeLeased   map[*gpu.Tensor]bool
 	views         []*gpu.Tensor
 	foldedConvRan map[int]bool
 	stats         SessionGPUStats
@@ -87,6 +93,7 @@ func (m *metalEvaluation) tryIdentity(e *evaluation, step operators.Step) (handl
 	m.values[outIdx] = m.values[inIdx]
 	m.shapes[outIdx] = shape
 	e.storage.values[outIdx] = e.storage.values[inIdx]
+	m.bindAlias(outIdx, inIdx)
 	m.stats.DeviceOps++
 	return true, nil
 }
@@ -108,15 +115,16 @@ func (m *metalEvaluation) tryActivation(e *evaluation, step operators.Step) (han
 	}
 
 	var (
-		input *gpu.Tensor
-		dst   *gpu.Tensor
+		input   *gpu.Tensor
+		dst     *gpu.Tensor
+		dstRoot *gpu.Tensor
 	)
 
-	if input, err = m.ensureDeviceInput(e, step.Index, 0, inIdx); err != nil {
+	if input, err = m.ensureDeviceInput(e, inIdx); err != nil {
 		return true, err
 	}
 
-	if dst, err = m.cache.acquire(step.Index, 0, inShape); err != nil {
+	if dst, dstRoot, err = m.acquireBuffer(inShape); err != nil {
 		return true, fmt.Errorf("allocate Metal %s destination: %w", step.Operator, err)
 	}
 
@@ -137,7 +145,7 @@ func (m *metalEvaluation) tryActivation(e *evaluation, step operators.Step) (han
 		return true, fmt.Errorf("encode Metal %s: %w", step.Operator, err)
 	}
 
-	return true, m.publishGPUValue(e, step.Outputs[0], dst, inShape)
+	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, inShape)
 }
 
 func (m *metalEvaluation) trySoftmax(e *evaluation, step operators.Step) (handled bool, err error) {
@@ -162,15 +170,16 @@ func (m *metalEvaluation) trySoftmax(e *evaluation, step operators.Step) (handle
 	}
 
 	var (
-		input *gpu.Tensor
-		dst   *gpu.Tensor
+		input   *gpu.Tensor
+		dst     *gpu.Tensor
+		dstRoot *gpu.Tensor
 	)
 
-	if input, err = m.ensureDeviceInput(e, step.Index, 0, inIdx); err != nil {
+	if input, err = m.ensureDeviceInput(e, inIdx); err != nil {
 		return true, err
 	}
 
-	if dst, err = m.cache.acquire(step.Index, 0, inShape); err != nil {
+	if dst, dstRoot, err = m.acquireBuffer(inShape); err != nil {
 		return true, fmt.Errorf("allocate Metal Softmax destination: %w", err)
 	}
 
@@ -188,7 +197,7 @@ func (m *metalEvaluation) trySoftmax(e *evaluation, step operators.Step) (handle
 		return true, fmt.Errorf("encode Metal Softmax: %w", err)
 	}
 
-	return true, m.publishGPUValue(e, step.Outputs[0], dst, inShape)
+	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, inShape)
 }
 
 func (m *metalEvaluation) tryMatMul(e *evaluation, step operators.Step) (handled bool, err error) {
@@ -225,20 +234,21 @@ func (m *metalEvaluation) tryMatMul(e *evaluation, step operators.Step) (handled
 	}
 
 	var (
-		left  *gpu.Tensor
-		right *gpu.Tensor
-		dst   *gpu.Tensor
+		left    *gpu.Tensor
+		right   *gpu.Tensor
+		dst     *gpu.Tensor
+		dstRoot *gpu.Tensor
 	)
 
-	if left, err = m.ensureDeviceInput(e, step.Index, 0, leftIdx); err != nil {
+	if left, err = m.ensureDeviceInput(e, leftIdx); err != nil {
 		return true, err
 	}
 
-	if right, err = m.ensureDeviceInput(e, step.Index, 1, rightIdx); err != nil {
+	if right, err = m.ensureDeviceInput(e, rightIdx); err != nil {
 		return true, err
 	}
 
-	if dst, err = m.cache.acquire(step.Index, 0, outShape); err != nil {
+	if dst, dstRoot, err = m.acquireBuffer(outShape); err != nil {
 		return true, fmt.Errorf("allocate Metal MatMul destination: %w", err)
 	}
 
@@ -256,7 +266,7 @@ func (m *metalEvaluation) tryMatMul(e *evaluation, step operators.Step) (handled
 		return true, fmt.Errorf("encode Metal MatMul: %w", err)
 	}
 
-	return true, m.publishGPUValue(e, step.Outputs[0], dst, outShape)
+	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
 }
 
 func (m *metalEvaluation) tryGemm(e *evaluation, step operators.Step) (handled bool, err error) {
@@ -347,27 +357,29 @@ func (m *metalEvaluation) tryGemm(e *evaluation, step operators.Step) (handled b
 	}
 
 	var (
-		left  *gpu.Tensor
-		right *gpu.Tensor
-		dst   *gpu.Tensor
+		left    *gpu.Tensor
+		right   *gpu.Tensor
+		dst     *gpu.Tensor
+		dstRoot *gpu.Tensor
 	)
 
-	if left, err = m.ensureDeviceInput(e, step.Index, 0, leftIdx); err != nil {
+	if left, err = m.ensureDeviceInput(e, leftIdx); err != nil {
 		return true, err
 	}
 
-	if right, err = m.ensureDeviceInput(e, step.Index, 1, rightIdx); err != nil {
+	if right, err = m.ensureDeviceInput(e, rightIdx); err != nil {
 		return true, err
 	}
 
-	if dst, err = m.cache.acquire(step.Index, 0, outShape); err != nil {
+	if dst, dstRoot, err = m.acquireBuffer(outShape); err != nil {
 		return true, fmt.Errorf("allocate Metal Gemm destination: %w", err)
 	}
 
 	needAlpha := step.Gemm.Alpha != 1
 	prodDst := dst
+	var prodRoot *gpu.Tensor
 	if needAlpha || useBias {
-		if prodDst, err = m.cache.acquire(step.Index, 1, outShape); err != nil {
+		if prodDst, prodRoot, err = m.acquireBuffer(outShape); err != nil {
 			return true, fmt.Errorf("allocate Metal Gemm product buffer: %w", err)
 		}
 	}
@@ -384,8 +396,12 @@ func (m *metalEvaluation) tryGemm(e *evaluation, step operators.Step) (handled b
 	case step.Gemm.TransposeA && !step.Gemm.TransposeB:
 		err = m.scope.MatMulLeftTranspose(left, right, prodDst)
 	default:
-		var leftT *gpu.Tensor
-		if leftT, err = m.cache.acquire(step.Index, 3, []int64{rows, kDim}); err != nil {
+		var (
+			leftT     *gpu.Tensor
+			leftTRoot *gpu.Tensor
+		)
+
+		if leftT, leftTRoot, err = m.acquireBuffer([]int64{rows, kDim}); err != nil {
 			return true, fmt.Errorf("allocate Metal Gemm transposed left buffer: %w", err)
 		}
 
@@ -394,6 +410,7 @@ func (m *metalEvaluation) tryGemm(e *evaluation, step operators.Step) (handled b
 		}
 
 		err = m.scope.MatMulRightTranspose(leftT, right, prodDst)
+		m.releaseBuffer(leftTRoot)
 	}
 
 	if err != nil {
@@ -401,10 +418,12 @@ func (m *metalEvaluation) tryGemm(e *evaluation, step operators.Step) (handled b
 	}
 
 	current := prodDst
+	currentRoot := prodRoot
 	if needAlpha {
 		scaleDst := dst
+		var scaleRoot *gpu.Tensor
 		if useBias {
-			if scaleDst, err = m.cache.acquire(step.Index, 2, outShape); err != nil {
+			if scaleDst, scaleRoot, err = m.acquireBuffer(outShape); err != nil {
 				return true, fmt.Errorf("allocate Metal Gemm alpha buffer: %w", err)
 			}
 		}
@@ -413,19 +432,25 @@ func (m *metalEvaluation) tryGemm(e *evaluation, step operators.Step) (handled b
 			return true, fmt.Errorf("encode Metal Gemm alpha scale: %w", err)
 		}
 
+		m.releaseBuffer(currentRoot)
 		current = scaleDst
+		currentRoot = scaleRoot
 	}
 
 	if useBias {
 		var bias *gpu.Tensor
-		if bias, err = m.ensureDeviceInput(e, step.Index, 2, biasIdx); err != nil {
+		if bias, err = m.ensureDeviceInput(e, biasIdx); err != nil {
 			return true, err
 		}
 
-		biasOperand := bias
+		var (
+			biasOperand    = bias
+			scaledBias     *gpu.Tensor
+			scaledBiasRoot *gpu.Tensor
+		)
+
 		if step.Gemm.Beta != 1 {
-			var scaledBias *gpu.Tensor
-			if scaledBias, err = m.cache.acquire(step.Index, 4, bias.Shape()); err != nil {
+			if scaledBias, scaledBiasRoot, err = m.acquireBuffer(bias.Shape()); err != nil {
 				return true, fmt.Errorf("allocate Metal Gemm beta buffer: %w", err)
 			}
 
@@ -442,12 +467,14 @@ func (m *metalEvaluation) tryGemm(e *evaluation, step operators.Step) (handled b
 			err = m.scope.AddBroadcast(current, biasOperand, dst)
 		}
 
+		m.releaseBuffer(currentRoot)
+		m.releaseBuffer(scaledBiasRoot)
 		if err != nil {
 			return true, fmt.Errorf("encode Metal Gemm bias add: %w", err)
 		}
 	}
 
-	return true, m.publishGPUValue(e, step.Outputs[0], dst, outShape)
+	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
 }
 
 func (m *metalEvaluation) tryElementwise(e *evaluation, step operators.Step) (handled bool, err error) {
@@ -484,20 +511,21 @@ func (m *metalEvaluation) tryElementwise(e *evaluation, step operators.Step) (ha
 	}
 
 	var (
-		left  *gpu.Tensor
-		right *gpu.Tensor
-		dst   *gpu.Tensor
+		left    *gpu.Tensor
+		right   *gpu.Tensor
+		dst     *gpu.Tensor
+		dstRoot *gpu.Tensor
 	)
 
-	if left, err = m.ensureDeviceInput(e, step.Index, 0, leftIdx); err != nil {
+	if left, err = m.ensureDeviceInput(e, leftIdx); err != nil {
 		return true, err
 	}
 
-	if right, err = m.ensureDeviceInput(e, step.Index, 1, rightIdx); err != nil {
+	if right, err = m.ensureDeviceInput(e, rightIdx); err != nil {
 		return true, err
 	}
 
-	if dst, err = m.cache.acquire(step.Index, 0, outShape); err != nil {
+	if dst, dstRoot, err = m.acquireBuffer(outShape); err != nil {
 		return true, fmt.Errorf("allocate Metal %s destination: %w", step.Operator, err)
 	}
 
@@ -534,7 +562,7 @@ func (m *metalEvaluation) tryElementwise(e *evaluation, step operators.Step) (ha
 		return true, fmt.Errorf("encode Metal %s: %w", step.Operator, err)
 	}
 
-	return true, m.publishGPUValue(e, step.Outputs[0], dst, outShape)
+	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
 }
 
 func (m *metalEvaluation) tryLayerNorm(e *evaluation, step operators.Step) (handled bool, err error) {
@@ -590,27 +618,28 @@ func (m *metalEvaluation) tryLayerNorm(e *evaluation, step operators.Step) (hand
 	}
 
 	var (
-		input  *gpu.Tensor
-		weight *gpu.Tensor
-		bias   *gpu.Tensor
-		dst    *gpu.Tensor
+		input   *gpu.Tensor
+		weight  *gpu.Tensor
+		bias    *gpu.Tensor
+		dst     *gpu.Tensor
+		dstRoot *gpu.Tensor
 	)
 
-	if input, err = m.ensureDeviceInput(e, step.Index, 0, xIdx); err != nil {
+	if input, err = m.ensureDeviceInput(e, xIdx); err != nil {
 		return true, err
 	}
 
-	if weight, err = m.ensureDeviceInput(e, step.Index, 1, wIdx); err != nil {
+	if weight, err = m.ensureDeviceInput(e, wIdx); err != nil {
 		return true, err
 	}
 
 	if hasBias {
-		if bias, err = m.ensureDeviceInput(e, step.Index, 2, bIdx); err != nil {
+		if bias, err = m.ensureDeviceInput(e, bIdx); err != nil {
 			return true, err
 		}
 	}
 
-	if dst, err = m.cache.acquire(step.Index, 0, xShape); err != nil {
+	if dst, dstRoot, err = m.acquireBuffer(xShape); err != nil {
 		return true, fmt.Errorf("allocate Metal LayerNormalization destination: %w", err)
 	}
 
@@ -622,7 +651,7 @@ func (m *metalEvaluation) tryLayerNorm(e *evaluation, step operators.Step) (hand
 		return true, fmt.Errorf("encode Metal LayerNormalization: %w", err)
 	}
 
-	return true, m.publishGPUValue(e, step.Outputs[0], dst, xShape)
+	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, xShape)
 }
 
 func (m *metalEvaluation) tryTranspose(e *evaluation, step operators.Step) (handled bool, err error) {
@@ -661,15 +690,16 @@ func (m *metalEvaluation) tryTranspose(e *evaluation, step operators.Step) (hand
 	}
 
 	var (
-		input *gpu.Tensor
-		dst   *gpu.Tensor
+		input   *gpu.Tensor
+		dst     *gpu.Tensor
+		dstRoot *gpu.Tensor
 	)
 
-	if input, err = m.ensureDeviceInput(e, step.Index, 0, inIdx); err != nil {
+	if input, err = m.ensureDeviceInput(e, inIdx); err != nil {
 		return true, err
 	}
 
-	if dst, err = m.cache.acquire(step.Index, 0, outShape); err != nil {
+	if dst, dstRoot, err = m.acquireBuffer(outShape); err != nil {
 		return true, fmt.Errorf("allocate Metal Transpose destination: %w", err)
 	}
 
@@ -681,7 +711,7 @@ func (m *metalEvaluation) tryTranspose(e *evaluation, step operators.Step) (hand
 		return true, fmt.Errorf("encode Metal Transpose: %w", err)
 	}
 
-	return true, m.publishGPUValue(e, step.Outputs[0], dst, outShape)
+	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
 }
 
 func (m *metalEvaluation) tryShapeView(e *evaluation, step operators.Step) (handled bool, err error) {
@@ -748,7 +778,7 @@ func (m *metalEvaluation) tryShapeView(e *evaluation, step operators.Step) (hand
 		view  *gpu.Tensor
 	)
 
-	if input, err = m.ensureDeviceInput(e, step.Index, 0, inIdx); err != nil {
+	if input, err = m.ensureDeviceInput(e, inIdx); err != nil {
 		return true, err
 	}
 
@@ -757,7 +787,7 @@ func (m *metalEvaluation) tryShapeView(e *evaluation, step operators.Step) (hand
 	}
 
 	m.views = append(m.views, view)
-	return true, m.publishGPUValue(e, step.Outputs[0], view, outShape)
+	return true, m.publishGPUView(e, step.Outputs[0], inIdx, view, outShape)
 }
 
 func (m *metalEvaluation) tryGather(e *evaluation, step operators.Step) (handled bool, err error) {
@@ -813,15 +843,16 @@ func (m *metalEvaluation) tryGather(e *evaluation, step operators.Step) (handled
 	}
 
 	var (
-		data *gpu.Tensor
-		dst  *gpu.Tensor
+		data    *gpu.Tensor
+		dst     *gpu.Tensor
+		dstRoot *gpu.Tensor
 	)
 
-	if data, err = m.ensureDeviceInput(e, step.Index, 0, dataIdx); err != nil {
+	if data, err = m.ensureDeviceInput(e, dataIdx); err != nil {
 		return true, err
 	}
 
-	if dst, err = m.cache.acquire(step.Index, 0, outShape); err != nil {
+	if dst, dstRoot, err = m.acquireBuffer(outShape); err != nil {
 		return true, fmt.Errorf("allocate Metal Gather destination: %w", err)
 	}
 
@@ -833,7 +864,7 @@ func (m *metalEvaluation) tryGather(e *evaluation, step operators.Step) (handled
 		return true, fmt.Errorf("encode Metal GatherRows: %w", err)
 	}
 
-	return true, m.publishGPUValue(e, step.Outputs[0], dst, outShape)
+	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
 }
 
 func (m *metalEvaluation) tryConv(e *evaluation, step operators.Step) (handled bool, err error) {
@@ -906,9 +937,10 @@ func (m *metalEvaluation) tryConv(e *evaluation, step operators.Step) (handled b
 		weights *gpu.Tensor
 		bias    *gpu.Tensor
 		dst     *gpu.Tensor
+		dstRoot *gpu.Tensor
 	)
 
-	if input, err = m.ensureDeviceInput(e, step.Index, 0, xIdx); err != nil {
+	if input, err = m.ensureDeviceInput(e, xIdx); err != nil {
 		return true, err
 	}
 
@@ -917,18 +949,18 @@ func (m *metalEvaluation) tryConv(e *evaluation, step operators.Step) (handled b
 		weights = folded.weights
 		bias = folded.bias
 	} else {
-		if weights, err = m.ensureDeviceInput(e, step.Index, 1, wIdx); err != nil {
+		if weights, err = m.ensureDeviceInput(e, wIdx); err != nil {
 			return true, err
 		}
 
 		if hasBias {
-			if bias, err = m.ensureDeviceInput(e, step.Index, 2, bIdx); err != nil {
+			if bias, err = m.ensureDeviceInput(e, bIdx); err != nil {
 				return true, err
 			}
 		}
 	}
 
-	if dst, err = m.cache.acquire(step.Index, 0, outShape); err != nil {
+	if dst, dstRoot, err = m.acquireBuffer(outShape); err != nil {
 		return true, fmt.Errorf("allocate Metal Conv destination: %w", err)
 	}
 
@@ -940,7 +972,7 @@ func (m *metalEvaluation) tryConv(e *evaluation, step operators.Step) (handled b
 		return true, fmt.Errorf("encode Metal Conv: %w", err)
 	}
 
-	if err = m.publishGPUValue(e, step.Outputs[0], dst, outShape); err != nil {
+	if err = m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape); err != nil {
 		return true, err
 	}
 
@@ -968,6 +1000,7 @@ func (m *metalEvaluation) tryBatchNorm(e *evaluation, step operators.Step) (hand
 			m.values[outIdx] = m.values[inIdx]
 			m.shapes[outIdx] = shape
 			e.storage.values[outIdx] = nil
+			m.bindAlias(outIdx, inIdx)
 			return true, nil
 		}
 	}
@@ -1016,15 +1049,16 @@ func (m *metalEvaluation) tryBatchNorm(e *evaluation, step operators.Step) (hand
 	var (
 		gpuInputs [5]*gpu.Tensor
 		dst       *gpu.Tensor
+		dstRoot   *gpu.Tensor
 	)
 
 	for slot, idx := range step.Inputs {
-		if gpuInputs[slot], err = m.ensureDeviceInput(e, step.Index, slot, idx); err != nil {
+		if gpuInputs[slot], err = m.ensureDeviceInput(e, idx); err != nil {
 			return true, err
 		}
 	}
 
-	if dst, err = m.cache.acquire(step.Index, 0, outShape); err != nil {
+	if dst, dstRoot, err = m.acquireBuffer(outShape); err != nil {
 		return true, fmt.Errorf("allocate Metal BatchNormalization destination: %w", err)
 	}
 
@@ -1044,7 +1078,7 @@ func (m *metalEvaluation) tryBatchNorm(e *evaluation, step operators.Step) (hand
 		return true, fmt.Errorf("encode Metal BatchNormalization: %w", err)
 	}
 
-	return true, m.publishGPUValue(e, step.Outputs[0], dst, outShape)
+	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
 }
 
 func (m *metalEvaluation) tryPool2D(e *evaluation, step operators.Step) (handled bool, err error) {
@@ -1103,15 +1137,16 @@ func (m *metalEvaluation) tryPool2D(e *evaluation, step operators.Step) (handled
 	}
 
 	var (
-		input *gpu.Tensor
-		dst   *gpu.Tensor
+		input   *gpu.Tensor
+		dst     *gpu.Tensor
+		dstRoot *gpu.Tensor
 	)
 
-	if input, err = m.ensureDeviceInput(e, step.Index, 0, xIdx); err != nil {
+	if input, err = m.ensureDeviceInput(e, xIdx); err != nil {
 		return true, err
 	}
 
-	if dst, err = m.cache.acquire(step.Index, 0, outShape); err != nil {
+	if dst, dstRoot, err = m.acquireBuffer(outShape); err != nil {
 		return true, fmt.Errorf("allocate Metal %s destination: %w", step.Operator, err)
 	}
 
@@ -1129,7 +1164,7 @@ func (m *metalEvaluation) tryPool2D(e *evaluation, step operators.Step) (handled
 		return true, fmt.Errorf("encode Metal %s: %w", step.Operator, err)
 	}
 
-	return true, m.publishGPUValue(e, step.Outputs[0], dst, outShape)
+	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
 }
 
 func (m *metalEvaluation) tryConcat(e *evaluation, step operators.Step) (handled bool, err error) {
@@ -1195,13 +1230,17 @@ func (m *metalEvaluation) tryConcat(e *evaluation, step operators.Step) (handled
 
 	inputs := make([]*gpu.Tensor, len(step.Inputs))
 	for slot, idx := range step.Inputs {
-		if inputs[slot], err = m.ensureDeviceInput(e, step.Index, slot, idx); err != nil {
+		if inputs[slot], err = m.ensureDeviceInput(e, idx); err != nil {
 			return true, err
 		}
 	}
 
-	var dst *gpu.Tensor
-	if dst, err = m.cache.acquire(step.Index, 0, outShape); err != nil {
+	var (
+		dst     *gpu.Tensor
+		dstRoot *gpu.Tensor
+	)
+
+	if dst, dstRoot, err = m.acquireBuffer(outShape); err != nil {
 		return true, fmt.Errorf("allocate Metal Concat destination: %w", err)
 	}
 
@@ -1213,7 +1252,7 @@ func (m *metalEvaluation) tryConcat(e *evaluation, step operators.Step) (handled
 		return true, fmt.Errorf("encode Metal Concat: %w", err)
 	}
 
-	return true, m.publishGPUValue(e, step.Outputs[0], dst, outShape)
+	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
 }
 
 func conv2DGeometryFitsInt32(xShape, wShape, outShape []int64, cfg gpu.Conv2DConfig) (ok bool) {
@@ -1252,16 +1291,118 @@ func spatialGeometryFitsInt32(
 		(outW-1)*strides[1]+(kernelW-1)*dilations[1] <= math.MaxInt32
 }
 
-func (m *metalEvaluation) publishGPUValue(e *evaluation, outIdx int, dst *gpu.Tensor, shape []int64) (err error) {
+func (m *metalEvaluation) publishGPUValue(e *evaluation, outIdx int, dst, root *gpu.Tensor, shape []int64) (err error) {
 	if err = e.checkValueShape(e.plan.values[outIdx], Float32, shape, ErrInvalidModel); err != nil {
 		return operationError("run", err, e.plan.values[outIdx].Name)
 	}
 
 	m.values[outIdx] = dst
+	m.roots[outIdx] = root
 	m.shapes[outIdx] = shape
 	e.storage.values[outIdx] = nil
 	m.stats.DeviceOps++
 	return nil
+}
+
+func (m *metalEvaluation) publishGPUView(e *evaluation, outIdx, inIdx int, view *gpu.Tensor, shape []int64) (err error) {
+	if err = e.checkValueShape(e.plan.values[outIdx], Float32, shape, ErrInvalidModel); err != nil {
+		return operationError("run", err, e.plan.values[outIdx].Name)
+	}
+
+	m.values[outIdx] = view
+	m.shapes[outIdx] = shape
+	e.storage.values[outIdx] = nil
+	m.bindAlias(outIdx, inIdx)
+	m.stats.DeviceOps++
+	return nil
+}
+
+func (m *metalEvaluation) acquireBuffer(shape []int64) (out, root *gpu.Tensor, err error) {
+	if root, err = m.cache.acquire(shape); err != nil {
+		return nil, nil, err
+	}
+
+	m.refs[root]++
+	if slices.Equal(root.Shape(), shape) {
+		return root, root, nil
+	}
+
+	if out, err = root.View(shape); err != nil {
+		return nil, nil, err
+	}
+
+	m.views = append(m.views, out)
+	return out, root, nil
+}
+
+func (m *metalEvaluation) acquireUploadBuffer(shape []int64) (out, root *gpu.Tensor, err error) {
+	if root, err = m.cache.acquireForUpload(shape, m.scopeLeased); err != nil {
+		return nil, nil, err
+	}
+
+	m.refs[root]++
+	if slices.Equal(root.Shape(), shape) {
+		return root, root, nil
+	}
+
+	if out, err = root.View(shape); err != nil {
+		return nil, nil, err
+	}
+
+	m.views = append(m.views, out)
+	return out, root, nil
+}
+
+func (m *metalEvaluation) releaseBuffer(buf *gpu.Tensor) {
+	if buf == nil {
+		return
+	}
+
+	count, ok := m.refs[buf]
+	if !ok {
+		return
+	}
+
+	if count <= 1 {
+		delete(m.refs, buf)
+		if m.scope != nil {
+			m.scopeLeased[buf] = true
+		}
+
+		m.cache.release(buf)
+		return
+	}
+
+	m.refs[buf] = count - 1
+}
+
+func (m *metalEvaluation) bindAlias(outIdx, inIdx int) {
+	root := m.roots[inIdx]
+	if root == nil {
+		return
+	}
+
+	m.roots[outIdx] = root
+	m.refs[root]++
+}
+
+func (m *metalEvaluation) after(position int, lifetimes *valueLifetimes) {
+	if lifetimes == nil || position < 0 || position >= len(lifetimes.retire) {
+		return
+	}
+
+	for _, owner := range lifetimes.retire[position] {
+		for _, index := range lifetimes.members[owner] {
+			m.retireValue(index)
+		}
+	}
+}
+
+func (m *metalEvaluation) retireValue(index int) {
+	root := m.roots[index]
+	m.values[index] = nil
+	m.roots[index] = nil
+	m.releaseBuffer(root)
 }
 
 func (m *metalEvaluation) validateAndReserve(e *evaluation, shape []int64) (err error) {
@@ -1299,7 +1440,7 @@ func (m *metalEvaluation) ensureScope() (err error) {
 	return nil
 }
 
-func (m *metalEvaluation) ensureDeviceInput(e *evaluation, stepIndex, slot, valueIndex int) (out *gpu.Tensor, err error) {
+func (m *metalEvaluation) ensureDeviceInput(e *evaluation, valueIndex int) (out *gpu.Tensor, err error) {
 	if m.values[valueIndex] != nil {
 		return m.values[valueIndex], nil
 	}
@@ -1324,7 +1465,8 @@ func (m *metalEvaluation) ensureDeviceInput(e *evaluation, stepIndex, slot, valu
 		uploadShape = []int64{1}
 	}
 
-	if out, err = m.cache.acquire(stepIndex, 10+slot, uploadShape); err != nil {
+	var root *gpu.Tensor
+	if out, root, err = m.acquireUploadBuffer(uploadShape); err != nil {
 		return nil, fmt.Errorf("allocate Metal input buffer: %w", err)
 	}
 
@@ -1333,6 +1475,7 @@ func (m *metalEvaluation) ensureDeviceInput(e *evaluation, stepIndex, slot, valu
 	}
 
 	m.values[valueIndex] = out
+	m.roots[valueIndex] = root
 	m.shapes[valueIndex] = shape
 	m.stats.HostUploads++
 	return out, nil
@@ -1412,6 +1555,7 @@ func (m *metalEvaluation) flush() (err error) {
 		return fmt.Errorf("close Metal scope: %w", err)
 	}
 
+	clear(m.scopeLeased)
 	return nil
 }
 
@@ -1464,5 +1608,10 @@ func (m *metalEvaluation) close() (err error) {
 	}
 
 	m.views = nil
+	for buf := range m.refs {
+		delete(m.refs, buf)
+		m.cache.release(buf)
+	}
+
 	return err
 }

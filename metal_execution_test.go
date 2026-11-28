@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/itsmontoya/neuralnetwork/gpu"
@@ -2546,4 +2547,426 @@ func positiveFloats(count, seed int) (out []float32) {
 	}
 
 	return out
+}
+
+func TestMetalLifetimePoolingMemoryReduction(t *testing.T) {
+	requireMetal(t)
+
+	t.Run("transformer_block", func(t *testing.T) {
+		const (
+			batch   int64 = 2
+			seqLen  int64 = 16
+			heads   int64 = 4
+			headDim int64 = 32
+			hidden  int64 = heads * headDim
+			ffn     int64 = hidden * 4
+		)
+
+		graphBytes := buildTransformerEncoderBlockGraph(t, batch, seqLen, heads, headDim, ffn)
+		inputs := map[string]*Tensor{
+			"x": floatTensor(t, []int64{batch, seqLen, hidden}, deterministicFloats(int(batch*seqLen*hidden), 1201)),
+		}
+
+		cpuModel := loadedModel(t, graphBytes, Options{Limits: largeModelLimits()})
+		cpuOutputs, err := modelSession(t, cpuModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuModel := loadedModel(t, graphBytes, Options{
+			Limits:    largeModelLimits(),
+			Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat32},
+		})
+		gpuSess := modelSession(t, gpuModel)
+		gpuOutputs, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sStats, err := gpuSess.GPUStats()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Before ONNX-06: 26 buffers, 548,864 bytes.
+		// After ONNX-06: 9 buffers (-65.4%), 229,376 bytes (-58.2%).
+		if sStats.ActivationBuffers != 9 || sStats.ActivationBytes != 229376 {
+			t.Fatalf("expected 9 pooled buffers / 229376 bytes on Transformer block, got %d / %d", sStats.ActivationBuffers, sStats.ActivationBytes)
+		}
+
+		if sStats.HostFallbackOps != 0 || sStats.ScopeSubmits != 1 {
+			t.Fatalf("expected single-scope resident execution, got %+v", sStats)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOutputs, gpuOutputs, 1e-4, 1e-4)
+	})
+
+	t.Run("resnet_bottleneck", func(t *testing.T) {
+		graphBytes := buildResNetBottleneckConcatGraph(t, 1, 64, 32, 32)
+		inputs := map[string]*Tensor{
+			"x": floatTensor(t, []int64{1, 64, 32, 32}, deterministicFloats(64*32*32, 1501)),
+		}
+
+		cpuModel := loadedModel(t, graphBytes, Options{Limits: largeModelLimits()})
+		cpuOutputs, err := modelSession(t, cpuModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuModel := loadedModel(t, graphBytes, Options{
+			Limits:    largeModelLimits(),
+			Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat32},
+		})
+		gpuSess := modelSession(t, gpuModel)
+		gpuOutputs, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sStats, err := gpuSess.GPUStats()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Before ONNX-06: 14 buffers, 1,835,584 bytes.
+		// After ONNX-06: 10 buffers (-28.6%), 1,180,224 bytes (-35.7%).
+		if sStats.ActivationBuffers != 10 || sStats.ActivationBytes != 1180224 {
+			t.Fatalf("expected 10 pooled buffers / 1180224 bytes on ResNet bottleneck, got %d / %d", sStats.ActivationBuffers, sStats.ActivationBytes)
+		}
+
+		if sStats.HostFallbackOps != 0 || sStats.ScopeSubmits != 1 {
+			t.Fatalf("expected single-scope resident execution, got %+v", sStats)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOutputs, gpuOutputs, 1e-4, 1e-4)
+	})
+
+	t.Run("deep_residual_chain", func(t *testing.T) {
+		const (
+			layers int   = 8
+			batch  int64 = 4
+			dim    int64 = 64
+		)
+
+		graphBytes := buildDeepResidualChainGraph(t, layers, dim)
+		inputs := map[string]*Tensor{
+			"x": floatTensor(t, []int64{batch, dim}, deterministicFloats(int(batch*dim), 2101)),
+		}
+
+		cpuModel := loadedModel(t, graphBytes, Options{Limits: largeModelLimits()})
+		cpuOutputs, err := modelSession(t, cpuModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuModel := loadedModel(t, graphBytes, Options{
+			Limits:    largeModelLimits(),
+			Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat32},
+		})
+		gpuSess := modelSession(t, gpuModel)
+		gpuOutputs, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sStats, err := gpuSess.GPUStats()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 8 residual layers = 24 ops (MatMul + Relu + Add per layer) + input = 25 buffers unpooled.
+		// Lifetime pooling keeps peak live buffers bounded to 4 (-84.0% buffers & bytes).
+		if sStats.ActivationBuffers > 4 {
+			t.Fatalf("expected <=4 pooled buffers for %d-layer residual chain (25 unpooled), got %+v", layers, sStats)
+		}
+
+		if sStats.HostFallbackOps != 0 || sStats.ScopeSubmits != 1 {
+			t.Fatalf("expected single-scope resident execution, got %+v", sStats)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOutputs, gpuOutputs, 1e-4, 1e-4)
+	})
+}
+
+func TestMetalLifetimePoolingTrickyGraphs(t *testing.T) {
+	requireMetal(t)
+
+	t.Run("parent_retires_before_chained_views_and_aliases", func(t *testing.T) {
+		graphBytes := buildViewLifetimeAliasingGraph(t, 16)
+		inputs := map[string]*Tensor{
+			"x": floatTensor(t, []int64{4, 16}, deterministicFloats(64, 2201)),
+		}
+
+		cpuModel := loadedModel(t, graphBytes, Options{})
+		cpuOutputs, err := modelSession(t, cpuModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuModel := loadedModel(t, graphBytes, Options{
+			Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat32},
+		})
+		gpuSess := modelSession(t, gpuModel)
+		gpuOutputs, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sStats, err := gpuSess.GPUStats()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if sStats.HostFallbackOps != 0 || sStats.ScopeSubmits != 1 {
+			t.Fatalf("expected single-scope resident execution, got %+v", sStats)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOutputs, gpuOutputs, 1e-5, 1e-5)
+	})
+
+	t.Run("dynamic_batch_trim_and_concurrent_sessions", func(t *testing.T) {
+		const (
+			layers int   = 6
+			dim    int64 = 32
+		)
+
+		graphBytes := buildDeepResidualChainGraph(t, layers, dim)
+		cpuModel := loadedModel(t, graphBytes, Options{Limits: largeModelLimits()})
+		gpuModel := loadedModel(t, graphBytes, Options{
+			Limits:    largeModelLimits(),
+			Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat32},
+		})
+
+		gpuSess := modelSession(t, gpuModel)
+		cpuSess := modelSession(t, cpuModel)
+
+		var prevBytes uint64
+		for _, batch := range []int64{1, 8, 2, 4, 1} {
+			inputs := map[string]*Tensor{
+				"x": floatTensor(t, []int64{batch, dim}, deterministicFloats(int(batch*dim), int(2300+batch))),
+			}
+
+			cpuOutputs, err := cpuSess.Run(context.Background(), inputs, RunOptions{})
+			if err != nil {
+				t.Fatalf("cpu batch=%d: %v", batch, err)
+			}
+
+			gpuOutputs, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+			if err != nil {
+				t.Fatalf("gpu batch=%d: %v", batch, err)
+			}
+
+			compareOutputsAgainstCPU(t, cpuOutputs, gpuOutputs, 1e-4, 1e-4)
+
+			sStats, err := gpuSess.GPUStats()
+			if err != nil {
+				t.Fatalf("stats batch=%d: %v", batch, err)
+			}
+
+			expectedMaxBytes := uint64(4 * batch * dim * 4)
+			if sStats.ActivationBytes > expectedMaxBytes {
+				t.Fatalf("batch=%d: expected trimmed activation bytes <= %d, got %d (bufs=%d)", batch, expectedMaxBytes, sStats.ActivationBytes, sStats.ActivationBuffers)
+			}
+
+			if batch == 1 && prevBytes > 0 && sStats.ActivationBytes != prevBytes {
+				t.Fatalf("returning to batch=1 expected identical trimmed bytes %d, got %d", prevBytes, sStats.ActivationBytes)
+			}
+
+			if batch == 1 && prevBytes == 0 {
+				prevBytes = sStats.ActivationBytes
+			}
+		}
+
+		// Concurrent sessions sharing one Metal Model with distinct dynamic batch sizes.
+		var wg sync.WaitGroup
+		errCh := make(chan error, 4)
+		for worker := range 4 {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				sess, err := gpuModel.NewSession()
+				if err != nil {
+					errCh <- err
+					return
+				}
+
+				defer func() {
+					if closeErr := sess.Close(); closeErr != nil {
+						errCh <- closeErr
+					}
+				}()
+
+				for iter := range 6 {
+					batch := int64((id+iter)%4 + 1)
+					inputs := map[string]*Tensor{
+						"x": floatTensor(t, []int64{batch, dim}, deterministicFloats(int(batch*dim), 2400+id*10+iter)),
+					}
+
+					if _, err = sess.Run(context.Background(), inputs, RunOptions{}); err != nil {
+						errCh <- err
+						return
+					}
+				}
+			}(worker)
+		}
+
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("mid_run_error_resets_pool_and_recovers", func(t *testing.T) {
+		graphBytes := buildResidentTransformerFFNLikeGraph(t, 16, 32, 64)
+		gpuModel := loadedModel(t, graphBytes, Options{
+			Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat32},
+		})
+		gpuSess := modelSession(t, gpuModel)
+
+		validIndices, err := NewInt64([]int64{2}, []int64{0, 3})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		validInputs := map[string]*Tensor{
+			"indices":  validIndices,
+			"residual": floatTensor(t, []int64{2, 32}, deterministicFloats(64, 2501)),
+			"scale":    floatTensor(t, []int64{2, 64}, deterministicFloats(128, 2502)),
+		}
+
+		if _, err = gpuSess.Run(context.Background(), validInputs, RunOptions{}); err != nil {
+			t.Fatalf("initial run failed: %v", err)
+		}
+
+		// Trigger an out-of-bounds Gather error mid-run.
+		badIndices, err := NewInt64([]int64{2}, []int64{0, 99})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		badInputs := map[string]*Tensor{
+			"indices":  badIndices,
+			"residual": validInputs["residual"],
+			"scale":    validInputs["scale"],
+		}
+
+		if _, err := gpuSess.Run(context.Background(), badInputs, RunOptions{}); err == nil {
+			t.Fatal("expected out-of-bounds Gather error")
+		}
+
+		afterErrStats, err := gpuSess.GPUStats()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if afterErrStats.ActivationBuffers != 0 || afterErrStats.ActivationBytes != 0 {
+			t.Fatalf("expected pool reset to 0 after run error, got %+v", afterErrStats)
+		}
+
+		// Session must recover cleanly on the next valid Run.
+		if _, err = gpuSess.Run(context.Background(), validInputs, RunOptions{}); err != nil {
+			t.Fatalf("recovery run failed: %v", err)
+		}
+	})
+}
+
+func buildDeepResidualChainGraph(tb testing.TB, layers int, dim int64) (data []byte) {
+	tb.Helper()
+	var (
+		inits []*onnxpb.TensorProto
+		nodes []*onnxpb.NodeProto
+	)
+
+	prev := "x"
+	for layer := range layers {
+		wName := fmt.Sprintf("w%d", layer)
+		mmOut := fmt.Sprintf("mm%d", layer)
+		actOut := fmt.Sprintf("act%d", layer)
+		addOut := fmt.Sprintf("h%d", layer)
+		if layer == layers-1 {
+			addOut = "y"
+		}
+
+		inits = append(inits, makeFloatInitializer(wName, []int64{dim, dim}, deterministicFloats(int(dim*dim), 3000+layer*7)))
+		nodes = append(nodes,
+			&onnxpb.NodeProto{Name: proto.String(mmOut), OpType: proto.String("MatMul"), Input: []string{prev, wName}, Output: []string{mmOut}},
+			&onnxpb.NodeProto{Name: proto.String(actOut), OpType: proto.String("Relu"), Input: []string{mmOut}, Output: []string{actOut}},
+			&onnxpb.NodeProto{Name: proto.String(addOut), OpType: proto.String("Add"), Input: []string{prev, actOut}, Output: []string{addOut}},
+		)
+		prev = addOut
+	}
+
+	model := &onnxpb.ModelProto{
+		IrVersion:    proto.Int64(8),
+		ProducerName: proto.String("onnx-gpu-test"),
+		OpsetImport:  []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(13)}},
+		Graph: &onnxpb.GraphProto{
+			Name:        proto.String("deep_residual_chain"),
+			Input:       []*onnxpb.ValueInfoProto{makeDynamicFloatValueInfo("x", "batch", dim)},
+			Output:      []*onnxpb.ValueInfoProto{makeDynamicFloatValueInfo("y", "batch", dim)},
+			Initializer: inits,
+			Node:        nodes,
+		},
+	}
+
+	var err error
+	if data, err = proto.Marshal(model); err != nil {
+		tb.Fatal(err)
+	}
+
+	return data
+}
+
+// buildViewLifetimeAliasingGraph produces a value p1, creates chained
+// Identity/Unsqueeze/Reshape/Squeeze/Flatten views so p1 retires immediately,
+// then runs several same-shape ops on an independent branch before consuming
+// the final view in Add + Concat. Prematurely freeing p1's root buffer would
+// overwrite the view's backing storage.
+func buildViewLifetimeAliasingGraph(tb testing.TB, dim int64) (data []byte) {
+	tb.Helper()
+	model := &onnxpb.ModelProto{
+		IrVersion:    proto.Int64(8),
+		ProducerName: proto.String("onnx-gpu-test"),
+		OpsetImport:  []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(13)}},
+		Graph: &onnxpb.GraphProto{
+			Name:   proto.String("view_lifetime_aliasing"),
+			Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{4, dim})},
+			Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{4, dim * 2})},
+			Initializer: []*onnxpb.TensorProto{
+				makeFloatInitializer("w1", []int64{dim, dim}, deterministicFloats(int(dim*dim), 3101)),
+				makeFloatInitializer("w2", []int64{dim, dim}, deterministicFloats(int(dim*dim), 3102)),
+				makeFloatInitializer("w3", []int64{dim, dim}, deterministicFloats(int(dim*dim), 3103)),
+				makeInt64Initializer("unsq_axes", []int64{1}, []int64{1}),
+				makeInt64Initializer("resh_shape", []int64{3}, []int64{4, 1, dim}),
+				makeInt64Initializer("sq_axes", []int64{1}, []int64{1}),
+			},
+			Node: []*onnxpb.NodeProto{
+				{Name: proto.String("p1_mm"), OpType: proto.String("MatMul"), Input: []string{"x", "w1"}, Output: []string{"p1"}},
+				{Name: proto.String("id1"), OpType: proto.String("Identity"), Input: []string{"p1"}, Output: []string{"v_id"}},
+				{Name: proto.String("unsq"), OpType: proto.String("Unsqueeze"), Input: []string{"v_id", "unsq_axes"}, Output: []string{"v_unsq"}},
+				{Name: proto.String("resh"), OpType: proto.String("Reshape"), Input: []string{"v_unsq", "resh_shape"}, Output: []string{"v_resh"}},
+				{Name: proto.String("sq"), OpType: proto.String("Squeeze"), Input: []string{"v_resh", "sq_axes"}, Output: []string{"v_sq"}},
+				{Name: proto.String("flat"), OpType: proto.String("Flatten"), Input: []string{"v_sq"}, Output: []string{"v_final"}},
+				// Independent same-shape branch while v_final is still live.
+				{Name: proto.String("b1_mm"), OpType: proto.String("MatMul"), Input: []string{"x", "w2"}, Output: []string{"b1"}},
+				{Name: proto.String("b1_relu"), OpType: proto.String("Relu"), Input: []string{"b1"}, Output: []string{"b2"}},
+				{Name: proto.String("b2_mm"), OpType: proto.String("MatMul"), Input: []string{"b2", "w3"}, Output: []string{"b3"}},
+				{Name: proto.String("b2_tanh"), OpType: proto.String("Tanh"), Input: []string{"b3"}, Output: []string{"b4"}},
+				// Consume v_final after the independent same-shape chain.
+				{Name: proto.String("join_add"), OpType: proto.String("Add"), Input: []string{"v_final", "b4"}, Output: []string{"joined"}},
+				{
+					Name: proto.String("join_cat"), OpType: proto.String("Concat"), Input: []string{"joined", "v_final"}, Output: []string{"y"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)}},
+				},
+			},
+		},
+	}
+
+	var err error
+	if data, err = proto.Marshal(model); err != nil {
+		tb.Fatal(err)
+	}
+
+	return data
 }

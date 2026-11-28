@@ -10,34 +10,68 @@ import (
 func newMetalCache(device *gpu.Device) (out *metalCache) {
 	var c metalCache
 	c.device = device
-	c.entries = make(map[metalCacheKey]*gpu.Tensor)
+	c.free = make(map[int64][]*gpu.Tensor)
+	c.all = make(map[*gpu.Tensor]int64)
+	c.used = make(map[*gpu.Tensor]bool)
 	return &c
 }
 
-type metalCacheKey struct {
-	step int
-	slot int
-}
-
-// metalCache retains session-private FP32 Metal activation buffers across runs
-// to avoid repeated MTLBuffer allocations on static or repeated shapes.
+// metalCache retains session-private FP32 Metal activation buffers pooled by
+// element count across runs and reused within a run via lifetime retirement.
+// Exact-shape matches are preferred; same-element-count buffers may be
+// reshaped via zero-copy Tensor.View.
 type metalCache struct {
-	device  *gpu.Device
-	entries map[metalCacheKey]*gpu.Tensor
-	bytes   uint64
+	device *gpu.Device
+	free   map[int64][]*gpu.Tensor
+	all    map[*gpu.Tensor]int64
+	used   map[*gpu.Tensor]bool
+	bytes  uint64
 }
 
-func (c *metalCache) acquire(step, slot int, shape []int64) (out *gpu.Tensor, err error) {
-	key := metalCacheKey{step: step, slot: slot}
-	if existing, ok := c.entries[key]; ok {
-		if slices.Equal(existing.Shape(), shape) {
-			return existing, nil
+func (c *metalCache) beginRun() {
+	if c == nil {
+		return
+	}
+
+	clear(c.used)
+}
+
+func (c *metalCache) acquire(shape []int64) (out *gpu.Tensor, err error) {
+	return c.acquireFiltered(shape, nil)
+}
+
+func (c *metalCache) acquireForUpload(shape []int64, skip map[*gpu.Tensor]bool) (out *gpu.Tensor, err error) {
+	return c.acquireFiltered(shape, skip)
+}
+
+func (c *metalCache) acquireFiltered(shape []int64, skip map[*gpu.Tensor]bool) (out *gpu.Tensor, err error) {
+	elems := metalShapeElements(shape)
+	if list := c.free[elems]; len(list) > 0 {
+		match := -1
+		for i := len(list) - 1; i >= 0; i-- {
+			candidate := list[i]
+			if skip != nil && skip[candidate] {
+				continue
+			}
+
+			if slices.Equal(candidate.Shape(), shape) {
+				match = i
+				break
+			}
+
+			if match < 0 {
+				match = i
+			}
 		}
 
-		c.bytes -= existing.Bytes()
-		delete(c.entries, key)
-		if err = existing.Close(); err != nil {
-			return nil, err
+		if match >= 0 {
+			out = list[match]
+			last := len(list) - 1
+			list[match] = list[last]
+			list[last] = nil
+			c.free[elems] = list[:last]
+			c.used[out] = true
+			return out, nil
 		}
 	}
 
@@ -45,9 +79,52 @@ func (c *metalCache) acquire(step, slot int, shape []int64) (out *gpu.Tensor, er
 		return nil, err
 	}
 
-	c.entries[key] = out
+	c.all[out] = elems
+	c.used[out] = true
 	c.bytes += out.Bytes()
 	return out, nil
+}
+
+func (c *metalCache) release(buf *gpu.Tensor) {
+	if c == nil || buf == nil {
+		return
+	}
+
+	elems, ok := c.all[buf]
+	if !ok {
+		return
+	}
+
+	c.free[elems] = append(c.free[elems], buf)
+}
+
+func (c *metalCache) trimUnused() (err error) {
+	if c == nil || len(c.used) == len(c.all) {
+		return nil
+	}
+
+	for elems, list := range c.free {
+		kept := list[:0]
+		for _, buf := range list {
+			if c.used[buf] {
+				kept = append(kept, buf)
+				continue
+			}
+
+			c.bytes -= buf.Bytes()
+			delete(c.all, buf)
+			err = errors.Join(err, buf.Close())
+		}
+
+		if len(kept) == 0 {
+			delete(c.free, elems)
+		} else {
+			clear(list[len(kept):])
+			c.free[elems] = kept
+		}
+	}
+
+	return err
 }
 
 func (c *metalCache) stats() (buffers int, bytes uint64) {
@@ -55,7 +132,7 @@ func (c *metalCache) stats() (buffers int, bytes uint64) {
 		return 0, 0
 	}
 
-	return len(c.entries), c.bytes
+	return len(c.all), c.bytes
 }
 
 func (c *metalCache) close() (err error) {
@@ -63,14 +140,25 @@ func (c *metalCache) close() (err error) {
 		return nil
 	}
 
-	for key, entry := range c.entries {
-		if entry != nil {
-			err = errors.Join(err, entry.Close())
+	for buf := range c.all {
+		if buf != nil {
+			err = errors.Join(err, buf.Close())
 		}
 
-		delete(c.entries, key)
+		delete(c.all, buf)
 	}
 
+	clear(c.free)
+	clear(c.used)
 	c.bytes = 0
 	return err
+}
+
+func metalShapeElements(shape []int64) (total int64) {
+	total = 1
+	for _, dim := range shape {
+		total *= dim
+	}
+
+	return total
 }
