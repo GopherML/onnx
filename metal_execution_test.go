@@ -2970,3 +2970,268 @@ func buildViewLifetimeAliasingGraph(tb testing.TB, dim int64) (data []byte) {
 
 	return data
 }
+
+func TestMetalGeluParity(t *testing.T) {
+	requireMetal(t)
+	modes := []struct {
+		name  string
+		attrs []*onnxpb.AttributeProto
+	}{
+		{"default_none", nil},
+		{"explicit_none", []*onnxpb.AttributeProto{{Name: proto.String("approximate"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("none")}}},
+		{"tanh", []*onnxpb.AttributeProto{{Name: proto.String("approximate"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("tanh")}}},
+	}
+
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Run("finite_and_large", func(t *testing.T) {
+				shape := []int64{4, 32, 64}
+				count := int(4 * 32 * 64)
+				vals := deterministicFloats(count, 4101)
+				for i := range vals {
+					vals[i] *= 8.0
+				}
+				vals[0], vals[1], vals[2], vals[3] = -100, -10, 10, 100
+				vals[4], vals[5], vals[6] = -1e-4, 0, 1e-4
+
+				data := modelBytes(t, buildGeluModelProto(20, shape, 1, mode.attrs))
+				inputs := map[string]*Tensor{"x": floatTensor(t, shape, vals)}
+
+				cpuModel := loadedModel(t, data, Options{})
+				cpuOut, err := modelSession(t, cpuModel).Run(context.Background(), inputs, RunOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				gpuModel := loadedModel(t, data, Options{
+					Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat32},
+				})
+				gpuSess := modelSession(t, gpuModel)
+				gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				stats, err := gpuSess.GPUStats()
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if stats.DeviceOps != 1 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 || stats.HostDownloads != 1 {
+					t.Fatalf("unexpected Metal Gelu stats: %+v", stats)
+				}
+
+				dist := compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-6, 1e-6)
+				t.Logf("Gelu (%s) finite/large: maxAbs=%.3e p99=%.3e", mode.name, dist.maxAbs, dist.p99)
+			})
+
+			t.Run("special_values", func(t *testing.T) {
+				vals := []float32{
+					float32(math.NaN()),
+					float32(math.Inf(1)),
+					float32(math.Inf(-1)),
+					-100, 0, 100,
+				}
+				shape := []int64{int64(len(vals))}
+				data := modelBytes(t, buildGeluModelProto(20, shape, 1, mode.attrs))
+				inputs := map[string]*Tensor{"x": floatTensor(t, shape, vals)}
+
+				cpuModel := loadedModel(t, data, Options{})
+				cpuOut, err := modelSession(t, cpuModel).Run(context.Background(), inputs, RunOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				gpuModel := loadedModel(t, data, Options{
+					Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat32},
+				})
+				gpuSess := modelSession(t, gpuModel)
+				gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				cpuVals, err := cpuOut[0].Tensor.Float32Values()
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				gpuVals, err := gpuOut[0].Tensor.Float32Values()
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				for i := range cpuVals {
+					if math.IsNaN(float64(cpuVals[i])) {
+						if !math.IsNaN(float64(gpuVals[i])) {
+							t.Fatalf("idx %d: got %v, want NaN", i, gpuVals[i])
+						}
+
+						continue
+					}
+
+					if math.IsInf(float64(cpuVals[i]), 0) {
+						if gpuVals[i] != cpuVals[i] {
+							t.Fatalf("idx %d: got %v, want %v", i, gpuVals[i], cpuVals[i])
+						}
+
+						continue
+					}
+
+					if diff := math.Abs(float64(gpuVals[i] - cpuVals[i])); diff > 1e-6 {
+						t.Fatalf("idx %d: got %v, want %v (diff=%.3e)", i, gpuVals[i], cpuVals[i], diff)
+					}
+				}
+			})
+
+			t.Run("scalar_and_empty_fallback", func(t *testing.T) {
+				for _, tc := range []struct {
+					label string
+					shape []int64
+					vals  []float32
+				}{
+					{"scalar", nil, []float32{0.75}},
+					{"empty", []int64{2, 0, 3}, nil},
+				} {
+					t.Run(tc.label, func(t *testing.T) {
+						data := modelBytes(t, buildGeluModelProto(20, tc.shape, 1, mode.attrs))
+						inputs := map[string]*Tensor{"x": floatTensor(t, tc.shape, tc.vals)}
+
+						cpuModel := loadedModel(t, data, Options{})
+						cpuOut, err := modelSession(t, cpuModel).Run(context.Background(), inputs, RunOptions{})
+						if err != nil {
+							t.Fatal(err)
+						}
+
+						gpuModel := loadedModel(t, data, Options{
+							Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat32},
+						})
+						gpuSess := modelSession(t, gpuModel)
+						gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+						if err != nil {
+							t.Fatal(err)
+						}
+
+						stats, err := gpuSess.GPUStats()
+						if err != nil {
+							t.Fatal(err)
+						}
+
+						if stats.DeviceOps != 0 || stats.HostFallbackOps != 1 || stats.ScopeSubmits != 0 {
+							t.Fatalf("expected clean CPU fallback for %s, got %+v", tc.label, stats)
+						}
+
+						compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-6, 1e-6)
+					})
+				}
+			})
+		})
+	}
+}
+
+func TestMetalGeluTransformerBlockParity(t *testing.T) {
+	requireMetal(t)
+	const (
+		batch   int64 = 2
+		seqLen  int64 = 16
+		heads   int64 = 4
+		headDim int64 = 32
+		ffn     int64 = 512
+	)
+
+	hidden := heads * headDim
+	x, err := NewFloat32([]int64{batch, seqLen, hidden}, deterministicFloats(int(batch*seqLen*hidden), 4201))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inputs := map[string]*Tensor{"x": x}
+	precisions := []struct {
+		precision WeightPrecision
+		atol      float64
+		rtol      float64
+	}{
+		{WeightFloat32, 5e-6, 5e-6},
+		{WeightFloat16, 3e-3, 3e-3},
+		{WeightBFloat16, 2e-2, 2e-2},
+	}
+
+	for _, approx := range []string{"none", "tanh"} {
+		t.Run("approximate_"+approx, func(t *testing.T) {
+			graphBytes := buildGeluTransformerEncoderBlockGraph(t, batch, seqLen, heads, headDim, ffn, approx)
+			cpuModel := loadedModel(t, graphBytes, Options{Limits: largeModelLimits()})
+			cpuOutputs, runErr := modelSession(t, cpuModel).Run(context.Background(), inputs, RunOptions{})
+			if runErr != nil {
+				t.Fatal(runErr)
+			}
+
+			for _, prec := range precisions {
+				t.Run(prec.precision.String(), func(t *testing.T) {
+					gpuModel := loadedModel(t, graphBytes, Options{
+						Limits: largeModelLimits(),
+						Execution: ExecutionOptions{
+							Device:          DeviceMetal,
+							WeightPrecision: prec.precision,
+						},
+					})
+					gpuSess := modelSession(t, gpuModel)
+					gpuOutputs, gpuErr := gpuSess.Run(context.Background(), inputs, RunOptions{})
+					if gpuErr != nil {
+						t.Fatal(gpuErr)
+					}
+
+					sessStats, statsErr := gpuSess.GPUStats()
+					if statsErr != nil {
+						t.Fatal(statsErr)
+					}
+
+					if sessStats.DeviceOps != 29 || sessStats.HostFallbackOps != 0 || sessStats.ScopeSubmits != 1 || sessStats.HostDownloads != 1 {
+						t.Fatalf("expected 100%% resident 1-Scope opset-20 GELU Transformer block, got %+v", sessStats)
+					}
+
+					modelStats := gpuModel.GPUStats()
+					dist := compareOutputsAgainstCPU(t, cpuOutputs, gpuOutputs, prec.atol, prec.rtol)
+					t.Logf("GeluTransformerBlock (%s, %s): ops=%d fallback=%d submits=%d downloads=%d weightBytes=%d/%d actBufs=%d actBytes=%d p50=%.3e p95=%.3e p99=%.3e maxAbs=%.3e",
+						approx, prec.precision, sessStats.DeviceOps, sessStats.HostFallbackOps, sessStats.ScopeSubmits, sessStats.HostDownloads,
+						modelStats.WeightBytes, modelStats.FP32EquivalentWeightBytes, sessStats.ActivationBuffers, sessStats.ActivationBytes,
+						dist.p50, dist.p95, dist.p99, dist.maxAbs)
+				})
+			}
+		})
+	}
+}
+
+// buildGeluTransformerEncoderBlockGraph constructs a complete opset-20 ONNX
+// Transformer encoder block (BERT/GPT-2/ViT-style Pre-LN MHSA + Pre-LN GELU FFN)
+// that executes 100% GPU-resident in one gpu.Scope.
+func buildGeluTransformerEncoderBlockGraph(tb testing.TB, batch, seqLen, heads, headDim, ffn int64, approximate string) (data []byte) {
+	tb.Helper()
+	baseData := buildTransformerEncoderBlockGraph(tb, batch, seqLen, heads, headDim, ffn)
+	var model onnxpb.ModelProto
+	if err := proto.Unmarshal(baseData, &model); err != nil {
+		tb.Fatal(err)
+	}
+
+	model.OpsetImport[0].Version = proto.Int64(20)
+	model.Graph.Name = proto.String("gelu_transformer_encoder_block")
+	for _, node := range model.Graph.Node {
+		if node.GetOpType() == "Relu" {
+			node.Name = proto.String("ffn_gelu")
+			node.OpType = proto.String("Gelu")
+			node.Attribute = []*onnxpb.AttributeProto{
+				{
+					Name: proto.String("approximate"),
+					Type: onnxpb.AttributeProto_STRING.Enum(),
+					S:    []byte(approximate),
+				},
+			}
+		}
+	}
+
+	var err error
+	if data, err = proto.Marshal(&model); err != nil {
+		tb.Fatal(err)
+	}
+
+	return data
+}

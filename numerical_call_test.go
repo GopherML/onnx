@@ -11,6 +11,7 @@ import (
 	"github.com/itsmontoya/neuralnetwork/tensor"
 	"github.com/itsmontoya/onnx/internal/onnxpb"
 	"github.com/itsmontoya/onnx/internal/operators"
+	"google.golang.org/protobuf/proto"
 )
 
 func numericalInputs(t *testing.T, wire *onnxpb.ModelProto) (inputs map[string]*Tensor) {
@@ -641,6 +642,280 @@ func TestNumericalCallReluValidation(t *testing.T) {
 					}
 				}
 			}
+		})
+	}
+}
+
+func buildGeluModelProto(opset int64, shape []int64, elemType int32, attrs []*onnxpb.AttributeProto) (model *onnxpb.ModelProto) {
+	dims := make([]*onnxpb.TensorShapeProto_Dimension, len(shape))
+	for i, size := range shape {
+		dims[i] = &onnxpb.TensorShapeProto_Dimension{
+			Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: size},
+		}
+	}
+
+	makeValueInfo := func(name string) *onnxpb.ValueInfoProto {
+		return &onnxpb.ValueInfoProto{
+			Name: proto.String(name),
+			Type: &onnxpb.TypeProto{
+				Value: &onnxpb.TypeProto_TensorType{
+					TensorType: &onnxpb.TypeProto_Tensor{
+						ElemType: proto.Int32(elemType),
+						Shape:    &onnxpb.TensorShapeProto{Dim: dims},
+					},
+				},
+			},
+		}
+	}
+
+	return &onnxpb.ModelProto{
+		IrVersion:    proto.Int64(8),
+		ProducerName: proto.String("onnx-gelu-test"),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{
+			{Domain: proto.String(""), Version: proto.Int64(opset)},
+		},
+		Graph: &onnxpb.GraphProto{
+			Name:   proto.String("gelu_graph"),
+			Input:  []*onnxpb.ValueInfoProto{makeValueInfo("x")},
+			Output: []*onnxpb.ValueInfoProto{makeValueInfo("y")},
+			Node: []*onnxpb.NodeProto{
+				{
+					Name:      proto.String("gelu"),
+					OpType:    proto.String("Gelu"),
+					Input:     []string{"x"},
+					Output:    []string{"y"},
+					Attribute: attrs,
+				},
+			},
+		},
+	}
+}
+
+func TestGeluAttributeValidation(t *testing.T) {
+	type testcase struct {
+		name     string
+		opset    int64
+		elemType int32
+		attrs    []*onnxpb.AttributeProto
+		wantErr  error
+	}
+
+	tests := []testcase{
+		{
+			name:     "default omitted approximate",
+			opset:    20,
+			elemType: 1,
+		},
+		{
+			name:     "explicit none",
+			opset:    20,
+			elemType: 1,
+			attrs: []*onnxpb.AttributeProto{
+				{Name: proto.String("approximate"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("none")},
+			},
+		},
+		{
+			name:     "explicit tanh",
+			opset:    20,
+			elemType: 1,
+			attrs: []*onnxpb.AttributeProto{
+				{Name: proto.String("approximate"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("tanh")},
+			},
+		},
+		{
+			name:     "unknown approximate value",
+			opset:    20,
+			elemType: 1,
+			attrs: []*onnxpb.AttributeProto{
+				{Name: proto.String("approximate"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("fast")},
+			},
+			wantErr: ErrInvalidModel,
+		},
+		{
+			name:     "empty approximate string",
+			opset:    20,
+			elemType: 1,
+			attrs: []*onnxpb.AttributeProto{
+				{Name: proto.String("approximate"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("")},
+			},
+			wantErr: ErrInvalidModel,
+		},
+		{
+			name:     "wrong approximate type",
+			opset:    20,
+			elemType: 1,
+			attrs: []*onnxpb.AttributeProto{
+				{Name: proto.String("approximate"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)},
+			},
+			wantErr: ErrInvalidModel,
+		},
+		{
+			name:     "unknown attribute",
+			opset:    20,
+			elemType: 1,
+			attrs: []*onnxpb.AttributeProto{
+				{Name: proto.String("extra"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(0)},
+			},
+			wantErr: ErrUnsupported,
+		},
+		{
+			name:     "unsupported in opset 17",
+			opset:    17,
+			elemType: 1,
+			wantErr:  ErrUnsupported,
+		},
+		{
+			name:     "unsupported int64 dtype",
+			opset:    20,
+			elemType: 7,
+			wantErr:  ErrUnsupported,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data := modelBytes(t, buildGeluModelProto(tt.opset, []int64{4}, tt.elemType, tt.attrs))
+			model, err := LoadBytes(context.Background(), data, Options{})
+			if tt.wantErr != nil {
+				if model != nil || !errors.Is(err, tt.wantErr) {
+					t.Fatalf("LoadBytes = %v, %v; want error %v", model, err, tt.wantErr)
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("LoadBytes unexpected error: %v", err)
+			}
+
+			if closeErr := model.Close(); closeErr != nil {
+				t.Fatal(closeErr)
+			}
+		})
+	}
+}
+
+func TestGeluCPUReference(t *testing.T) {
+	refGelu := func(v float32, tanhMode bool) float32 {
+		x := float64(v)
+		if math.IsNaN(x) {
+			return v
+		}
+
+		if math.IsInf(x, -1) {
+			return 0
+		}
+
+		if math.IsInf(x, 1) {
+			return float32(math.Inf(1))
+		}
+
+		if tanhMode {
+			inner := math.Sqrt(2.0/math.Pi) * (x + 0.044715*x*x*x)
+			return float32(0.5 * x * (1.0 + math.Tanh(inner)))
+		}
+
+		return float32(0.5 * x * (1.0 + math.Erf(x/math.Sqrt2)))
+	}
+
+	modes := []struct {
+		name     string
+		attrs    []*onnxpb.AttributeProto
+		tanhMode bool
+	}{
+		{"default", nil, false},
+		{"none", []*onnxpb.AttributeProto{{Name: proto.String("approximate"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("none")}}, false},
+		{"tanh", []*onnxpb.AttributeProto{{Name: proto.String("approximate"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("tanh")}}, true},
+	}
+
+	samples := []float32{
+		-100, -10, -5, -2, -1, -0.5, -0.1, 0, 0.1, 0.5, 1, 2, 5, 10, 100,
+		float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1)),
+	}
+
+	for _, mode := range modes {
+		t.Run(mode.name, func(t *testing.T) {
+			t.Run("values_and_specials", func(t *testing.T) {
+				data := modelBytes(t, buildGeluModelProto(20, []int64{int64(len(samples))}, 1, mode.attrs))
+				model := loadedModel(t, data, Options{})
+				session := modelSession(t, model)
+				outputs, err := session.Run(context.Background(), map[string]*Tensor{
+					"x": floatTensor(t, []int64{int64(len(samples))}, samples),
+				}, RunOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				got, err := outputs[0].Tensor.Float32Values()
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				for i, x := range samples {
+					want := refGelu(x, mode.tanhMode)
+					if math.IsNaN(float64(want)) {
+						if !math.IsNaN(float64(got[i])) {
+							t.Fatalf("idx %d (x=%v): got %v, want NaN", i, x, got[i])
+						}
+
+						continue
+					}
+
+					if math.IsInf(float64(want), 0) {
+						if got[i] != want {
+							t.Fatalf("idx %d (x=%v): got %v, want %v", i, x, got[i], want)
+						}
+
+						continue
+					}
+
+					if diff := math.Abs(float64(got[i] - want)); diff > 1e-6 {
+						t.Fatalf("idx %d (x=%v): got %.8g, want %.8g (diff=%.3e)", i, x, got[i], want, diff)
+					}
+				}
+			})
+
+			t.Run("scalar", func(t *testing.T) {
+				data := modelBytes(t, buildGeluModelProto(20, nil, 1, mode.attrs))
+				model := loadedModel(t, data, Options{})
+				session := modelSession(t, model)
+				outputs, err := session.Run(context.Background(), map[string]*Tensor{
+					"x": floatTensor(t, nil, []float32{1.25}),
+				}, RunOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if len(outputs[0].Tensor.Shape()) != 0 {
+					t.Fatalf("scalar shape = %v, want []", outputs[0].Tensor.Shape())
+				}
+
+				got, err := outputs[0].Tensor.Float32Values()
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				want := refGelu(1.25, mode.tanhMode)
+				if diff := math.Abs(float64(got[0] - want)); diff > 1e-6 {
+					t.Fatalf("scalar got %.8g, want %.8g", got[0], want)
+				}
+			})
+
+			t.Run("empty", func(t *testing.T) {
+				data := modelBytes(t, buildGeluModelProto(20, []int64{2, 0, 3}, 1, mode.attrs))
+				model := loadedModel(t, data, Options{})
+				session := modelSession(t, model)
+				outputs, err := session.Run(context.Background(), map[string]*Tensor{
+					"x": floatTensor(t, []int64{2, 0, 3}, nil),
+				}, RunOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if outputs[0].Tensor.Len() != 0 {
+					t.Fatalf("empty len = %d, want 0", outputs[0].Tensor.Len())
+				}
+			})
 		})
 	}
 }

@@ -17,7 +17,7 @@ import (
 
 func TestCapabilitiesCanonicalManifest(t *testing.T) {
 	records := Capabilities()
-	if len(records) != 51 {
+	if len(records) != 78 {
 		t.Fatalf("capability count = %d", len(records))
 	}
 
@@ -29,6 +29,10 @@ func TestCapabilitiesCanonicalManifest(t *testing.T) {
 
 		if record.Status == "implemented" {
 			implemented++
+			if record.MinOpset == 20 && record.Task != "ONNX-07" {
+				t.Fatalf("unexpected opset-20 profile task: %+v", record)
+			}
+
 			if record.MinOpset == 17 && record.Task != "RT-17" && !(record.Operator == "LayerNormalization" && record.Task == "RT-19") {
 				t.Fatalf("unexpected profile task: %+v", record)
 			}
@@ -43,7 +47,7 @@ func TestCapabilitiesCanonicalManifest(t *testing.T) {
 		}
 	}
 
-	if implemented != 51 {
+	if implemented != 78 {
 		t.Fatalf("implemented count = %d", implemented)
 	}
 
@@ -77,8 +81,8 @@ func TestCapabilitiesCanonicalManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if len(manifest.Profiles) != 2 {
-		t.Fatal("manifest must list exactly two tested profiles")
+	if len(manifest.Profiles) != 3 {
+		t.Fatal("manifest must list exactly three tested profiles")
 	}
 
 	for ir := int64(1); ir <= 12; ir++ {

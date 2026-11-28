@@ -33,6 +33,7 @@ type Step struct {
 	ShapeEndSet    bool
 	Axis           int64
 	Epsilon        float32
+	Approximate    string
 	Permutation    []int64
 	PermutationSet bool
 }

@@ -53,7 +53,7 @@ func (m *metalEvaluation) tryStep(e *evaluation, step operators.Step) (handled b
 		return m.tryGemm(e, step)
 	case "Add", "Sub", "Mul", "Div":
 		return m.tryElementwise(e, step)
-	case "Relu", "Sigmoid", "Tanh":
+	case "Relu", "Sigmoid", "Tanh", "Gelu":
 		return m.tryActivation(e, step)
 	case "Softmax":
 		return m.trySoftmax(e, step)
@@ -139,6 +139,12 @@ func (m *metalEvaluation) tryActivation(e *evaluation, step operators.Step) (han
 		err = m.scope.Sigmoid(input, dst)
 	case "Tanh":
 		err = m.scope.Tanh(input, dst)
+	case "Gelu":
+		if step.Approximate == "tanh" {
+			err = m.scope.GELUTanh(input, dst)
+		} else {
+			err = m.scope.GELU(input, dst)
+		}
 	}
 
 	if err != nil {
