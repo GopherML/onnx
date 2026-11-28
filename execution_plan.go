@@ -82,7 +82,7 @@ func newExecutionPlan(ctx context.Context, compiled *operators.Plan, limits Limi
 
 	p.destinationLimit = p.destinationBudget(ctx)
 	if execution.Device == DeviceMetal {
-		if p.metal, err = newMetalPlan(ctx, p.values, p.steps, execution); err != nil {
+		if p.metal, err = newMetalPlan(ctx, p.values, p.steps, p.lifetimes, p.outputNames, execution); err != nil {
 			return nil, err
 		}
 	}

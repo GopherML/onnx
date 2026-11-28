@@ -11,7 +11,14 @@ import (
 	"github.com/itsmontoya/onnx/internal/operators"
 )
 
-func newMetalPlan(ctx context.Context, values []operators.Value, steps []operators.Step, options ExecutionOptions) (out *metalPlan, err error) {
+func newMetalPlan(
+	ctx context.Context,
+	values []operators.Value,
+	steps []operators.Step,
+	lifetimes *valueLifetimes,
+	outputNames map[string]int,
+	options ExecutionOptions,
+) (out *metalPlan, err error) {
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -32,12 +39,14 @@ func newMetalPlan(ctx context.Context, values []operators.Value, steps []operato
 	p.device = device
 	p.options = options
 	p.weights = make(map[int]*gpu.Tensor)
+	p.foldedConvs = make(map[int]foldedConv)
+	p.foldedBNStep = make(map[int]int)
 	p.stats = GPUStats{
 		Active:          true,
 		WeightPrecision: options.WeightPrecision,
 	}
 
-	if err = p.uploadConstants(ctx, values, steps); err != nil {
+	if err = p.uploadConstants(ctx, values, steps, lifetimes, outputNames); err != nil {
 		_ = p.close()
 		return nil, err
 	}
@@ -45,21 +54,35 @@ func newMetalPlan(ctx context.Context, values []operators.Value, steps []operato
 	return &p, nil
 }
 
+type foldedConv struct {
+	weights *gpu.Tensor
+	bias    *gpu.Tensor
+}
+
 // metalPlan owns the immutable Metal device handle and pre-uploaded constant
 // weights shared across sessions of one loaded Model.
 type metalPlan struct {
-	device  *gpu.Device
-	options ExecutionOptions
-	weights map[int]*gpu.Tensor
-	stats   GPUStats
+	device       *gpu.Device
+	options      ExecutionOptions
+	weights      map[int]*gpu.Tensor
+	foldedConvs  map[int]foldedConv
+	foldedBNStep map[int]int
+	stats        GPUStats
 }
 
-func (p *metalPlan) uploadConstants(ctx context.Context, values []operators.Value, steps []operators.Step) (err error) {
+func (p *metalPlan) uploadConstants(
+	ctx context.Context,
+	values []operators.Value,
+	steps []operators.Step,
+	lifetimes *valueLifetimes,
+	outputNames map[string]int,
+) (err error) {
 	var (
-		constants       = make([]*graph.Constant, len(values))
-		usedGeneral     = make([]bool, len(values))
-		needsFloat32    = make([]bool, len(values))
-		reducedEligible = make([]bool, len(values))
+		constants         = make([]*graph.Constant, len(values))
+		convStepsByOutput = make(map[int]operators.Step)
+		usedGeneral       = make([]bool, len(values))
+		needsFloat32      = make([]bool, len(values))
+		reducedEligible   = make([]bool, len(values))
 	)
 
 	for index, value := range values {
@@ -80,6 +103,41 @@ func (p *metalPlan) uploadConstants(ctx context.Context, values []operators.Valu
 		if step.Operator == "Constant" && step.Constant != nil && step.Constant.DataType() == Float32 {
 			constants[step.Outputs[0]] = step.Constant
 			continue
+		}
+
+		if step.Operator == "Conv" && len(step.Outputs) > 0 && step.Outputs[0] >= 0 {
+			convStepsByOutput[step.Outputs[0]] = step
+		}
+	}
+
+	if err = p.foldConvBatchNorm(ctx, values, steps, lifetimes, outputNames, constants, convStepsByOutput); err != nil {
+		return err
+	}
+
+	for _, step := range steps {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+
+		if step.Operator == "Constant" {
+			continue
+		}
+
+		if step.Operator == "BatchNormalization" {
+			if _, folded := p.foldedBNStep[step.Index]; folded {
+				continue
+			}
+		}
+
+		if step.Operator == "Conv" {
+			if _, folded := p.foldedConvs[step.Index]; folded {
+				if input := step.Inputs[0]; input >= 0 {
+					usedGeneral[input] = true
+					needsFloat32[input] = true
+				}
+
+				continue
+			}
 		}
 
 		p.classifyStepInputs(step, constants, usedGeneral, needsFloat32, reducedEligible)
@@ -121,6 +179,207 @@ func (p *metalPlan) uploadConstants(ctx context.Context, values []operators.Valu
 		p.recordWeight(weight, uint64(len(hostValues))*4)
 	}
 
+	return nil
+}
+
+func (p *metalPlan) foldConvBatchNorm(
+	ctx context.Context,
+	values []operators.Value,
+	steps []operators.Step,
+	lifetimes *valueLifetimes,
+	outputNames map[string]int,
+	constants []*graph.Constant,
+	convStepsByOutput map[int]operators.Step,
+) (err error) {
+	if lifetimes == nil || len(convStepsByOutput) == 0 {
+		return nil
+	}
+
+	for _, bnStep := range steps {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+
+		if bnStep.Operator != "BatchNormalization" || len(bnStep.Inputs) != 5 || len(bnStep.Outputs) == 0 || bnStep.Outputs[0] < 0 {
+			continue
+		}
+
+		if len(bnStep.Outputs) > 1 && bnStep.Outputs[1] >= 0 {
+			continue
+		}
+
+		convOut := bnStep.Inputs[0]
+		if convOut < 0 || convOut >= len(values) || convOut >= len(lifetimes.consumers) {
+			continue
+		}
+
+		convStep, hasConv := convStepsByOutput[convOut]
+		if !hasConv || len(convStep.Inputs) < 2 || convStep.Inputs[1] < 0 {
+			continue
+		}
+
+		if _, isOutput := outputNames[values[convOut].Name]; isOutput {
+			continue
+		}
+
+		if lifetimes.consumers[convOut] != 1 || lifetimes.owners[convOut] != convOut || lifetimes.pinned[convOut] {
+			continue
+		}
+
+		if err = p.tryFoldPair(values, convStep, bnStep, constants); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (p *metalPlan) tryFoldPair(
+	values []operators.Value,
+	convStep operators.Step,
+	bnStep operators.Step,
+	constants []*graph.Constant,
+) (err error) {
+	epsilon := float64(bnStep.CNN.Epsilon)
+	if !(epsilon >= 0 && epsilon <= math.MaxFloat32) {
+		return nil
+	}
+
+	wIdx := convStep.Inputs[1]
+	wConst := constants[wIdx]
+	if wConst == nil {
+		return nil
+	}
+
+	wShape := wConst.Borrow().Shape()
+	if len(wShape) != 4 || !validGPUShape(wShape) {
+		return nil
+	}
+
+	outChannels := wShape[0]
+	var (
+		hasBias = len(convStep.Inputs) > 2 && convStep.Inputs[2] >= 0
+		bConst  *graph.Constant
+	)
+
+	if hasBias {
+		bConst = constants[convStep.Inputs[2]]
+		if bConst == nil {
+			return nil
+		}
+
+		bShape := bConst.Borrow().Shape()
+		if len(bShape) != 1 || bShape[0] != outChannels {
+			return nil
+		}
+	}
+
+	var bnConsts [4]*graph.Constant
+	for slot := range 4 {
+		idx := bnStep.Inputs[1+slot]
+		if idx < 0 || constants[idx] == nil {
+			return nil
+		}
+
+		paramShape := constants[idx].Borrow().Shape()
+		if len(paramShape) != 1 || paramShape[0] != outChannels {
+			return nil
+		}
+
+		bnConsts[slot] = constants[idx]
+	}
+
+	var (
+		wValues     []float32
+		bValues     []float32
+		scaleValues []float32
+		bnBias      []float32
+		meanValues  []float32
+		varValues   []float32
+	)
+
+	if wValues, err = wConst.Float32Values(); err != nil {
+		return fmt.Errorf("read Conv weight %q for folding: %w", values[wIdx].Name, err)
+	}
+
+	if hasBias {
+		if bValues, err = bConst.Float32Values(); err != nil {
+			return fmt.Errorf("read Conv bias %q for folding: %w", values[convStep.Inputs[2]].Name, err)
+		}
+	}
+
+	if scaleValues, err = bnConsts[0].Float32Values(); err != nil {
+		return fmt.Errorf("read BatchNormalization scale %q for folding: %w", values[bnStep.Inputs[1]].Name, err)
+	}
+
+	if bnBias, err = bnConsts[1].Float32Values(); err != nil {
+		return fmt.Errorf("read BatchNormalization bias %q for folding: %w", values[bnStep.Inputs[2]].Name, err)
+	}
+
+	if meanValues, err = bnConsts[2].Float32Values(); err != nil {
+		return fmt.Errorf("read BatchNormalization mean %q for folding: %w", values[bnStep.Inputs[3]].Name, err)
+	}
+
+	if varValues, err = bnConsts[3].Float32Values(); err != nil {
+		return fmt.Errorf("read BatchNormalization variance %q for folding: %w", values[bnStep.Inputs[4]].Name, err)
+	}
+
+	mCount := int(outChannels)
+	factors := make([]float64, mCount)
+	for m := range mCount {
+		denom := float64(varValues[m]) + epsilon
+		if !(denom > 0) || math.IsNaN(denom) || math.IsInf(denom, 0) {
+			return nil
+		}
+
+		factor := float64(scaleValues[m]) / math.Sqrt(denom)
+		if math.IsNaN(factor) || math.IsInf(factor, 0) {
+			return nil
+		}
+
+		factors[m] = factor
+	}
+
+	perChannel := len(wValues) / mCount
+	foldedWeights := make([]float32, len(wValues))
+	foldedBias := make([]float32, mCount)
+	for m := range mCount {
+		factor := factors[m]
+		base := m * perChannel
+		for j := range perChannel {
+			foldedWeights[base+j] = float32(float64(wValues[base+j]) * factor)
+		}
+
+		var convBias float64
+		if hasBias {
+			convBias = float64(bValues[m])
+		}
+
+		foldedBias[m] = float32((convBias-float64(meanValues[m]))*factor + float64(bnBias[m]))
+	}
+
+	dtype := p.options.WeightPrecision.gpuDType()
+	var (
+		wTensor *gpu.Tensor
+		bTensor *gpu.Tensor
+	)
+
+	if wTensor, err = p.uploadTensor(wShape, dtype, foldedWeights); err != nil {
+		return fmt.Errorf("upload folded Metal Conv weight %q: %w", values[wIdx].Name, err)
+	}
+
+	if bTensor, err = p.uploadTensor([]int64{outChannels}, dtype, foldedBias); err != nil {
+		_ = wTensor.Close()
+		return fmt.Errorf("upload folded Metal Conv bias for %q: %w", values[convStep.Outputs[0]].Name, err)
+	}
+
+	p.foldedConvs[convStep.Index] = foldedConv{
+		weights: wTensor,
+		bias:    bTensor,
+	}
+	p.foldedBNStep[bnStep.Index] = convStep.Index
+	p.recordWeight(wTensor, uint64(len(foldedWeights))*4)
+	p.recordWeight(bTensor, uint64(len(foldedBias))*4)
 	return nil
 }
 
@@ -283,6 +542,18 @@ func (p *metalPlan) close() (err error) {
 		}
 
 		delete(p.weights, index)
+	}
+
+	for index, folded := range p.foldedConvs {
+		if folded.weights != nil {
+			err = errors.Join(err, folded.weights.Close())
+		}
+
+		if folded.bias != nil {
+			err = errors.Join(err, folded.bias.Close())
+		}
+
+		delete(p.foldedConvs, index)
 	}
 
 	if p.device != nil {

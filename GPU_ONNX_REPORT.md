@@ -197,3 +197,49 @@ Medians of 5 runs (`-benchtime=5x -count=5`).
 | `MNIST_CNN_B32` | 1.601 ms (`2.69 MB/op`) | **0.779 ms** (`114.4 KB/op`) | **0.564 ms** (`114.4 KB/op`) | **0.563 ms** (`114.4 KB/op`) | **2.84× faster** (BF16), **-95.7% allocs** |
 | `ResNetBottleneck_B1` | 1.069 ms (`1.06 MB/op`) | **0.523 ms** (`269.2 KB/op`) | **0.506 ms** (`269.2 KB/op`) | **0.365 ms** (`269.2 KB/op`) | **2.93× faster** (BF16), **-74.5% allocs** |
 | `ResNetBottleneck_B16` | 18.090 ms (`16.80 MB/op`) | **2.486 ms** (`4.20 MB/op`) | **2.546 ms** (`4.20 MB/op`) | **2.948 ms** (`4.20 MB/op`) | **7.28× faster** (FP32), **-75.0% allocs** |
+
+## 8. `ONNX-05` Update: Load-Time `Conv + BatchNormalization` Weight/Bias Folding
+
+**Task:** `ONNX-05` (`github.com/itsmontoya/onnx`, branch `gpu-onnx-05`)  
+**Raw artifacts:** `.benchmarks/gpu-onnx-05/run1/` (gitignored: `before-cpu-neon.txt`, `before-metal.txt`, `after-cpu-neon.txt`, `after-metal.txt`, `test-matrix.log`)
+
+### Design Summary (`execution_plan.go`, `metal_plan.go`, `metal_evaluation.go`)
+
+- **Load-time fusion eligibility:** `newMetalPlan` inspects `valueLifetimes` and `outputNames` to identify every `Conv → BatchNormalization` pair where the `Conv` output is not a graph output, has `consumers == 1`, is unaliased/unpinned (`owners[v] == v && !pinned[v]`), `Conv` weights (`[M, C/G, kH, kW]`, `Float32`) and optional bias (`[M]`, `Float32`) are constant, and all four `BatchNormalization` parameter tensors (`scale`, `bias`, `mean`, `variance`, `[M]`, `Float32`) are constant with finite nonnegative `epsilon` and finite `float64(variance[m]) + float64(epsilon) > 0`.
+- **FP64 folding & precision upload:** Folded weights and bias are computed in `float64` (`factor[m] = scale[m] / sqrt(var[m] + eps)`, `W_folded = W * factor`, `B_folded = (B - mean) * factor + bnBias`) and uploaded in `options.WeightPrecision` (`Float32`, `Float16`, or `BFloat16`). Unused original `Conv` weight/bias and `BatchNormalization` parameter tensors with no other consumers are not uploaded.
+- **Zero-dispatch propagation & safe fallback:** When a folded `Conv` executes on GPU, `metalEvaluation.tryConv` uses the folded `(weights, bias)` pair; when `tryBatchNorm` reaches the paired `BatchNormalization`, it propagates the resident GPU tensor directly to `bnStep.Outputs[0]` with zero dispatch, zero intermediate `[N, C, H, W]` buffer allocation, and without incrementing `DeviceOps` or `HostFallbackOps`. If the `Conv` falls back to CPU (e.g., empty dynamic dimensions), `BatchNormalization` is not skipped and runs normally. The default CPU `Options{}` path is 100% untouched.
+
+### Dispatch & Residency Reduction (`ResNetBottleneck` 3-Conv Block)
+
+| Metric | Before (`main` `2484ff5`) | After (`gpu-onnx-05`) | Delta |
+| --- | ---: | ---: | ---: |
+| `DeviceOps` (GPU dispatches) | 16 | **13** | **-3 dispatches (-18.8%)** |
+| `HostFallbackOps` | 0 | **0** | unchanged |
+| `ScopeSubmits` | 1 | **1** | unchanged |
+| Uploaded `WeightTensors` | 17 | **8** | **-9 tensors** (12 unused BN params eliminated, +3 folded biases) |
+| Host `allocs/op` (`ResNetBottleneck`) | 105 | **87** | **-18 allocs/op (-17.1%)** |
+
+### Paired Apple M3 Benchmarks: Before vs. After Folding & Metal vs. CPU NEON
+
+Medians of 5 runs (`-benchtime=5x -count=5`, `GOWORK=off`).
+
+| Workload | CPU NEON (`CGO=0`) | Metal Before (`2484ff5`) | Metal After (`gpu-onnx-05`) | After vs. Before | After Metal vs. CPU NEON |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `ResNetBottleneck_B1` (FP32) | 1.036 ms (`1.03 MB/op`) | 0.761 ms (`105 allocs`) | 0.801 ms (`87 allocs`)* | 0.95×* | 1.29× faster |
+| `ResNetBottleneck_B1` (FP16) | 1.036 ms (`1.03 MB/op`) | 0.414 ms (`105 allocs`) | **0.352 ms** (`87 allocs`) | **1.17× faster** | **2.94× faster** |
+| `ResNetBottleneck_B1` (BF16) | 1.036 ms (`1.03 MB/op`) | 0.445 ms (`105 allocs`) | **0.358 ms** (`87 allocs`) | **1.24× faster** | **2.89× faster** |
+| `ResNetBottleneck_B16` (FP32) | 17.034 ms (`16.41 MB/op`) | 2.192 ms (`105 allocs`) | **2.052 ms** (`87 allocs`) | **1.07× faster** | **8.30× faster** |
+| `ResNetBottleneck_B16` (FP16) | 17.034 ms (`16.41 MB/op`) | 2.165 ms (`105 allocs`) | **2.026 ms** (`87 allocs`) | **1.07× faster** | **8.41× faster** |
+| `ResNetBottleneck_B16` (BF16) | 17.034 ms (`16.41 MB/op`) | 2.040 ms (`105 allocs`) | **1.983 ms** (`87 allocs`) | **1.03× faster** | **8.59× faster** |
+| `MNIST_CNN_B32` (FP32, control) | 1.563–2.214 ms | 1.207 ms (`70 allocs`) | **0.838 ms** (`70 allocs`) | 1.44× (no BN) | **1.87×–2.64× faster** |
+| `MNIST_CNN_B32` (FP16, control) | 1.563–2.214 ms | 0.856 ms (`70 allocs`) | **0.667 ms** (`70 allocs`) | 1.28× (no BN) | **2.34×–3.32× faster** |
+| `MNIST_CNN_B32` (BF16, control) | 1.563–2.214 ms | 0.700 ms (`70 allocs`) | **0.571 ms** (`70 allocs`) | 1.23× (no BN) | **2.74×–3.88× faster** |
+
+*\*Note: `ResNetBottleneck_B1` (FP32) is the first Metal sub-benchmark in the group and reflects cold GPU clock ramp-up across the first 3 of 5 short `-benchtime=5x` runs; warmed iterations 4–5 match FP16/BF16 (~0.35–0.39 ms).*
+
+### Verification & Test Matrix
+
+- Added `TestMetalConvBatchNormFoldingParity` (FP32/FP16/BF16, with/without bias, grouped + dilated `Conv+BN`, asserting `DeviceOps == 1`, `WeightTensors == 2`, `HostFallbackOps == 0`, `ScopeSubmits == 1`).
+- Added `TestMetalConvBatchNormFoldingSafety` (graph-output `Conv`, multi-consumer skip-connection `Conv`, dynamic `BN` scale, non-positive `variance + epsilon`, and `Conv` CPU fallback on empty batch ensuring `BN` is not skipped).
+- Tightened `TestMetalConcatAndResNetBottleneckParity` to assert `DeviceOps == 13` (3 fewer dispatches) and `WeightTensors == 8`.
+- All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-05/run1/test-matrix.log`).

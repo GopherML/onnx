@@ -1889,11 +1889,504 @@ func TestMetalConcatAndResNetBottleneckParity(t *testing.T) {
 
 			compareOutputsAgainstCPU(t, cpuOutputs, gpuOutputs, tc.atol, tc.rtol)
 			sessStats, err := gpuSess.GPUStats()
-			if err != nil || sessStats.DeviceOps == 0 || sessStats.HostFallbackOps != 0 || sessStats.ScopeSubmits != 1 || sessStats.HostDownloads != 1 {
+			// 16 total ops minus 3 folded BatchNormalization steps = 13 GPU dispatches.
+			if err != nil || sessStats.DeviceOps != 13 || sessStats.HostFallbackOps != 0 || sessStats.ScopeSubmits != 1 || sessStats.HostDownloads != 1 {
 				t.Fatalf("unexpected ResNet+Concat stats (%s): %+v err=%v", tc.name, sessStats, err)
+			}
+
+			modelStats := gpuModel.GPUStats()
+			// 3 folded (weight, bias) pairs + fc_w + fc_b = 8 uploaded weight tensors
+			// (12 unused original BN parameter tensors are not uploaded).
+			if modelStats.WeightTensors != 8 {
+				t.Fatalf("unexpected ResNet+Concat WeightTensors (%s): got %d, want 8 (%+v)", tc.name, modelStats.WeightTensors, modelStats)
 			}
 		})
 	}
+}
+
+func TestMetalConvBatchNormFoldingParity(t *testing.T) {
+	requireMetal(t)
+	type testcase struct {
+		name      string
+		precision WeightPrecision
+		atol      float64
+		rtol      float64
+		withBias  bool
+		groups    int64
+		dilations []int64
+		autoPad   string
+		inShape   []int64
+		wShape    []int64
+	}
+
+	tests := []testcase{
+		{
+			name: "fp32_with_bias", precision: WeightFloat32, atol: 1e-5, rtol: 1e-4,
+			withBias: true, groups: 1, dilations: []int64{1, 1}, autoPad: "SAME_UPPER",
+			inShape: []int64{2, 4, 8, 8}, wShape: []int64{6, 4, 3, 3},
+		},
+		{
+			name: "fp32_without_bias", precision: WeightFloat32, atol: 1e-5, rtol: 1e-4,
+			withBias: false, groups: 1, dilations: []int64{1, 1}, autoPad: "VALID",
+			inShape: []int64{2, 4, 8, 8}, wShape: []int64{6, 4, 3, 3},
+		},
+		{
+			name: "fp32_grouped_dilated_with_bias", precision: WeightFloat32, atol: 1e-5, rtol: 1e-4,
+			withBias: true, groups: 2, dilations: []int64{2, 2}, autoPad: "SAME_UPPER",
+			inShape: []int64{2, 4, 7, 7}, wShape: []int64{6, 2, 3, 3},
+		},
+		{
+			name: "fp16_with_bias", precision: WeightFloat16, atol: 5e-2, rtol: 5e-2,
+			withBias: true, groups: 1, dilations: []int64{1, 1}, autoPad: "SAME_UPPER",
+			inShape: []int64{2, 4, 8, 8}, wShape: []int64{6, 4, 3, 3},
+		},
+		{
+			name: "fp16_grouped_without_bias", precision: WeightFloat16, atol: 5e-2, rtol: 5e-2,
+			withBias: false, groups: 2, dilations: []int64{2, 2}, autoPad: "SAME_UPPER",
+			inShape: []int64{2, 4, 7, 7}, wShape: []int64{6, 2, 3, 3},
+		},
+		{
+			name: "bf16_with_bias", precision: WeightBFloat16, atol: 1e-1, rtol: 1e-1,
+			withBias: true, groups: 1, dilations: []int64{1, 1}, autoPad: "SAME_UPPER",
+			inShape: []int64{2, 4, 8, 8}, wShape: []int64{6, 4, 3, 3},
+		},
+		{
+			name: "bf16_without_bias", precision: WeightBFloat16, atol: 1e-1, rtol: 1e-1,
+			withBias: false, groups: 1, dilations: []int64{1, 1}, autoPad: "VALID",
+			inShape: []int64{2, 4, 8, 8}, wShape: []int64{6, 4, 3, 3},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			outCh := tt.wShape[0]
+			wCount := int(tt.wShape[0] * tt.wShape[1] * tt.wShape[2] * tt.wShape[3])
+			inits := []*onnxpb.TensorProto{
+				makeFloatInitializer("w", tt.wShape, deterministicFloats(wCount, 901)),
+				makeFloatInitializer("bn_s", []int64{outCh}, deterministicFloats(int(outCh), 902)),
+				makeFloatInitializer("bn_b", []int64{outCh}, deterministicFloats(int(outCh), 903)),
+				makeFloatInitializer("bn_m", []int64{outCh}, deterministicFloats(int(outCh), 904)),
+				makeFloatInitializer("bn_v", []int64{outCh}, positiveFloats(int(outCh), 905)),
+			}
+
+			convInputs := []string{"x", "w"}
+			if tt.withBias {
+				inits = append(inits, makeFloatInitializer("b", []int64{outCh}, deterministicFloats(int(outCh), 906)))
+				convInputs = append(convInputs, "b")
+			}
+
+			model := &onnxpb.ModelProto{
+				IrVersion:    proto.Int64(8),
+				ProducerName: proto.String("onnx-gpu-test"),
+				OpsetImport:  []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(13)}},
+				Graph: &onnxpb.GraphProto{
+					Name:        proto.String("conv_bn_folded"),
+					Input:       []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", tt.inShape)},
+					Output:      []*onnxpb.ValueInfoProto{{Name: proto.String("y"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(1)}}}}},
+					Initializer: inits,
+					Node: []*onnxpb.NodeProto{
+						{
+							Name:   proto.String("conv"),
+							OpType: proto.String("Conv"),
+							Input:  convInputs,
+							Output: []string{"c_out"},
+							Attribute: []*onnxpb.AttributeProto{
+								{Name: proto.String("auto_pad"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte(tt.autoPad)},
+								{Name: proto.String("dilations"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: tt.dilations},
+								{Name: proto.String("group"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(tt.groups)},
+							},
+						},
+						{
+							Name:   proto.String("bn"),
+							OpType: proto.String("BatchNormalization"),
+							Input:  []string{"c_out", "bn_s", "bn_b", "bn_m", "bn_v"},
+							Output: []string{"y"},
+							Attribute: []*onnxpb.AttributeProto{
+								{Name: proto.String("epsilon"), Type: onnxpb.AttributeProto_FLOAT.Enum(), F: proto.Float32(1e-5)},
+							},
+						},
+					},
+				},
+			}
+
+			data, err := proto.Marshal(model)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			inCount := int(tt.inShape[0] * tt.inShape[1] * tt.inShape[2] * tt.inShape[3])
+			x, err := NewFloat32(tt.inShape, deterministicFloats(inCount, 907))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			runInputs := map[string]*Tensor{"x": x}
+			cpuModel := loadedModel(t, data, Options{})
+			cpuOut, err := modelSession(t, cpuModel).Run(context.Background(), runInputs, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			gpuModel := loadedModel(t, data, Options{
+				Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: tt.precision},
+			})
+			gpuSess := modelSession(t, gpuModel)
+			gpuOut, err := gpuSess.Run(context.Background(), runInputs, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			compareOutputsAgainstCPU(t, cpuOut, gpuOut, tt.atol, tt.rtol)
+			sessStats, err := gpuSess.GPUStats()
+			if err != nil || sessStats.DeviceOps != 1 || sessStats.HostFallbackOps != 0 || sessStats.ScopeSubmits != 1 || sessStats.HostDownloads != 1 {
+				t.Fatalf("unexpected folded Conv+BN stats: %+v err=%v", sessStats, err)
+			}
+
+			modelStats := gpuModel.GPUStats()
+			if modelStats.WeightTensors != 2 {
+				t.Fatalf("expected only 2 folded weight tensors (W, B), got %d (%+v)", modelStats.WeightTensors, modelStats)
+			}
+		})
+	}
+}
+
+func TestMetalConvBatchNormFoldingSafety(t *testing.T) {
+	requireMetal(t)
+	inShape := []int64{1, 4, 6, 6}
+	wShape := []int64{4, 4, 3, 3}
+	xVals := deterministicFloats(int(inShape[0]*inShape[1]*inShape[2]*inShape[3]), 951)
+	x, err := NewFloat32(inShape, xVals)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseInits := func() []*onnxpb.TensorProto {
+		return []*onnxpb.TensorProto{
+			makeFloatInitializer("w", wShape, deterministicFloats(4*4*3*3, 952)),
+			makeFloatInitializer("b", []int64{4}, deterministicFloats(4, 953)),
+			makeFloatInitializer("bn_s", []int64{4}, deterministicFloats(4, 954)),
+			makeFloatInitializer("bn_b", []int64{4}, deterministicFloats(4, 955)),
+			makeFloatInitializer("bn_m", []int64{4}, deterministicFloats(4, 956)),
+			makeFloatInitializer("bn_v", []int64{4}, positiveFloats(4, 957)),
+		}
+	}
+
+	t.Run("conv_output_is_graph_output", func(t *testing.T) {
+		model := &onnxpb.ModelProto{
+			IrVersion:    proto.Int64(8),
+			ProducerName: proto.String("onnx-gpu-test"),
+			OpsetImport:  []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(13)}},
+			Graph: &onnxpb.GraphProto{
+				Name:  proto.String("conv_graph_output"),
+				Input: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", inShape)},
+				Output: []*onnxpb.ValueInfoProto{
+					{Name: proto.String("c_out"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(1)}}}},
+					{Name: proto.String("y"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(1)}}}},
+				},
+				Initializer: baseInits(),
+				Node: []*onnxpb.NodeProto{
+					{
+						Name:   proto.String("conv"),
+						OpType: proto.String("Conv"),
+						Input:  []string{"x", "w", "b"},
+						Output: []string{"c_out"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("pads"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1, 1, 1, 1}},
+						},
+					},
+					{
+						Name:   proto.String("bn"),
+						OpType: proto.String("BatchNormalization"),
+						Input:  []string{"c_out", "bn_s", "bn_b", "bn_m", "bn_v"},
+						Output: []string{"y"},
+					},
+				},
+			},
+		}
+
+		data, marshalErr := proto.Marshal(model)
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+
+		runInputs := map[string]*Tensor{"x": x}
+		cpuOut, runErr := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), runInputs, RunOptions{})
+		if runErr != nil {
+			t.Fatal(runErr)
+		}
+
+		gpuSess := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+		gpuOut, runErr := gpuSess.Run(context.Background(), runInputs, RunOptions{})
+		if runErr != nil {
+			t.Fatal(runErr)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-4)
+		stats, statsErr := gpuSess.GPUStats()
+		if statsErr != nil || stats.DeviceOps != 2 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
+			t.Fatalf("expected unfolded Conv+BN (DeviceOps=2) when Conv output is graph output, got %+v err=%v", stats, statsErr)
+		}
+	})
+
+	t.Run("conv_output_multiple_consumers", func(t *testing.T) {
+		model := &onnxpb.ModelProto{
+			IrVersion:    proto.Int64(8),
+			ProducerName: proto.String("onnx-gpu-test"),
+			OpsetImport:  []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(13)}},
+			Graph: &onnxpb.GraphProto{
+				Name:        proto.String("conv_skip_before_bn"),
+				Input:       []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", inShape)},
+				Output:      []*onnxpb.ValueInfoProto{{Name: proto.String("y"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(1)}}}}},
+				Initializer: baseInits(),
+				Node: []*onnxpb.NodeProto{
+					{
+						Name:   proto.String("conv"),
+						OpType: proto.String("Conv"),
+						Input:  []string{"x", "w", "b"},
+						Output: []string{"c_out"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("pads"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1, 1, 1, 1}},
+						},
+					},
+					{
+						Name:   proto.String("bn"),
+						OpType: proto.String("BatchNormalization"),
+						Input:  []string{"c_out", "bn_s", "bn_b", "bn_m", "bn_v"},
+						Output: []string{"bn_out"},
+					},
+					{
+						Name:   proto.String("skip_add"),
+						OpType: proto.String("Add"),
+						Input:  []string{"c_out", "bn_out"},
+						Output: []string{"y"},
+					},
+				},
+			},
+		}
+
+		data, marshalErr := proto.Marshal(model)
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+
+		runInputs := map[string]*Tensor{"x": x}
+		cpuOut, runErr := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), runInputs, RunOptions{})
+		if runErr != nil {
+			t.Fatal(runErr)
+		}
+
+		gpuSess := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+		gpuOut, runErr := gpuSess.Run(context.Background(), runInputs, RunOptions{})
+		if runErr != nil {
+			t.Fatal(runErr)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-4)
+		stats, statsErr := gpuSess.GPUStats()
+		if statsErr != nil || stats.DeviceOps != 3 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
+			t.Fatalf("expected unfolded Conv+BN+Add (DeviceOps=3) with multi-consumer Conv output, got %+v err=%v", stats, statsErr)
+		}
+	})
+
+	t.Run("dynamic_bn_scale", func(t *testing.T) {
+		model := &onnxpb.ModelProto{
+			IrVersion:    proto.Int64(8),
+			ProducerName: proto.String("onnx-gpu-test"),
+			OpsetImport:  []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(13)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("conv_dynamic_bn"),
+				Input: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("x", inShape),
+					makeFixedFloatValueInfo("bn_s", []int64{4}),
+				},
+				Output: []*onnxpb.ValueInfoProto{{Name: proto.String("y"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(1)}}}}},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("w", wShape, deterministicFloats(4*4*3*3, 952)),
+					makeFloatInitializer("bn_b", []int64{4}, deterministicFloats(4, 955)),
+					makeFloatInitializer("bn_m", []int64{4}, deterministicFloats(4, 956)),
+					makeFloatInitializer("bn_v", []int64{4}, positiveFloats(4, 957)),
+				},
+				Node: []*onnxpb.NodeProto{
+					{
+						Name:   proto.String("conv"),
+						OpType: proto.String("Conv"),
+						Input:  []string{"x", "w"},
+						Output: []string{"c_out"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("pads"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1, 1, 1, 1}},
+						},
+					},
+					{
+						Name:   proto.String("bn"),
+						OpType: proto.String("BatchNormalization"),
+						Input:  []string{"c_out", "bn_s", "bn_b", "bn_m", "bn_v"},
+						Output: []string{"y"},
+					},
+				},
+			},
+		}
+
+		data, marshalErr := proto.Marshal(model)
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+
+		scale, scaleErr := NewFloat32([]int64{4}, deterministicFloats(4, 958))
+		if scaleErr != nil {
+			t.Fatal(scaleErr)
+		}
+
+		runInputs := map[string]*Tensor{"x": x, "bn_s": scale}
+		cpuOut, runErr := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), runInputs, RunOptions{})
+		if runErr != nil {
+			t.Fatal(runErr)
+		}
+
+		gpuSess := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+		gpuOut, runErr := gpuSess.Run(context.Background(), runInputs, RunOptions{})
+		if runErr != nil {
+			t.Fatal(runErr)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-4)
+		stats, statsErr := gpuSess.GPUStats()
+		if statsErr != nil || stats.DeviceOps != 2 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
+			t.Fatalf("expected unfolded Conv+BN (DeviceOps=2) with dynamic BN scale, got %+v err=%v", stats, statsErr)
+		}
+	})
+
+	t.Run("non_positive_variance_plus_epsilon", func(t *testing.T) {
+		model := &onnxpb.ModelProto{
+			IrVersion:    proto.Int64(8),
+			ProducerName: proto.String("onnx-gpu-test"),
+			OpsetImport:  []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(13)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("conv_bn_zero_var"),
+				Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", inShape)},
+				Output: []*onnxpb.ValueInfoProto{{Name: proto.String("y"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(1)}}}}},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("w", wShape, deterministicFloats(4*4*3*3, 952)),
+					makeFloatInitializer("bn_s", []int64{4}, deterministicFloats(4, 954)),
+					makeFloatInitializer("bn_b", []int64{4}, deterministicFloats(4, 955)),
+					makeFloatInitializer("bn_m", []int64{4}, deterministicFloats(4, 956)),
+					makeFloatInitializer("bn_v", []int64{4}, []float32{0.5, 0.0, 1.0, 0.25}),
+				},
+				Node: []*onnxpb.NodeProto{
+					{
+						Name:   proto.String("conv"),
+						OpType: proto.String("Conv"),
+						Input:  []string{"x", "w"},
+						Output: []string{"c_out"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("pads"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1, 1, 1, 1}},
+						},
+					},
+					{
+						Name:   proto.String("bn"),
+						OpType: proto.String("BatchNormalization"),
+						Input:  []string{"c_out", "bn_s", "bn_b", "bn_m", "bn_v"},
+						Output: []string{"y"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("epsilon"), Type: onnxpb.AttributeProto_FLOAT.Enum(), F: proto.Float32(0)},
+						},
+					},
+				},
+			},
+		}
+
+		data, marshalErr := proto.Marshal(model)
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+
+		gpuModel := loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}})
+		if len(gpuModel.plan.metal.foldedConvs) != 0 || len(gpuModel.plan.metal.foldedBNStep) != 0 {
+			t.Fatalf("expected folding skipped when variance+epsilon <= 0, got folded=%d", len(gpuModel.plan.metal.foldedConvs))
+		}
+	})
+
+	t.Run("conv_cpu_fallback_does_not_skip_bn", func(t *testing.T) {
+		model := &onnxpb.ModelProto{
+			IrVersion:    proto.Int64(8),
+			ProducerName: proto.String("onnx-gpu-test"),
+			OpsetImport:  []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(13)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("conv_bn_empty_batch"),
+				Input: []*onnxpb.ValueInfoProto{
+					{
+						Name: proto.String("x"),
+						Type: &onnxpb.TypeProto{
+							Value: &onnxpb.TypeProto_TensorType{
+								TensorType: &onnxpb.TypeProto_Tensor{
+									ElemType: proto.Int32(1),
+									Shape: &onnxpb.TensorShapeProto{
+										Dim: []*onnxpb.TensorShapeProto_Dimension{
+											{Value: &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "batch"}},
+											{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 4}},
+											{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 6}},
+											{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 6}},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+				Output:      []*onnxpb.ValueInfoProto{{Name: proto.String("y"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(1)}}}}},
+				Initializer: baseInits(),
+				Node: []*onnxpb.NodeProto{
+					{
+						Name:   proto.String("conv"),
+						OpType: proto.String("Conv"),
+						Input:  []string{"x", "w", "b"},
+						Output: []string{"c_out"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("pads"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1, 1, 1, 1}},
+						},
+					},
+					{
+						Name:   proto.String("bn"),
+						OpType: proto.String("BatchNormalization"),
+						Input:  []string{"c_out", "bn_s", "bn_b", "bn_m", "bn_v"},
+						Output: []string{"y"},
+					},
+				},
+			},
+		}
+
+		data, marshalErr := proto.Marshal(model)
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+
+		emptyX, emptyErr := NewFloat32([]int64{0, 4, 6, 6}, nil)
+		if emptyErr != nil {
+			t.Fatal(emptyErr)
+		}
+
+		runInputs := map[string]*Tensor{"x": emptyX}
+		cpuOut, runErr := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), runInputs, RunOptions{})
+		if runErr != nil {
+			t.Fatal(runErr)
+		}
+
+		gpuModel := loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}})
+		if len(gpuModel.plan.metal.foldedConvs) != 1 {
+			t.Fatalf("expected Conv+BN pair to be folded at load time, got %d", len(gpuModel.plan.metal.foldedConvs))
+		}
+
+		gpuSess := modelSession(t, gpuModel)
+		gpuOut, runErr := gpuSess.Run(context.Background(), runInputs, RunOptions{})
+		if runErr != nil {
+			t.Fatal(runErr)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-4)
+		stats, statsErr := gpuSess.GPUStats()
+		if statsErr != nil || stats.DeviceOps != 0 || stats.HostFallbackOps != 2 {
+			t.Fatalf("expected both Conv and BN to fall back on empty batch, got %+v err=%v", stats, statsErr)
+		}
+	})
 }
 
 func buildMNISTCNNGraph(tb testing.TB, batch int64) (data []byte) {
