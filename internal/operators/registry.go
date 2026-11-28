@@ -79,7 +79,11 @@ func hasPlanner(record capability.Record) (supported bool) {
 	}
 
 	if record.Operator == "LayerNormalization" {
-		return record.SchemaVersion == 17 && record.MinOpset == 17 && record.MaxOpset == 17
+		return record.SchemaVersion == 17 && ((record.MinOpset == 17 && record.MaxOpset == 17) || (record.MinOpset == 20 && record.MaxOpset == 20))
+	}
+
+	if record.Operator == "Gelu" {
+		return record.SchemaVersion == 20 && record.MinOpset == 20 && record.MaxOpset == 20
 	}
 
 	if IsCNNOperator(record.Operator) {

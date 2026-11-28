@@ -435,7 +435,7 @@ func (p *metalPlan) classifyStepInputs(
 			usedGeneral[right] = true
 			needsFloat32[right] = true
 		}
-	case "Relu", "Sigmoid", "Tanh", "Softmax", "Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze",
+	case "Relu", "Sigmoid", "Tanh", "Gelu", "Softmax", "Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze",
 		"MaxPool", "AveragePool", "GlobalAveragePool":
 		if input := step.Inputs[0]; input >= 0 {
 			usedGeneral[input] = true

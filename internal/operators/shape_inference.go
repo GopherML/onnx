@@ -11,6 +11,10 @@ import (
 func inferNumerical(node graph.Node, step *Step, inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
 	step.Gemm = tensor.GemmConfig{Alpha: 1, Beta: 1}
 	step.Axis = -1
+	if node.Operator == "Gelu" {
+		step.Approximate = "none"
+	}
+
 	for _, attribute := range node.Attributes {
 		switch attribute.Name {
 		case "alpha":
@@ -19,6 +23,11 @@ func inferNumerical(node graph.Node, step *Step, inputs []graph.ValueInfo) (info
 			step.Gemm.Beta = attribute.Float
 		case "axis":
 			step.Axis = attribute.Int
+		case "approximate":
+			step.Approximate = string(attribute.String)
+			if step.Approximate != "none" && step.Approximate != "tanh" {
+				return info, fmt.Errorf("%w: Gelu approximate %q must be \"none\" or \"tanh\"", graph.ErrInvalidModel, step.Approximate)
+			}
 		case "transA", "transB":
 			if attribute.Int != 0 && attribute.Int != 1 {
 				return info, fmt.Errorf("%w: %s must be 0 or 1", graph.ErrInvalidModel, attribute.Name)
@@ -33,7 +42,7 @@ func inferNumerical(node graph.Node, step *Step, inputs []graph.ValueInfo) (info
 	}
 	info.DataType = tensor.Float32
 	switch node.Operator {
-	case "Relu", "Sigmoid", "Tanh", "Softmax":
+	case "Relu", "Sigmoid", "Tanh", "Gelu", "Softmax":
 		info.ShapeKnown, info.Dimensions = inputs[0].ShapeKnown, inputs[0].Dimensions
 		if node.Operator == "Softmax" && info.ShapeKnown {
 			if _, err = tensor.NormalizeAxis(step.Axis, len(info.Dimensions)); err != nil {

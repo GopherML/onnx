@@ -36,7 +36,7 @@ func validateEnvelope(model *onnxpb.ModelProto) (err error) {
 
 		seen[domain] = true
 		if !profile.Accepts(model.GetIrVersion(), domain, imported.GetVersion()) {
-			return fmt.Errorf("model opset_import[%d] domain %q version %d: %w: require empty domain opset 13 or 17", index, domain, imported.GetVersion(), ErrUnsupported)
+			return fmt.Errorf("model opset_import[%d] domain %q version %d: %w: require empty domain opset 13, 17, or 20", index, domain, imported.GetVersion(), ErrUnsupported)
 		}
 	}
 

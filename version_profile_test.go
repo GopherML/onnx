@@ -231,7 +231,7 @@ func TestVersionProfileRejections(t *testing.T) {
 			}
 		})
 	}
-	for _, imported := range []int64{1, 12, 14, 15, 16, 18, 21, 99} {
+	for _, imported := range []int64{1, 12, 14, 15, 16, 18, 19, 21, 99} {
 		wire := modelWire(t, "profiles/models/opset17_identity")
 		wire.OpsetImport[0].Version = proto.Int64(imported)
 		if model, err := LoadBytes(context.Background(), modelBytes(t, wire), Options{}); model != nil || !errors.Is(err, ErrUnsupported) {

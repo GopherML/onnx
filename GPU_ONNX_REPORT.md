@@ -274,3 +274,43 @@ Medians of 5 runs (`-benchtime=5x -count=5`, `GOWORK=off`, `CGO_ENABLED=1 -tags=
 - Added `Test_metalCache_PoolReuseAndTrim` (`metal_cache_test.go`) covering exact-shape preference, same-element-count fallback, `acquireForUpload` skipping scope-leased buffers, `trimUnused`, and reset-on-close reuse.
 - Added `TestMetalLifetimePoolingMemoryReduction` (`transformer_block`, `resnet_bottleneck`, `deep_residual_chain`) and `TestMetalLifetimePoolingTrickyGraphs` (`parent_retires_before_chained_views_and_aliases`, `dynamic_batch_trim_and_concurrent_sessions`, `mid_run_error_resets_pool_and_recovers`).
 - All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-06/run1/test-matrix.log`).
+
+## 10. `ONNX-07` Update: Opset-20 `Gelu` (`approximate="none"` & `"tanh"`) on CPU and Metal
+
+**Task:** `ONNX-07` (`github.com/itsmontoya/onnx`, branch `gpu-onnx-07`)  
+**Raw artifacts:** `.benchmarks/gpu-onnx-07/run1/` (gitignored: `metal-parity.txt`, `bench-cpu-neon.txt`, `bench-metal.txt`, `test-matrix.log`)
+
+### Design Summary (`capabilities.json`, `CAPABILITIES.md`, `internal/profile`, `internal/operators`, `numerical_call.go`, `metal_plan.go`, `metal_evaluation.go`)
+
+- **Opset-20 profile & manifest:** Extended `profile.Accepts` to accept IR 8 with empty-domain opset `20` alongside `13` and `17` (gaps `14–16` and `18–19` remain unsupported). Added opset-20 capability records for the full existing 26-operator set plus schema-20 **`Gelu`** (`float32`, `1 → 1`, optional `approximate:STRING="none"` accepting `"none"` or `"tanh"` and rejecting unknown values). Updated `CAPABILITIES.md` to match the exact `capabilitiesgen` table format (note: `tools/capabilitiesgen` was removed in `a8a84f0`).
+- **CPU evaluator (`numerical_call.go`, `prepared_call.go`):** Implemented FP64-accurate `float32` CPU `Gelu` for both `approximate="none"` (`0.5 * x * (1 + erf(x / sqrt(2)))`) and `approximate="tanh"` (`0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`), handling arbitrary rank including rank-0 scalars and empty tensors, propagating `NaN`, and mapping `+Inf → +Inf` and `-Inf → 0`.
+- **Metal GPU wiring (`metal_plan.go`, `metal_evaluation.go`):** Classified `Gelu` inputs in `metalPlan.classifyStepInputs` alongside `Relu`/`Sigmoid`/`Tanh` and wired `Gelu` in `metalEvaluation.tryActivation` to `m.scope.GELU(input, dst)` (`approximate == "" || approximate == "none"`) and `m.scope.GELUTanh(input, dst)` (`approximate == "tanh"`), with clean CPU fallback on rank-0 scalars, empty dims, or non-`Float32`.
+
+### Numerical Parity & Residency (`TestMetalGeluParity` & `TestMetalGeluTransformerBlockParity`)
+
+| Workload | Mode / Precision | Weight Bytes (vs FP32) | Ops / Fallback / Submits / Downloads | Act Bufs (Bytes) | p50 Abs Err | p95 Abs Err | p99 Abs Err | Max Abs Err |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Gelu [4,32,64]` | `none` / `float32` | — | `1 / 0 / 1 / 1` | `1` (32,768 B) | — | — | `1.416e-07` | `2.384e-07` |
+| `Gelu [4,32,64]` | `tanh` / `float32` | — | `1 / 0 / 1 / 1` | `1` (32,768 B) | — | — | `1.192e-07` | `2.384e-07` |
+| `GeluTransformerBlock (2×16×128)` | `none` / `float32` | 793,092 (100%) | `29 / 0 / 1 / 1` | `9` (229,376 B) | `2.086e-07` | `5.960e-07` | `8.345e-07` | `1.311e-06` |
+| `GeluTransformerBlock (2×16×128)` | `none` / `float16` | **398,852 (50.3%)** | `29 / 0 / 1 / 1` | `9` (229,376 B) | `1.630e-04` | `4.705e-04` | `6.047e-04` | `7.161e-04` |
+| `GeluTransformerBlock (2×16×128)` | `none` / `bfloat16` | **398,852 (50.3%)** | `29 / 0 / 1 / 1` | `9` (229,376 B) | `1.373e-03` | `4.434e-03` | `5.838e-03` | `7.122e-03` |
+| `GeluTransformerBlock (2×16×128)` | `tanh` / `float32` | 793,092 (100%) | `29 / 0 / 1 / 1` | `9` (229,376 B) | `1.788e-07` | `5.960e-07` | `8.345e-07` | `1.311e-06` |
+| `GeluTransformerBlock (2×16×128)` | `tanh` / `float16` | **398,852 (50.3%)** | `29 / 0 / 1 / 1` | `9` (229,376 B) | `1.631e-04` | `4.699e-04` | `6.044e-04` | `7.153e-04` |
+| `GeluTransformerBlock (2×16×128)` | `tanh` / `bfloat16` | **398,852 (50.3%)** | `29 / 0 / 1 / 1` | `9` (229,376 B) | `1.373e-03` | `4.434e-03` | `5.839e-03` | `7.122e-03` |
+
+### Paired Apple M3 Benchmarks: Opset-20 GELU Transformer Encoder Block (CPU NEON vs. Metal)
+
+Medians of 5 runs (`-benchtime=5x -count=5`, `GOWORK=off`, `hidden=512, heads=8, headDim=64, ffn=2048`, 29 ops, `HostFallbackOps == 0`, `ScopeSubmits == 1`, `HostDownloads == 1`, `ActivationBuffers == 9`).
+
+| Workload | CPU NEON (`CGO=0`) | Metal FP32 | Metal FP16 | Metal BF16 | Best Metal vs. CPU NEON |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `GeluTransformerBlock_B1_S16` (`none`) | 26.677 ms (`1.72 MiB/op`, 325 allocs) | **2.184 ms** (`139.8 KB/op`, 216 allocs) | **1.005 ms** (`139.8 KB/op`) | **0.926 ms** (`139.8 KB/op`) | **28.8× faster** (BF16), **-92.1% host allocs** |
+| `GeluTransformerBlock_B4_S32` (`none`) | 215.324 ms (`13.89 MiB/op`, 325 allocs) | **1.162 ms** (`1.01 MiB/op`, 216 allocs) | **1.105 ms** (`1.01 MiB/op`) | **1.491 ms** (`1.01 MiB/op`) | **194.9× faster** (FP16), **-92.7% host allocs** |
+| `GeluTanhTransformerBlock_B4_S32` (`tanh`) | 216.211 ms (`13.89 MiB/op`, 325 allocs) | **1.563 ms** (`1.01 MiB/op`, 216 allocs) | **1.149 ms** (`1.01 MiB/op`) | **1.173 ms** (`1.01 MiB/op`) | **188.2× faster** (FP16), **-92.7% host allocs** |
+
+### Verification & Test Matrix
+
+- Added `TestGeluAttributeValidation` and `TestGeluCPUReference` (`numerical_call_test.go`).
+- Added `TestMetalGeluParity` and `TestMetalGeluTransformerBlockParity` (`metal_execution_test.go`), plus `GeluTransformerBlock_B1_S16`, `GeluTransformerBlock_B4_S32`, and `GeluTanhTransformerBlock_B4_S32` benchmarks (`metal_benchmark_test.go`).
+- All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-07/run1/test-matrix.log`).
