@@ -4075,8 +4075,8 @@ func TestMetalONNX12HybridInterop(t *testing.T) {
 		}
 
 		stats, err := gpuSess.GPUStats()
-		if err != nil || stats.DeviceOps == 0 || stats.HostFallbackOps != 5 || stats.ScopeSubmits < 2 {
-			t.Fatalf("unexpected decomposed hybrid stats: %+v err=%v", stats, err)
+		if err != nil || stats.DeviceOps != 6 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
+			t.Fatalf("unexpected fused decomposed stats: %+v err=%v", stats, err)
 		}
 
 		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-4, 1e-4)
@@ -4180,4 +4180,179 @@ func buildDecomposedGeluLNGraph(tb testing.TB, batch, seqLen, hidden, ffn int64)
 	}
 
 	return data
+}
+
+// buildDecomposedTransformerBlockGraph constructs a full opset-13 Hugging Face-style
+// Transformer encoder block using two 9-op decomposed LayerNormalization subgraphs,
+// multi-head self-attention with Q @ K^T Transpose([0,1,3,2]) + MatMul, and a 5-op
+// decomposed exact-erf GELU FFN.
+func buildDecomposedTransformerBlockGraph(tb testing.TB, batch, seqLen, heads, headDim, ffn int64) (data []byte) {
+	tb.Helper()
+	hidden := heads * headDim
+	invSqrtD := float32(1.0 / math.Sqrt(float64(headDim)))
+
+	addDecomposedLN := func(prefix, input, output string) []*onnxpb.NodeProto {
+		return []*onnxpb.NodeProto{
+			{Name: proto.String(prefix + "_mean"), OpType: proto.String("ReduceMean"), Input: []string{input}, Output: []string{prefix + "_mean"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axes"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{-1}}}},
+			{Name: proto.String(prefix + "_sub"), OpType: proto.String("Sub"), Input: []string{input, prefix + "_mean"}, Output: []string{prefix + "_diff"}},
+			{Name: proto.String(prefix + "_pow"), OpType: proto.String("Pow"), Input: []string{prefix + "_diff", "two"}, Output: []string{prefix + "_sq"}},
+			{Name: proto.String(prefix + "_var"), OpType: proto.String("ReduceMean"), Input: []string{prefix + "_sq"}, Output: []string{prefix + "_var"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axes"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{-1}}}},
+			{Name: proto.String(prefix + "_veps"), OpType: proto.String("Add"), Input: []string{prefix + "_var", "eps"}, Output: []string{prefix + "_veps"}},
+			{Name: proto.String(prefix + "_sqrt"), OpType: proto.String("Sqrt"), Input: []string{prefix + "_veps"}, Output: []string{prefix + "_std"}},
+			{Name: proto.String(prefix + "_div"), OpType: proto.String("Div"), Input: []string{prefix + "_diff", prefix + "_std"}, Output: []string{prefix + "_norm"}},
+			{Name: proto.String(prefix + "_mul"), OpType: proto.String("Mul"), Input: []string{prefix + "_norm", prefix + "_gamma"}, Output: []string{prefix + "_scaled"}},
+			{Name: proto.String(prefix + "_add"), OpType: proto.String("Add"), Input: []string{prefix + "_scaled", prefix + "_beta"}, Output: []string{output}},
+		}
+	}
+
+	nodes := make([]*onnxpb.NodeProto, 0, 48)
+	nodes = append(nodes, addDecomposedLN("ln1", "x", "h1")...)
+	nodes = append(nodes,
+		&onnxpb.NodeProto{Name: proto.String("q_mm"), OpType: proto.String("MatMul"), Input: []string{"h1", "wq"}, Output: []string{"q_lin"}},
+		&onnxpb.NodeProto{Name: proto.String("q_b"), OpType: proto.String("Add"), Input: []string{"q_lin", "bq"}, Output: []string{"q_proj"}},
+		&onnxpb.NodeProto{Name: proto.String("k_mm"), OpType: proto.String("MatMul"), Input: []string{"h1", "wk"}, Output: []string{"k_lin"}},
+		&onnxpb.NodeProto{Name: proto.String("k_b"), OpType: proto.String("Add"), Input: []string{"k_lin", "bk"}, Output: []string{"k_proj"}},
+		&onnxpb.NodeProto{Name: proto.String("v_mm"), OpType: proto.String("MatMul"), Input: []string{"h1", "wv"}, Output: []string{"v_lin"}},
+		&onnxpb.NodeProto{Name: proto.String("v_b"), OpType: proto.String("Add"), Input: []string{"v_lin", "bv"}, Output: []string{"v_proj"}},
+		&onnxpb.NodeProto{Name: proto.String("q_rs"), OpType: proto.String("Reshape"), Input: []string{"q_proj", "shape_4d"}, Output: []string{"q_4d"}},
+		&onnxpb.NodeProto{Name: proto.String("k_rs"), OpType: proto.String("Reshape"), Input: []string{"k_proj", "shape_4d"}, Output: []string{"k_4d"}},
+		&onnxpb.NodeProto{Name: proto.String("v_rs"), OpType: proto.String("Reshape"), Input: []string{"v_proj", "shape_4d"}, Output: []string{"v_4d"}},
+		&onnxpb.NodeProto{Name: proto.String("q_tr"), OpType: proto.String("Transpose"), Input: []string{"q_4d"}, Output: []string{"q_h"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{0, 2, 1, 3}}}},
+		&onnxpb.NodeProto{Name: proto.String("k_tr"), OpType: proto.String("Transpose"), Input: []string{"k_4d"}, Output: []string{"k_h"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{0, 2, 1, 3}}}},
+		&onnxpb.NodeProto{Name: proto.String("k_last_tr"), OpType: proto.String("Transpose"), Input: []string{"k_h"}, Output: []string{"k_ht"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{0, 1, 3, 2}}}},
+		&onnxpb.NodeProto{Name: proto.String("v_tr"), OpType: proto.String("Transpose"), Input: []string{"v_4d"}, Output: []string{"v_h"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{0, 2, 1, 3}}}},
+		&onnxpb.NodeProto{Name: proto.String("scores_mm"), OpType: proto.String("MatMul"), Input: []string{"q_h", "k_ht"}, Output: []string{"scores"}},
+		&onnxpb.NodeProto{Name: proto.String("scores_sc"), OpType: proto.String("Mul"), Input: []string{"scores", "attn_scale"}, Output: []string{"scores_scaled"}},
+		&onnxpb.NodeProto{Name: proto.String("scores_sm"), OpType: proto.String("Softmax"), Input: []string{"scores_scaled"}, Output: []string{"probs"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(-1)}}},
+		&onnxpb.NodeProto{Name: proto.String("ctx_mm"), OpType: proto.String("MatMul"), Input: []string{"probs", "v_h"}, Output: []string{"ctx_h"}},
+		&onnxpb.NodeProto{Name: proto.String("ctx_tr"), OpType: proto.String("Transpose"), Input: []string{"ctx_h"}, Output: []string{"ctx_4d"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{0, 2, 1, 3}}}},
+		&onnxpb.NodeProto{Name: proto.String("ctx_rs"), OpType: proto.String("Reshape"), Input: []string{"ctx_4d", "shape_3d"}, Output: []string{"ctx_3d"}},
+		&onnxpb.NodeProto{Name: proto.String("o_mm"), OpType: proto.String("MatMul"), Input: []string{"ctx_3d", "wo"}, Output: []string{"o_lin"}},
+		&onnxpb.NodeProto{Name: proto.String("o_b"), OpType: proto.String("Add"), Input: []string{"o_lin", "bo"}, Output: []string{"attn_out"}},
+		&onnxpb.NodeProto{Name: proto.String("res1"), OpType: proto.String("Add"), Input: []string{"x", "attn_out"}, Output: []string{"r1"}},
+	)
+	nodes = append(nodes, addDecomposedLN("ln2", "r1", "h2")...)
+	nodes = append(nodes,
+		&onnxpb.NodeProto{Name: proto.String("ff1_mm"), OpType: proto.String("MatMul"), Input: []string{"h2", "w1"}, Output: []string{"ff1_lin"}},
+		&onnxpb.NodeProto{Name: proto.String("ff1_b"), OpType: proto.String("Add"), Input: []string{"ff1_lin", "b1"}, Output: []string{"ff1_pre"}},
+		&onnxpb.NodeProto{Name: proto.String("gelu_div"), OpType: proto.String("Div"), Input: []string{"ff1_pre", "sqrt2"}, Output: []string{"g_div"}},
+		&onnxpb.NodeProto{Name: proto.String("gelu_erf"), OpType: proto.String("Erf"), Input: []string{"g_div"}, Output: []string{"g_erf"}},
+		&onnxpb.NodeProto{Name: proto.String("gelu_add"), OpType: proto.String("Add"), Input: []string{"g_erf", "one"}, Output: []string{"g_add"}},
+		&onnxpb.NodeProto{Name: proto.String("gelu_mul1"), OpType: proto.String("Mul"), Input: []string{"ff1_pre", "g_add"}, Output: []string{"g_mul1"}},
+		&onnxpb.NodeProto{Name: proto.String("gelu_mul2"), OpType: proto.String("Mul"), Input: []string{"g_mul1", "half"}, Output: []string{"ff1_act"}},
+		&onnxpb.NodeProto{Name: proto.String("ff2_mm"), OpType: proto.String("MatMul"), Input: []string{"ff1_act", "w2"}, Output: []string{"ff2_lin"}},
+		&onnxpb.NodeProto{Name: proto.String("ff2_b"), OpType: proto.String("Add"), Input: []string{"ff2_lin", "b2"}, Output: []string{"ffn_out"}},
+		&onnxpb.NodeProto{Name: proto.String("res2"), OpType: proto.String("Add"), Input: []string{"r1", "ffn_out"}, Output: []string{"y"}},
+	)
+
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(13)}},
+		Graph: &onnxpb.GraphProto{
+			Name:   proto.String("decomposed_transformer_block"),
+			Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{batch, seqLen, hidden})},
+			Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{batch, seqLen, hidden})},
+			Initializer: []*onnxpb.TensorProto{
+				makeFloatInitializer("two", nil, []float32{2}),
+				makeFloatInitializer("eps", nil, []float32{1e-5}),
+				makeFloatInitializer("sqrt2", nil, []float32{float32(math.Sqrt2)}),
+				makeFloatInitializer("one", nil, []float32{1}),
+				makeFloatInitializer("half", nil, []float32{0.5}),
+				makeFloatInitializer("attn_scale", nil, []float32{invSqrtD}),
+				{Name: proto.String("shape_4d"), DataType: proto.Int32(7), Dims: []int64{4}, Int64Data: []int64{batch, seqLen, heads, headDim}},
+				{Name: proto.String("shape_3d"), DataType: proto.Int32(7), Dims: []int64{3}, Int64Data: []int64{batch, seqLen, hidden}},
+				makeFloatInitializer("ln1_gamma", []int64{hidden}, deterministicFloats(int(hidden), 8501)),
+				makeFloatInitializer("ln1_beta", []int64{hidden}, deterministicFloats(int(hidden), 8502)),
+				makeFloatInitializer("ln2_gamma", []int64{hidden}, deterministicFloats(int(hidden), 8503)),
+				makeFloatInitializer("ln2_beta", []int64{hidden}, deterministicFloats(int(hidden), 8504)),
+				makeFloatInitializer("wq", []int64{hidden, hidden}, deterministicFloats(int(hidden*hidden), 8505)),
+				makeFloatInitializer("bq", []int64{hidden}, deterministicFloats(int(hidden), 8506)),
+				makeFloatInitializer("wk", []int64{hidden, hidden}, deterministicFloats(int(hidden*hidden), 8507)),
+				makeFloatInitializer("bk", []int64{hidden}, deterministicFloats(int(hidden), 8508)),
+				makeFloatInitializer("wv", []int64{hidden, hidden}, deterministicFloats(int(hidden*hidden), 8509)),
+				makeFloatInitializer("bv", []int64{hidden}, deterministicFloats(int(hidden), 8510)),
+				makeFloatInitializer("wo", []int64{hidden, hidden}, deterministicFloats(int(hidden*hidden), 8511)),
+				makeFloatInitializer("bo", []int64{hidden}, deterministicFloats(int(hidden), 8512)),
+				makeFloatInitializer("w1", []int64{hidden, ffn}, deterministicFloats(int(hidden*ffn), 8513)),
+				makeFloatInitializer("b1", []int64{ffn}, deterministicFloats(int(ffn), 8514)),
+				makeFloatInitializer("w2", []int64{ffn, hidden}, deterministicFloats(int(ffn*hidden), 8515)),
+				makeFloatInitializer("b2", []int64{hidden}, deterministicFloats(int(hidden), 8516)),
+			},
+			Node: nodes,
+		},
+	}
+
+	var err error
+	if data, err = proto.Marshal(wire); err != nil {
+		tb.Fatal(err)
+	}
+
+	return data
+}
+
+func TestMetalDecomposedTransformerBlockFusion(t *testing.T) {
+	if !metalAvailable() {
+		t.Skip("Metal device unavailable in this build or host")
+	}
+
+	const (
+		batch   int64 = 2
+		seqLen  int64 = 8
+		heads   int64 = 4
+		headDim int64 = 16
+		ffn     int64 = 128
+	)
+
+	hidden := heads * headDim
+	data := buildDecomposedTransformerBlockGraph(t, batch, seqLen, heads, headDim, ffn)
+	inputs := map[string]*Tensor{
+		"x": floatTensor(t, []int64{batch, seqLen, hidden}, deterministicFloats(int(batch*seqLen*hidden), 8601)),
+	}
+
+	unoptModel := loadUnoptimizedModel(t, data, Options{Limits: largeModelLimits()})
+	unoptOut, err := modelSession(t, unoptModel).Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cpuModel := loadedModel(t, data, Options{Limits: largeModelLimits()})
+	if len(cpuModel.plan.cpuFusedTranspose) != 1 {
+		t.Fatalf("expected 1 CPU fused Transpose+MatMul in decomposed transformer block, got %d", len(cpuModel.plan.cpuFusedTranspose))
+	}
+
+	cpuOut, err := modelSession(t, cpuModel).Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	compareOutputsAgainstCPU(t, unoptOut, cpuOut, 1e-4, 1e-4)
+
+	for _, prec := range []struct {
+		name string
+		wp   WeightPrecision
+		tol  float64
+	}{
+		{"FP32", WeightFloat32, 1e-4},
+		{"FP16", WeightFloat16, 2e-2},
+		{"BF16", WeightBFloat16, 1e-1},
+	} {
+		t.Run(prec.name, func(t *testing.T) {
+			gpuModel := loadedModel(t, data, Options{
+				Limits:    largeModelLimits(),
+				Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: prec.wp},
+			})
+			gpuSess := modelSession(t, gpuModel)
+			gpuOut, runErr := gpuSess.Run(context.Background(), inputs, RunOptions{})
+			if runErr != nil {
+				t.Fatal(runErr)
+			}
+
+			stats, statsErr := gpuSess.GPUStats()
+			if statsErr != nil || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 || stats.DeviceOps != 29 {
+				t.Fatalf("unexpected Metal decomposed transformer stats (%s): %+v err=%v", prec.name, stats, statsErr)
+			}
+
+			compareOutputsAgainstCPU(t, unoptOut, gpuOut, prec.tol, prec.tol)
+		})
+	}
 }

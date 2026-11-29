@@ -3,6 +3,7 @@ package onnx
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/itsmontoya/neuralnetwork/tensor"
 	"github.com/itsmontoya/onnx/internal/graph"
@@ -28,13 +29,14 @@ func newEvaluation(ctx context.Context, plan *executionPlan) (out *evaluation, e
 // evaluation owns call-local values and symbols. Static alias/consumer groups
 // allow conservative reuse without changing returned-output ownership.
 type evaluation struct {
-	ctx       context.Context
-	plan      *executionPlan
-	budget    *runBudget
-	storage   runStorage
-	metal     *metalEvaluation
-	symbols   map[string]int64
-	arguments [3]*tensor.Tensor
+	ctx                context.Context
+	plan               *executionPlan
+	budget             *runBudget
+	storage            runStorage
+	metal              *metalEvaluation
+	deferredTransposes map[int]*tensor.Tensor
+	symbols            map[string]int64
+	arguments          [3]*tensor.Tensor
 }
 
 func (e *evaluation) run(inputs map[string]*Tensor, options RunOptions) (outputs []NamedTensor, err error) {
@@ -180,6 +182,39 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 		if step.Operator != "Constant" && step.Operator != "Identity" {
 			e.metal.stats.HostFallbackOps++
 		}
+	} else {
+		if step.Operator == "Transpose" && e.plan.cpuFusedTranspose != nil {
+			if fused, ok := e.plan.cpuFusedTranspose[position]; ok {
+				var handled bool
+				if handled, err = e.tryDeferCPUTranspose(step, fused); err != nil {
+					return err
+				}
+
+				if handled {
+					return nil
+				}
+			}
+		}
+
+		if step.Operator == "MatMul" && e.plan.cpuFusedMatMul != nil {
+			if trPos, ok := e.plan.cpuFusedMatMul[position]; ok {
+				if right, deferred := e.deferredTransposes[step.Inputs[1]]; deferred {
+					delete(e.deferredTransposes, step.Inputs[1])
+					var handled bool
+					if handled, err = e.tryCPUFusedMatMul(step, right); err != nil {
+						return err
+					}
+
+					if handled {
+						return nil
+					}
+
+					if err = e.materializeCPUDeferredTranspose(e.plan.steps[trPos], right); err != nil {
+						return err
+					}
+				}
+			}
+		}
 	}
 
 	if step.Operator == "LayerNormalization" {
@@ -294,6 +329,125 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 	}
 
 	e.storage.values[index] = backend
+	return nil
+}
+
+func (e *evaluation) tryDeferCPUTranspose(step operators.Step, fused cpuFusedTransposeInfo) (handled bool, err error) {
+	source := e.storage.values[fused.inputIndex]
+	if source == nil || source.DataType() != Float32 || source.Rank() < 2 {
+		return false, nil
+	}
+
+	if fused.requiresRank2 && source.Rank() != 2 {
+		return false, nil
+	}
+
+	if !fused.requiresRank2 && source.Rank() != len(step.Permutation) {
+		return false, nil
+	}
+
+	outShape := slices.Clone(source.Shape())
+	rank := len(outShape)
+	outShape[rank-2], outShape[rank-1] = outShape[rank-1], outShape[rank-2]
+	if err = e.checkValueShape(e.plan.values[fused.outputIndex], Float32, outShape, ErrInvalidModel); err != nil {
+		return true, operationError("run", err, e.plan.values[fused.outputIndex].Name)
+	}
+
+	if e.deferredTransposes == nil {
+		e.deferredTransposes = make(map[int]*tensor.Tensor)
+	}
+
+	e.deferredTransposes[fused.outputIndex] = source
+	return true, nil
+}
+
+func (e *evaluation) tryCPUFusedMatMul(step operators.Step, right *tensor.Tensor) (handled bool, err error) {
+	left := e.storage.values[step.Inputs[0]]
+	if left == nil || left.DataType() != Float32 || left.Rank() < 2 || right.DataType() != Float32 || right.Rank() < 2 {
+		return false, nil
+	}
+
+	leftShape, rightShape := left.Shape(), right.Shape()
+	if !positiveShape(leftShape) || !positiveShape(rightShape) {
+		return false, nil
+	}
+
+	leftRank, rightRank := len(leftShape), len(rightShape)
+	if leftShape[leftRank-1] != rightShape[rightRank-1] {
+		return false, nil
+	}
+
+	var outBatch []int64
+	if outBatch, err = tensor.BroadcastShape(leftShape[:leftRank-2], rightShape[:rightRank-2]); err != nil {
+		return false, nil
+	}
+
+	outShape := make([]int64, len(outBatch)+2)
+	copy(outShape, outBatch)
+	outShape[len(outBatch)] = leftShape[leftRank-2]
+	outShape[len(outBatch)+1] = rightShape[rightRank-2]
+	if len(outShape) > e.plan.limits.MaxRank {
+		return false, nil
+	}
+
+	for _, dim := range outShape {
+		if dim > e.plan.limits.MaxDimension {
+			return false, nil
+		}
+	}
+
+	var outBytes int64
+	if _, outBytes, err = tensor.ValidateShape(outShape, Float32); err != nil {
+		return false, nil
+	}
+
+	e.storage.slot, e.storage.fresh = -1, false
+	var destination *tensor.Tensor
+	if destination, err = e.storage.destination(Float32, outShape, outBytes, outBytes); err != nil {
+		return true, err
+	}
+
+	defer e.budget.releaseWorkspace()
+	var backend *tensor.Tensor
+	if backend, err = runTransposedRightMatMul(e.ctx, left, right, destination, outShape); err != nil {
+		return true, err
+	}
+
+	outIdx := step.Outputs[0]
+	if err = e.checkValue(e.plan.values[outIdx], backend, ErrInvalidModel); err != nil {
+		return true, operationError("run", err, e.plan.values[outIdx].Name)
+	}
+
+	e.storage.values[outIdx] = backend
+	return true, nil
+}
+
+func (e *evaluation) materializeCPUDeferredTranspose(trStep operators.Step, source *tensor.Tensor) (err error) {
+	var shape *shapeCall
+	if shape, err = newShapeCall(trStep, []*tensor.Tensor{source}, e.plan.limits); err != nil {
+		return err
+	}
+
+	if err = e.storage.reserve(0, shape.workspace); err != nil {
+		return err
+	}
+
+	defer e.budget.releaseWorkspace()
+	if err = shape.plan(e.ctx); err != nil {
+		return err
+	}
+
+	var destination *tensor.Tensor
+	if destination, err = e.storage.destination(shape.dataType, shape.shape, shape.bytes, 0); err != nil {
+		return err
+	}
+
+	var materialized *tensor.Tensor
+	if materialized, err = shape.run(e.ctx, destination); err != nil {
+		return err
+	}
+
+	e.storage.values[trStep.Outputs[0]] = materialized
 	return nil
 }
 

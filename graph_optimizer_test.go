@@ -1218,3 +1218,502 @@ func TestGraphOptimizerONNX12ConstantFolding(t *testing.T) {
 		compareOutputsAgainstCPU(t, unoptOut, optOut, 0, 0)
 	})
 }
+
+func TestGraphOptimizerGeluFusion(t *testing.T) {
+	type testcase struct {
+		name      string
+		opset     int64
+		constDims []int64
+		nodes     []*onnxpb.NodeProto
+	}
+
+	tests := []testcase{
+		{
+			name:  "opset13_patternA_standard",
+			opset: 13,
+			nodes: []*onnxpb.NodeProto{
+				{Name: proto.String("div"), OpType: proto.String("Div"), Input: []string{"x", "sqrt2"}, Output: []string{"d"}},
+				{Name: proto.String("erf"), OpType: proto.String("Erf"), Input: []string{"d"}, Output: []string{"e"}},
+				{Name: proto.String("add"), OpType: proto.String("Add"), Input: []string{"e", "one"}, Output: []string{"a"}},
+				{Name: proto.String("mul1"), OpType: proto.String("Mul"), Input: []string{"x", "a"}, Output: []string{"m1"}},
+				{Name: proto.String("mul2"), OpType: proto.String("Mul"), Input: []string{"m1", "half"}, Output: []string{"y"}},
+			},
+		},
+		{
+			name:  "opset17_patternA_swapped_commutative",
+			opset: 17,
+			nodes: []*onnxpb.NodeProto{
+				{Name: proto.String("div"), OpType: proto.String("Div"), Input: []string{"x", "sqrt2"}, Output: []string{"d"}},
+				{Name: proto.String("erf"), OpType: proto.String("Erf"), Input: []string{"d"}, Output: []string{"e"}},
+				{Name: proto.String("add"), OpType: proto.String("Add"), Input: []string{"one", "e"}, Output: []string{"a"}},
+				{Name: proto.String("mul1"), OpType: proto.String("Mul"), Input: []string{"a", "x"}, Output: []string{"m1"}},
+				{Name: proto.String("mul2"), OpType: proto.String("Mul"), Input: []string{"half", "m1"}, Output: []string{"y"}},
+			},
+		},
+		{
+			name:  "opset13_patternB_pytorch_halfx_first",
+			opset: 13,
+			nodes: []*onnxpb.NodeProto{
+				{Name: proto.String("div"), OpType: proto.String("Div"), Input: []string{"x", "sqrt2"}, Output: []string{"d"}},
+				{Name: proto.String("erf"), OpType: proto.String("Erf"), Input: []string{"d"}, Output: []string{"e"}},
+				{Name: proto.String("add"), OpType: proto.String("Add"), Input: []string{"e", "one"}, Output: []string{"a"}},
+				{Name: proto.String("mul1"), OpType: proto.String("Mul"), Input: []string{"x", "half"}, Output: []string{"hx"}},
+				{Name: proto.String("mul2"), OpType: proto.String("Mul"), Input: []string{"hx", "a"}, Output: []string{"y"}},
+			},
+		},
+		{
+			name:      "opset17_patternB_swapped_rank1_consts",
+			opset:     17,
+			constDims: []int64{1},
+			nodes: []*onnxpb.NodeProto{
+				{Name: proto.String("div"), OpType: proto.String("Div"), Input: []string{"x", "sqrt2"}, Output: []string{"d"}},
+				{Name: proto.String("erf"), OpType: proto.String("Erf"), Input: []string{"d"}, Output: []string{"e"}},
+				{Name: proto.String("add"), OpType: proto.String("Add"), Input: []string{"one", "e"}, Output: []string{"a"}},
+				{Name: proto.String("mul1"), OpType: proto.String("Mul"), Input: []string{"half", "x"}, Output: []string{"hx"}},
+				{Name: proto.String("mul2"), OpType: proto.String("Mul"), Input: []string{"a", "hx"}, Output: []string{"y"}},
+			},
+		},
+		{
+			name:  "opset13_patternC_half_add_first",
+			opset: 13,
+			nodes: []*onnxpb.NodeProto{
+				{Name: proto.String("div"), OpType: proto.String("Div"), Input: []string{"x", "sqrt2"}, Output: []string{"d"}},
+				{Name: proto.String("erf"), OpType: proto.String("Erf"), Input: []string{"d"}, Output: []string{"e"}},
+				{Name: proto.String("add"), OpType: proto.String("Add"), Input: []string{"e", "one"}, Output: []string{"a"}},
+				{Name: proto.String("mul1"), OpType: proto.String("Mul"), Input: []string{"half", "a"}, Output: []string{"ha"}},
+				{Name: proto.String("mul2"), OpType: proto.String("Mul"), Input: []string{"x", "ha"}, Output: []string{"y"}},
+			},
+		},
+	}
+
+	xData := deterministicFloats(2*8*16, 9101)
+	xTensor := floatTensor(t, []int64{2, 8, 16}, xData)
+	inputs := map[string]*Tensor{"x": xTensor}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wire := &onnxpb.ModelProto{
+				IrVersion:   proto.Int64(8),
+				OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(tt.opset)}},
+				Graph: &onnxpb.GraphProto{
+					Name:   proto.String("gelu_fusion_" + tt.name),
+					Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{2, 8, 16})},
+					Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{2, 8, 16})},
+					Initializer: []*onnxpb.TensorProto{
+						makeFloatInitializer("sqrt2", tt.constDims, []float32{float32(math.Sqrt2)}),
+						makeFloatInitializer("one", tt.constDims, []float32{1}),
+						makeFloatInitializer("half", tt.constDims, []float32{0.5}),
+					},
+					Node: tt.nodes,
+				},
+			}
+
+			data := modelBytes(t, wire)
+			unoptModel := loadUnoptimizedModel(t, data, Options{})
+			optModel := loadedModel(t, data, Options{})
+			if len(optModel.plan.steps) != 1 || optModel.plan.steps[0].Operator != "Gelu" || optModel.plan.steps[0].Approximate != "none" {
+				t.Fatalf("expected single fused Gelu(none) step, got %+v", optModel.plan.steps)
+			}
+
+			unoptOut, err := modelSession(t, unoptModel).Run(context.Background(), inputs, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			optOut, err := modelSession(t, optModel).Run(context.Background(), inputs, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			compareOutputsAgainstCPU(t, unoptOut, optOut, 1e-6, 1e-6)
+
+			if metalAvailable() {
+				gpuModel := loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat32}})
+				gpuSess := modelSession(t, gpuModel)
+				gpuOut, runErr := gpuSess.Run(context.Background(), inputs, RunOptions{})
+				if runErr != nil {
+					t.Fatal(runErr)
+				}
+
+				stats, statsErr := gpuSess.GPUStats()
+				if statsErr != nil || stats.DeviceOps != 1 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
+					t.Fatalf("unexpected Metal GELU stats: %+v err=%v", stats, statsErr)
+				}
+
+				compareOutputsAgainstCPU(t, unoptOut, gpuOut, 1e-5, 1e-5)
+			}
+		})
+	}
+}
+
+func TestGraphOptimizerGeluFusionSafety(t *testing.T) {
+	type testcase struct {
+		name  string
+		wire  *onnxpb.ModelProto
+		steps int
+	}
+
+	makeBase := func(sqrt2, one, half float32) *onnxpb.ModelProto {
+		return &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(13)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("gelu_safety"),
+				Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{2, 4})},
+				Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{2, 4})},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("sqrt2", nil, []float32{sqrt2}),
+					makeFloatInitializer("one", nil, []float32{one}),
+					makeFloatInitializer("half", nil, []float32{half}),
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("div"), OpType: proto.String("Div"), Input: []string{"x", "sqrt2"}, Output: []string{"d"}},
+					{Name: proto.String("erf"), OpType: proto.String("Erf"), Input: []string{"d"}, Output: []string{"e"}},
+					{Name: proto.String("add"), OpType: proto.String("Add"), Input: []string{"e", "one"}, Output: []string{"a"}},
+					{Name: proto.String("mul1"), OpType: proto.String("Mul"), Input: []string{"x", "a"}, Output: []string{"m1"}},
+					{Name: proto.String("mul2"), OpType: proto.String("Mul"), Input: []string{"m1", "half"}, Output: []string{"y"}},
+				},
+			},
+		}
+	}
+
+	multiConsumer := makeBase(float32(math.Sqrt2), 1, 0.5)
+	multiConsumer.Graph.Output = append(multiConsumer.Graph.Output, makeFixedFloatValueInfo("z", []int64{2, 4}))
+	multiConsumer.Graph.Node = append(multiConsumer.Graph.Node, &onnxpb.NodeProto{
+		Name: proto.String("extra"), OpType: proto.String("Add"), Input: []string{"e", "x"}, Output: []string{"z"},
+	})
+
+	graphOutputIntermediate := makeBase(float32(math.Sqrt2), 1, 0.5)
+	graphOutputIntermediate.Graph.Output = append(graphOutputIntermediate.Graph.Output, makeFixedFloatValueInfo("d", []int64{2, 4}))
+
+	tests := []testcase{
+		{name: "multi_consumer_erf_not_fused", wire: multiConsumer, steps: 6},
+		{name: "graph_output_div_not_fused", wire: graphOutputIntermediate, steps: 5},
+		{name: "bad_sqrt2_not_fused", wire: makeBase(1.4143, 1, 0.5), steps: 5},
+		{name: "bad_one_not_fused", wire: makeBase(float32(math.Sqrt2), 1.001, 0.5), steps: 5},
+		{name: "bad_half_not_fused", wire: makeBase(float32(math.Sqrt2), 1, 0.501), steps: 5},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			model := loadedModel(t, modelBytes(t, tt.wire), Options{})
+			if len(model.plan.steps) != tt.steps {
+				t.Fatalf("expected %d unfused steps, got %d", tt.steps, len(model.plan.steps))
+			}
+
+			for _, step := range model.plan.steps {
+				if step.Operator == "Gelu" {
+					t.Fatalf("unexpected Gelu fusion in safety case %s", tt.name)
+				}
+			}
+		})
+	}
+}
+
+func TestGraphOptimizerLayerNormFusion(t *testing.T) {
+	type testcase struct {
+		name          string
+		opset         int64
+		useMulSquare  bool
+		withBias      bool
+		withResidual  bool
+		swapComm      bool
+		positiveAxis  bool
+		expectedSteps int
+	}
+
+	tests := []testcase{
+		{name: "opset13_pow_with_bias", opset: 13, useMulSquare: false, withBias: true, expectedSteps: 1},
+		{name: "opset13_mul_no_bias_with_residual", opset: 13, useMulSquare: true, withBias: false, withResidual: true, expectedSteps: 2},
+		{name: "opset17_pow_comm_positive_axis", opset: 17, useMulSquare: false, withBias: true, swapComm: true, positiveAxis: true, expectedSteps: 1},
+		{name: "opset20_schema18_axes_with_bias", opset: 20, useMulSquare: false, withBias: true, expectedSteps: 1},
+		{name: "opset20_schema18_mul_no_bias", opset: 20, useMulSquare: true, withBias: false, expectedSteps: 1},
+	}
+
+	const (
+		batch  int64 = 2
+		seqLen int64 = 6
+		hidden int64 = 16
+	)
+
+	xTensor := floatTensor(t, []int64{batch, seqLen, hidden}, deterministicFloats(int(batch*seqLen*hidden), 9201))
+	inputs := map[string]*Tensor{"x": xTensor}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			axisVal := int64(-1)
+			if tt.positiveAxis {
+				axisVal = 2
+			}
+
+			initializers := []*onnxpb.TensorProto{
+				makeFloatInitializer("two", nil, []float32{2}),
+				makeFloatInitializer("eps", nil, []float32{1e-5}),
+				makeFloatInitializer("gamma", []int64{hidden}, deterministicFloats(int(hidden), 9202)),
+			}
+			if tt.withBias {
+				initializers = append(initializers, makeFloatInitializer("beta", []int64{hidden}, deterministicFloats(int(hidden), 9203)))
+			}
+
+			if tt.opset == 20 {
+				initializers = append(initializers, &onnxpb.TensorProto{
+					Name: proto.String("axes"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{axisVal},
+				})
+			}
+
+			makeReduceMean := func(name, in, out string) *onnxpb.NodeProto {
+				if tt.opset == 20 {
+					return &onnxpb.NodeProto{Name: proto.String(name), OpType: proto.String("ReduceMean"), Input: []string{in, "axes"}, Output: []string{out}}
+				}
+
+				return &onnxpb.NodeProto{
+					Name:   proto.String(name),
+					OpType: proto.String("ReduceMean"),
+					Input:  []string{in},
+					Output: []string{out},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("axes"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{axisVal}},
+					},
+				}
+			}
+
+			var sqNode *onnxpb.NodeProto
+			if tt.useMulSquare {
+				sqNode = &onnxpb.NodeProto{Name: proto.String("sq"), OpType: proto.String("Mul"), Input: []string{"diff", "diff"}, Output: []string{"sq"}}
+			} else {
+				sqNode = &onnxpb.NodeProto{Name: proto.String("sq"), OpType: proto.String("Pow"), Input: []string{"diff", "two"}, Output: []string{"sq"}}
+			}
+
+			varEpsInputs := []string{"variance", "eps"}
+			mulInputs := []string{"norm", "gamma"}
+			if tt.swapComm {
+				varEpsInputs = []string{"eps", "variance"}
+				mulInputs = []string{"gamma", "norm"}
+			}
+
+			nodes := []*onnxpb.NodeProto{
+				makeReduceMean("mean", "x", "mean"),
+				{Name: proto.String("diff"), OpType: proto.String("Sub"), Input: []string{"x", "mean"}, Output: []string{"diff"}},
+				sqNode,
+				makeReduceMean("var", "sq", "variance"),
+				{Name: proto.String("var_eps"), OpType: proto.String("Add"), Input: varEpsInputs, Output: []string{"var_eps"}},
+				{Name: proto.String("std"), OpType: proto.String("Sqrt"), Input: []string{"var_eps"}, Output: []string{"std"}},
+				{Name: proto.String("norm"), OpType: proto.String("Div"), Input: []string{"diff", "std"}, Output: []string{"norm"}},
+			}
+
+			switch {
+			case tt.withBias:
+				biasInputs := []string{"scaled", "beta"}
+				if tt.swapComm {
+					biasInputs = []string{"beta", "scaled"}
+				}
+
+				nodes = append(nodes,
+					&onnxpb.NodeProto{Name: proto.String("scale"), OpType: proto.String("Mul"), Input: mulInputs, Output: []string{"scaled"}},
+					&onnxpb.NodeProto{Name: proto.String("bias"), OpType: proto.String("Add"), Input: biasInputs, Output: []string{"y"}},
+				)
+			case tt.withResidual:
+				nodes = append(nodes,
+					&onnxpb.NodeProto{Name: proto.String("scale"), OpType: proto.String("Mul"), Input: mulInputs, Output: []string{"scaled"}},
+					&onnxpb.NodeProto{Name: proto.String("resid"), OpType: proto.String("Add"), Input: []string{"scaled", "x"}, Output: []string{"y"}},
+				)
+			default:
+				nodes = append(nodes,
+					&onnxpb.NodeProto{Name: proto.String("scale"), OpType: proto.String("Mul"), Input: mulInputs, Output: []string{"y"}},
+				)
+			}
+
+			wire := &onnxpb.ModelProto{
+				IrVersion:   proto.Int64(8),
+				OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(tt.opset)}},
+				Graph: &onnxpb.GraphProto{
+					Name:        proto.String("ln_fusion_" + tt.name),
+					Input:       []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{batch, seqLen, hidden})},
+					Output:      []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{batch, seqLen, hidden})},
+					Initializer: initializers,
+					Node:        nodes,
+				},
+			}
+
+			data := modelBytes(t, wire)
+			unoptModel := loadUnoptimizedModel(t, data, Options{})
+			optModel := loadedModel(t, data, Options{})
+			if len(optModel.plan.steps) != tt.expectedSteps || optModel.plan.steps[0].Operator != "LayerNormalization" || optModel.plan.steps[0].Axis != -1 {
+				t.Fatalf("expected %d steps starting with LayerNormalization(axis=-1), got %+v", tt.expectedSteps, optModel.plan.steps)
+			}
+
+			expectedInputs := 2
+			if tt.withBias {
+				expectedInputs = 3
+			}
+
+			if len(optModel.plan.steps[0].Inputs) != expectedInputs {
+				t.Fatalf("expected %d LayerNormalization inputs, got %d", expectedInputs, len(optModel.plan.steps[0].Inputs))
+			}
+
+			unoptOut, err := modelSession(t, unoptModel).Run(context.Background(), inputs, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			optOut, err := modelSession(t, optModel).Run(context.Background(), inputs, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			compareOutputsAgainstCPU(t, unoptOut, optOut, 1e-5, 1e-5)
+
+			if metalAvailable() {
+				for _, prec := range []struct {
+					name string
+					wp   WeightPrecision
+					tol  float64
+				}{
+					{"FP32", WeightFloat32, 1e-5},
+					{"FP16", WeightFloat16, 1e-2},
+					{"BF16", WeightBFloat16, 5e-2},
+				} {
+					gpuModel := loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: prec.wp}})
+					gpuSess := modelSession(t, gpuModel)
+					gpuOut, runErr := gpuSess.Run(context.Background(), inputs, RunOptions{})
+					if runErr != nil {
+						t.Fatal(runErr)
+					}
+
+					stats, statsErr := gpuSess.GPUStats()
+					if statsErr != nil || stats.DeviceOps != tt.expectedSteps || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
+						t.Fatalf("unexpected Metal LN stats (%s): %+v err=%v", prec.name, stats, statsErr)
+					}
+
+					compareOutputsAgainstCPU(t, unoptOut, gpuOut, prec.tol, prec.tol)
+				}
+			}
+		})
+	}
+}
+
+func TestGraphOptimizerLayerNormFusionSafety(t *testing.T) {
+	makeBase := func(axis int64, keepDims int64, eps float32, scaleShape []int64) *onnxpb.ModelProto {
+		scaleElems := int64(1)
+		for _, d := range scaleShape {
+			scaleElems *= d
+		}
+
+		return &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(13)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("ln_safety"),
+				Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{2, 4, 8})},
+				Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{2, 4, 8})},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("two", nil, []float32{2}),
+					makeFloatInitializer("eps", nil, []float32{eps}),
+					makeFloatInitializer("gamma", scaleShape, deterministicFloats(int(scaleElems), 9301)),
+					makeFloatInitializer("beta", []int64{8}, deterministicFloats(8, 9302)),
+				},
+				Node: []*onnxpb.NodeProto{
+					{
+						Name: proto.String("mean"), OpType: proto.String("ReduceMean"), Input: []string{"x"}, Output: []string{"mean"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("axes"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{axis}},
+							{Name: proto.String("keepdims"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(keepDims)},
+						},
+					},
+					{Name: proto.String("diff"), OpType: proto.String("Sub"), Input: []string{"x", "mean"}, Output: []string{"diff"}},
+					{Name: proto.String("sq"), OpType: proto.String("Pow"), Input: []string{"diff", "two"}, Output: []string{"sq"}},
+					{
+						Name: proto.String("var"), OpType: proto.String("ReduceMean"), Input: []string{"sq"}, Output: []string{"variance"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("axes"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{axis}},
+							{Name: proto.String("keepdims"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(keepDims)},
+						},
+					},
+					{Name: proto.String("var_eps"), OpType: proto.String("Add"), Input: []string{"variance", "eps"}, Output: []string{"var_eps"}},
+					{Name: proto.String("std"), OpType: proto.String("Sqrt"), Input: []string{"var_eps"}, Output: []string{"std"}},
+					{Name: proto.String("norm"), OpType: proto.String("Div"), Input: []string{"diff", "std"}, Output: []string{"norm"}},
+					{Name: proto.String("scale"), OpType: proto.String("Mul"), Input: []string{"norm", "gamma"}, Output: []string{"scaled"}},
+					{Name: proto.String("bias"), OpType: proto.String("Add"), Input: []string{"scaled", "beta"}, Output: []string{"y"}},
+				},
+			},
+		}
+	}
+
+	multiConsumerDiff := makeBase(-1, 1, 1e-5, []int64{8})
+	multiConsumerDiff.Graph.Output = append(multiConsumerDiff.Graph.Output, makeFixedFloatValueInfo("z", []int64{2, 4, 8}))
+	multiConsumerDiff.Graph.Node = append(multiConsumerDiff.Graph.Node, &onnxpb.NodeProto{
+		Name: proto.String("extra"), OpType: proto.String("Add"), Input: []string{"diff", "x"}, Output: []string{"z"},
+	})
+
+	graphOutputNorm := makeBase(-1, 1, 1e-5, []int64{8})
+	graphOutputNorm.Graph.Output = append(graphOutputNorm.Graph.Output, makeFixedFloatValueInfo("norm", []int64{2, 4, 8}))
+
+	tests := []struct {
+		name string
+		wire *onnxpb.ModelProto
+	}{
+		{name: "multi_consumer_diff", wire: multiConsumerDiff},
+		{name: "graph_output_norm", wire: graphOutputNorm},
+		{name: "eps_zero", wire: makeBase(-1, 1, 0, []int64{8})},
+		{name: "eps_negative", wire: makeBase(-1, 1, -1e-5, []int64{8})},
+		{name: "non_last_axis", wire: makeBase(1, 1, 1e-5, []int64{8})},
+		{name: "non_rank1_scale", wire: makeBase(-1, 1, 1e-5, []int64{1, 8})},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			model := loadedModel(t, modelBytes(t, tt.wire), Options{})
+			for _, step := range model.plan.steps {
+				if step.Operator == "LayerNormalization" {
+					t.Fatalf("unexpected LayerNormalization fusion in safety case %s", tt.name)
+				}
+			}
+		})
+	}
+
+	keepDimsZero := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(13)}},
+		Graph: &onnxpb.GraphProto{
+			Name:   proto.String("ln_keepdims0"),
+			Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{8})},
+			Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{8})},
+			Initializer: []*onnxpb.TensorProto{
+				makeFloatInitializer("two", nil, []float32{2}),
+				makeFloatInitializer("eps", nil, []float32{1e-5}),
+				makeFloatInitializer("gamma", []int64{8}, deterministicFloats(8, 9303)),
+			},
+			Node: []*onnxpb.NodeProto{
+				{
+					Name: proto.String("mean"), OpType: proto.String("ReduceMean"), Input: []string{"x"}, Output: []string{"mean"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("axes"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{-1}},
+						{Name: proto.String("keepdims"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(0)},
+					},
+				},
+				{Name: proto.String("diff"), OpType: proto.String("Sub"), Input: []string{"x", "mean"}, Output: []string{"diff"}},
+				{Name: proto.String("sq"), OpType: proto.String("Pow"), Input: []string{"diff", "two"}, Output: []string{"sq"}},
+				{
+					Name: proto.String("var"), OpType: proto.String("ReduceMean"), Input: []string{"sq"}, Output: []string{"variance"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("axes"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{-1}},
+						{Name: proto.String("keepdims"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(0)},
+					},
+				},
+				{Name: proto.String("var_eps"), OpType: proto.String("Add"), Input: []string{"variance", "eps"}, Output: []string{"var_eps"}},
+				{Name: proto.String("std"), OpType: proto.String("Sqrt"), Input: []string{"var_eps"}, Output: []string{"std"}},
+				{Name: proto.String("norm"), OpType: proto.String("Div"), Input: []string{"diff", "std"}, Output: []string{"norm"}},
+				{Name: proto.String("scale"), OpType: proto.String("Mul"), Input: []string{"norm", "gamma"}, Output: []string{"y"}},
+			},
+		},
+	}
+
+	t.Run("keepdims_zero", func(t *testing.T) {
+		model := loadedModel(t, modelBytes(t, keepDimsZero), Options{})
+		for _, step := range model.plan.steps {
+			if step.Operator == "LayerNormalization" {
+				t.Fatal("unexpected LayerNormalization fusion when keepdims=0")
+			}
+		}
+	})
+}

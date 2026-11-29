@@ -351,6 +351,34 @@ func BenchmarkMetalVsCPU(b *testing.B) {
 		}
 	})
 
+	b.Run("DecomposedTransformerBlock_B4_S32", func(group *testing.B) {
+		const (
+			batch   int64 = 4
+			seqLen  int64 = 32
+			heads   int64 = 8
+			headDim int64 = 64
+			ffnDim  int64 = 2048
+		)
+
+		graph := buildDecomposedTransformerBlockGraph(group, batch, seqLen, heads, headDim, ffnDim)
+		hiddenDim := heads * headDim
+		x, err := NewFloat32([]int64{batch, seqLen, hiddenDim}, deterministicFloats(int(batch*seqLen*hiddenDim), 1803))
+		if err != nil {
+			group.Fatal(err)
+		}
+
+		inputs := map[string]*Tensor{"x": x}
+		for _, mode := range modes {
+			group.Run(mode.name, func(sub *testing.B) {
+				if mode.execution.Device == DeviceMetal && !metalAvailable() {
+					sub.Skip("Metal device unavailable in this build or host")
+				}
+
+				benchmarkModelMode(sub, graph, inputs, mode.execution)
+			})
+		}
+	})
+
 	b.Run("ClipLeakyReluMLP_M32", func(group *testing.B) {
 		const batch int64 = 32
 		graph := buildClipLeakyReluMLPGraph(group, batch, hidden, ffn)

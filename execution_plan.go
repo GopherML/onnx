@@ -91,6 +91,12 @@ func newExecutionPlanWithOptimize(ctx context.Context, compiled *operators.Plan,
 		return nil, err
 	}
 
+	if execution.Device != DeviceMetal {
+		if err = p.detectCPUFusedTransposeMatMul(ctx); err != nil {
+			return nil, err
+		}
+	}
+
 	p.destinationLimit = p.destinationBudget(ctx)
 	if execution.Device == DeviceMetal {
 		if p.metal, err = newMetalPlan(ctx, p.values, p.steps, p.lifetimes, p.outputNames, execution); err != nil {
@@ -120,6 +126,8 @@ type executionPlan struct {
 	lifetimes          *valueLifetimes
 	calls              []*preparedCall
 	preparedWeights    []*tensor.PreparedRightTranspose
+	cpuFusedTranspose  map[int]cpuFusedTransposeInfo
+	cpuFusedMatMul     map[int]int
 	callBytes          int64
 	destinationLimit   int64
 	destinationMinimum int64
@@ -299,6 +307,122 @@ func (p *executionPlan) prepareCPUWeights(ctx context.Context, constants []*grap
 	}
 
 	return constants, nil
+}
+
+type cpuFusedTransposeInfo struct {
+	matMulPosition int
+	inputIndex     int
+	outputIndex    int
+	requiresRank2  bool
+}
+
+func (p *executionPlan) detectCPUFusedTransposeMatMul(ctx context.Context) (err error) {
+	if p.lifetimes == nil {
+		return nil
+	}
+
+	transposePosByOutput := make(map[int]int)
+	for pos, step := range p.steps {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+
+		if step.Operator == "Transpose" && len(step.Inputs) == 1 && step.Inputs[0] >= 0 && len(step.Outputs) == 1 && step.Outputs[0] >= 0 {
+			transposePosByOutput[step.Outputs[0]] = pos
+		}
+	}
+
+	if len(transposePosByOutput) == 0 {
+		return nil
+	}
+
+	for mmPos, mmStep := range p.steps {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+
+		if mmStep.Operator != "MatMul" || len(mmStep.Inputs) != 2 || mmStep.Inputs[0] < 0 || mmStep.Inputs[1] < 0 {
+			continue
+		}
+
+		if p.preparedWeight(mmPos) != nil {
+			continue
+		}
+
+		leftIdx, btIdx := mmStep.Inputs[0], mmStep.Inputs[1]
+		if leftIdx == btIdx || btIdx >= len(p.values) || btIdx >= len(p.lifetimes.consumers) {
+			continue
+		}
+
+		trPos, hasTr := transposePosByOutput[btIdx]
+		if !hasTr {
+			continue
+		}
+
+		if _, isOutput := p.outputNames[p.values[btIdx].Name]; isOutput {
+			continue
+		}
+
+		if p.lifetimes.consumers[btIdx] != 1 || p.lifetimes.owners[btIdx] != btIdx || p.lifetimes.pinned[btIdx] {
+			continue
+		}
+
+		trStep := p.steps[trPos]
+		bIdx := trStep.Inputs[0]
+		if bIdx < 0 || bIdx >= len(p.values) || leftIdx >= len(p.values) {
+			continue
+		}
+
+		leftInfo := p.values[leftIdx].Info
+		if leftInfo.DataType != Invalid && leftInfo.DataType != Float32 {
+			continue
+		}
+
+		if leftInfo.ShapeKnown && len(leftInfo.Dimensions) < 2 {
+			continue
+		}
+
+		bInfo := p.values[bIdx].Info
+		if bInfo.DataType != Invalid && bInfo.DataType != Float32 {
+			continue
+		}
+
+		if bInfo.ShapeKnown && len(bInfo.Dimensions) < 2 {
+			continue
+		}
+
+		var requiresRank2 bool
+		if trStep.PermutationSet {
+			if !isLastTwoAxesSwap(trStep.Permutation) {
+				continue
+			}
+
+			if bInfo.ShapeKnown && len(bInfo.Dimensions) != len(trStep.Permutation) {
+				continue
+			}
+		} else {
+			requiresRank2 = true
+			if bInfo.ShapeKnown && len(bInfo.Dimensions) != 2 {
+				continue
+			}
+		}
+
+		if p.cpuFusedTranspose == nil {
+			p.cpuFusedTranspose = make(map[int]cpuFusedTransposeInfo)
+			p.cpuFusedMatMul = make(map[int]int)
+		}
+
+		p.cpuFusedTranspose[trPos] = cpuFusedTransposeInfo{
+			matMulPosition: mmPos,
+			inputIndex:     bIdx,
+			outputIndex:    btIdx,
+			requiresRank2:  requiresRank2,
+		}
+		p.cpuFusedMatMul[mmPos] = trPos
+		p.lifetimes.extendLifetime(bIdx, mmPos)
+	}
+
+	return nil
 }
 
 func (p *executionPlan) preparedWeight(position int) (weight *tensor.PreparedRightTranspose) {

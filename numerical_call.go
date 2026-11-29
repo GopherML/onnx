@@ -352,6 +352,179 @@ func (c *numericalCall) runPreparedMatMul(left, out *tensor.Tensor) (err error) 
 	return tensor.ReshapeInto(flatOut, out)
 }
 
+// runTransposedRightMatMul computes left @ right^T (transposing the last two
+// axes of right) directly via GemmInto(TransposeB: true) without materializing
+// the transposed right tensor. All input dimensions must be positive and
+// left/right must have rank >= 2 with matching trailing K dimensions.
+func runTransposedRightMatMul(ctx context.Context, left, right, destination *tensor.Tensor, outShape []int64) (out *tensor.Tensor, err error) {
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	cfg := tensor.GemmConfig{
+		Alpha:      1,
+		Beta:       0,
+		TransposeB: true,
+	}
+
+	if left.Rank() == 2 && right.Rank() == 2 {
+		out = destination
+		if out == nil {
+			if out, err = tensor.New(Float32, outShape); err != nil {
+				return nil, fmt.Errorf("allocate fused MatMul destination: %w", err)
+			}
+		}
+
+		if err = tensor.GemmInto(left, right, nil, out, cfg); err != nil {
+			return nil, fmt.Errorf("%w: kernel: %w", ErrInvalidModel, err)
+		}
+
+		if err = ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		return out, nil
+	}
+
+	if right.Rank() == 2 {
+		leftShape := left.Shape()
+		kDim := leftShape[len(leftShape)-1]
+		outerRows := left.Len() / kDim
+		nDim := outShape[len(outShape)-1]
+
+		var (
+			flatLeft *tensor.Tensor
+			flatOut  *tensor.Tensor
+		)
+
+		if flatLeft, err = tensor.New(Float32, []int64{outerRows, kDim}); err != nil {
+			return nil, fmt.Errorf("allocate flattened MatMul input: %w", err)
+		}
+
+		if err = tensor.ReshapeInto(left, flatLeft); err != nil {
+			return nil, fmt.Errorf("%w: kernel: %w", ErrInvalidModel, err)
+		}
+
+		if flatOut, err = tensor.New(Float32, []int64{outerRows, nDim}); err != nil {
+			return nil, fmt.Errorf("allocate flattened MatMul output: %w", err)
+		}
+
+		if err = tensor.GemmInto(flatLeft, right, nil, flatOut, cfg); err != nil {
+			return nil, fmt.Errorf("%w: kernel: %w", ErrInvalidModel, err)
+		}
+
+		out = destination
+		if out == nil {
+			if out, err = tensor.New(Float32, outShape); err != nil {
+				return nil, fmt.Errorf("allocate fused MatMul destination: %w", err)
+			}
+		}
+
+		if err = tensor.ReshapeInto(flatOut, out); err != nil {
+			return nil, fmt.Errorf("%w: kernel: %w", ErrInvalidModel, err)
+		}
+
+		if err = ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		return out, nil
+	}
+
+	leftShape, rightShape := left.Shape(), right.Shape()
+	leftRank, rightRank := len(leftShape), len(rightShape)
+	mDim, kDim := leftShape[leftRank-2], leftShape[leftRank-1]
+	nDim := rightShape[rightRank-2]
+	outBatch := outShape[:len(outShape)-2]
+	batchRank := len(outBatch)
+	batchCount := int64(1)
+	for _, dim := range outBatch {
+		batchCount *= dim
+	}
+
+	var (
+		leftVals  []float32
+		rightVals []float32
+		cSlice    *tensor.Tensor
+	)
+
+	if leftVals, err = left.Float32Values(); err != nil {
+		return nil, fmt.Errorf("%w: kernel: %w", ErrInvalidModel, err)
+	}
+
+	if rightVals, err = right.Float32Values(); err != nil {
+		return nil, fmt.Errorf("%w: kernel: %w", ErrInvalidModel, err)
+	}
+
+	if cSlice, err = tensor.New(Float32, []int64{mDim, nDim}); err != nil {
+		return nil, fmt.Errorf("allocate batched MatMul slice: %w", err)
+	}
+
+	aMatElems := int(mDim * kDim)
+	bMatElems := int(nDim * kDim)
+	cMatElems := int(mDim * nDim)
+	outVals := make([]float32, int(batchCount)*cMatElems)
+	leftStrides := broadcastStrides(leftShape[:leftRank-2], batchRank)
+	rightStrides := broadcastStrides(rightShape[:rightRank-2], batchRank)
+	coords := make([]int64, batchRank)
+
+	var (
+		leftBatchIdx  int
+		rightBatchIdx int
+		aSlice        *tensor.Tensor
+		bSlice        *tensor.Tensor
+		cVals         []float32
+	)
+
+	for batchIdx := 0; batchIdx < int(batchCount); batchIdx++ {
+		if err = ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		aOff := leftBatchIdx * aMatElems
+		bOff := rightBatchIdx * bMatElems
+		if aSlice, err = tensor.FromFloat32([]int64{mDim, kDim}, leftVals[aOff:aOff+aMatElems]); err != nil {
+			return nil, fmt.Errorf("%w: kernel: %w", ErrInvalidModel, err)
+		}
+
+		if bSlice, err = tensor.FromFloat32([]int64{nDim, kDim}, rightVals[bOff:bOff+bMatElems]); err != nil {
+			return nil, fmt.Errorf("%w: kernel: %w", ErrInvalidModel, err)
+		}
+
+		if err = tensor.GemmInto(aSlice, bSlice, nil, cSlice, cfg); err != nil {
+			return nil, fmt.Errorf("%w: kernel: %w", ErrInvalidModel, err)
+		}
+
+		if cVals, err = cSlice.Float32Values(); err != nil {
+			return nil, fmt.Errorf("%w: kernel: %w", ErrInvalidModel, err)
+		}
+
+		copy(outVals[batchIdx*cMatElems:(batchIdx+1)*cMatElems], cVals)
+		for axis := batchRank - 1; axis >= 0; axis-- {
+			coords[axis]++
+			leftBatchIdx += leftStrides[axis]
+			rightBatchIdx += rightStrides[axis]
+			if coords[axis] < outBatch[axis] {
+				break
+			}
+
+			leftBatchIdx -= int(outBatch[axis]) * leftStrides[axis]
+			rightBatchIdx -= int(outBatch[axis]) * rightStrides[axis]
+			coords[axis] = 0
+		}
+	}
+
+	if out, err = tensor.FromFloat32(outShape, outVals); err != nil {
+		return nil, fmt.Errorf("%w: kernel: %w", ErrInvalidModel, err)
+	}
+
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	return out, nil
+}
+
 // runPreservingRelu retains the legacy private destination on NaNs and
 // cancellation without snapshotting finite inputs. Scratch charging is unchanged.
 func (c *numericalCall) runPreservingRelu(ctx context.Context, destination *tensor.Tensor) (out *tensor.Tensor, err error) {
