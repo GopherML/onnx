@@ -1115,3 +1115,106 @@ func TestGraphOptimizerMatMulAddToGemmSafety(t *testing.T) {
 		compareOutputsAgainstCPU(t, unoptOut, optOut, 0, 0)
 	})
 }
+
+func TestGraphOptimizerONNX12ConstantFolding(t *testing.T) {
+	t.Run("opset13_all_six_ops_fold_bit_exact", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(13)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("onnx12_fold_opset13"),
+				Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{2, 1})},
+				Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{2, 1})},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("c0", []int64{2, 4}, []float32{-3, -1, 0.5, 4, -2, 0.25, 1.5, 9}),
+					makeFloatInitializer("cmin", nil, []float32{-2}),
+					makeFloatInitializer("cmax", nil, []float32{4}),
+					makeFloatInitializer("cexp", nil, []float32{2}),
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("n0"), OpType: proto.String("Clip"), Input: []string{"c0", "cmin", "cmax"}, Output: []string{"v0"}},
+					{
+						Name:      proto.String("n1"),
+						OpType:    proto.String("LeakyRelu"),
+						Input:     []string{"v0"},
+						Output:    []string{"v1"},
+						Attribute: []*onnxpb.AttributeProto{{Name: proto.String("alpha"), Type: onnxpb.AttributeProto_FLOAT.Enum(), F: proto.Float32(0.1)}},
+					},
+					{Name: proto.String("n2"), OpType: proto.String("Erf"), Input: []string{"v1"}, Output: []string{"v2"}},
+					{Name: proto.String("n3"), OpType: proto.String("Pow"), Input: []string{"v2", "cexp"}, Output: []string{"v3"}},
+					{Name: proto.String("n4"), OpType: proto.String("Sqrt"), Input: []string{"v3"}, Output: []string{"v4"}},
+					{
+						Name:      proto.String("n5"),
+						OpType:    proto.String("ReduceMean"),
+						Input:     []string{"v4"},
+						Output:    []string{"v5"},
+						Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axes"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{-1}}},
+					},
+					{Name: proto.String("n6"), OpType: proto.String("Add"), Input: []string{"x", "v5"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		unoptModel := loadUnoptimizedModel(t, data, Options{})
+		optModel := loadedModel(t, data, Options{})
+		if len(optModel.plan.steps) != 2 || optModel.plan.steps[0].Operator != "Constant" || optModel.plan.steps[1].Operator != "Add" {
+			t.Fatalf("expected 6 pure ONNX-12 ops to fold into [Constant, Add], got %d steps: %+v", len(optModel.plan.steps), optModel.plan.steps)
+		}
+
+		inputs := map[string]*Tensor{"x": floatTensor(t, []int64{2, 1}, []float32{1, -1})}
+		unoptOut, err := modelSession(t, unoptModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		optOut, err := modelSession(t, optModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		compareOutputsAgainstCPU(t, unoptOut, optOut, 0, 0)
+	})
+
+	t.Run("opset20_reducemean_and_clip_empty_slot_fold", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(20)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("onnx12_fold_opset20"),
+				Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{2, 1})},
+				Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{2, 1})},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("c0", []int64{2, 3}, []float32{1, 5, 10, -2, 3, 6}),
+					makeFloatInitializer("cmax", nil, []float32{4}),
+					{Name: proto.String("axes"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{1}},
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("clip"), OpType: proto.String("Clip"), Input: []string{"c0", "", "cmax"}, Output: []string{"v0"}},
+					{Name: proto.String("rm"), OpType: proto.String("ReduceMean"), Input: []string{"v0", "axes"}, Output: []string{"v1"}},
+					{Name: proto.String("add"), OpType: proto.String("Add"), Input: []string{"x", "v1"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		unoptModel := loadUnoptimizedModel(t, data, Options{})
+		optModel := loadedModel(t, data, Options{})
+		if len(optModel.plan.steps) != 2 || optModel.plan.steps[0].Operator != "Constant" || optModel.plan.steps[1].Operator != "Add" {
+			t.Fatalf("expected opset-20 Clip+ReduceMean to fold into [Constant, Add], got %d steps", len(optModel.plan.steps))
+		}
+
+		inputs := map[string]*Tensor{"x": floatTensor(t, []int64{2, 1}, []float32{0.5, -0.5})}
+		unoptOut, err := modelSession(t, unoptModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		optOut, err := modelSession(t, optModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		compareOutputsAgainstCPU(t, unoptOut, optOut, 0, 0)
+	})
+}

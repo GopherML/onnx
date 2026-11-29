@@ -15,10 +15,18 @@ func inferNumerical(node graph.Node, step *Step, inputs []graph.ValueInfo) (info
 		step.Approximate = "none"
 	}
 
+	if node.Operator == "LeakyRelu" {
+		step.Alpha = 0.01
+	}
+
 	for _, attribute := range node.Attributes {
 		switch attribute.Name {
 		case "alpha":
-			step.Gemm.Alpha = attribute.Float
+			if node.Operator == "LeakyRelu" {
+				step.Alpha = attribute.Float
+			} else {
+				step.Gemm.Alpha = attribute.Float
+			}
 		case "beta":
 			step.Gemm.Beta = attribute.Float
 		case "axis":
@@ -42,7 +50,7 @@ func inferNumerical(node graph.Node, step *Step, inputs []graph.ValueInfo) (info
 	}
 	info.DataType = tensor.Float32
 	switch node.Operator {
-	case "Relu", "Sigmoid", "Tanh", "Gelu", "Softmax":
+	case "Relu", "Sigmoid", "Tanh", "Gelu", "LeakyRelu", "Erf", "Sqrt", "Softmax":
 		info.ShapeKnown, info.Dimensions = inputs[0].ShapeKnown, inputs[0].Dimensions
 		if node.Operator == "Softmax" && info.ShapeKnown {
 			if _, err = tensor.NormalizeAxis(step.Axis, len(info.Dimensions)); err != nil {
@@ -51,7 +59,16 @@ func inferNumerical(node graph.Node, step *Step, inputs []graph.ValueInfo) (info
 		}
 
 		return info, nil
-	case "Add", "Sub", "Mul", "Div":
+	case "Clip":
+		for slot := 1; slot < len(inputs); slot++ {
+			if step.Inputs[slot] >= 0 && inputs[slot].ShapeKnown && len(inputs[slot].Dimensions) != 0 {
+				return info, fmt.Errorf("%w: Clip bound input %d must be scalar", graph.ErrInvalidModel, slot)
+			}
+		}
+
+		info.ShapeKnown, info.Dimensions = inputs[0].ShapeKnown, inputs[0].Dimensions
+		return info, nil
+	case "Add", "Sub", "Mul", "Div", "Pow":
 		if !inputs[0].ShapeKnown || !inputs[1].ShapeKnown {
 			return info, nil
 		}
@@ -64,6 +81,112 @@ func inferNumerical(node graph.Node, step *Step, inputs []graph.ValueInfo) (info
 	default:
 		return info, fmt.Errorf("%w: no numerical inference handler", graph.ErrUnsupported)
 	}
+}
+
+func inferReduceMean(node graph.Node, step *Step, inputs []graph.ValueInfo, axesValues []int64, axesKnown bool) (info graph.ValueInfo, err error) {
+	step.KeepDims = true
+	step.NoopWithEmptyAxes = false
+	for _, attribute := range node.Attributes {
+		switch attribute.Name {
+		case "axes":
+			step.Axes = slices.Clone(attribute.Ints)
+		case "keepdims":
+			if attribute.Int != 0 && attribute.Int != 1 {
+				return info, fmt.Errorf("%w: ReduceMean keepdims must be 0 or 1", graph.ErrInvalidModel)
+			}
+
+			step.KeepDims = attribute.Int == 1
+		case "noop_with_empty_axes":
+			if attribute.Int != 0 && attribute.Int != 1 {
+				return info, fmt.Errorf("%w: ReduceMean noop_with_empty_axes must be 0 or 1", graph.ErrInvalidModel)
+			}
+
+			step.NoopWithEmptyAxes = attribute.Int == 1
+		}
+	}
+
+	info.DataType = tensor.Float32
+	if step.SchemaVersion == 18 && len(step.Inputs) > 1 && step.Inputs[1] >= 0 {
+		if inputs[1].DataType != tensor.Invalid && inputs[1].DataType != tensor.Int64 {
+			return info, fmt.Errorf("%w: ReduceMean axes input must be int64", graph.ErrInvalidModel)
+		}
+
+		if inputs[1].ShapeKnown && len(inputs[1].Dimensions) != 1 {
+			return info, fmt.Errorf("%w: ReduceMean axes input must be rank 1", graph.ErrInvalidModel)
+		}
+	}
+
+	var (
+		axes        []int64
+		hasAxesPlan bool
+	)
+
+	if step.SchemaVersion == 18 {
+		if len(step.Inputs) == 1 || step.Inputs[1] < 0 {
+			hasAxesPlan = true
+		} else if axesKnown {
+			axes = axesValues
+			hasAxesPlan = true
+		}
+	} else {
+		axes = step.Axes
+		hasAxesPlan = true
+	}
+
+	if !hasAxesPlan || !inputs[0].ShapeKnown {
+		return info, nil
+	}
+
+	var reduced []bool
+	if reduced, err = ResolveReduceAxes(len(inputs[0].Dimensions), axes, step.NoopWithEmptyAxes); err != nil {
+		return info, err
+	}
+
+	info.ShapeKnown = true
+	info.Dimensions = make([]graph.Dimension, 0, len(inputs[0].Dimensions))
+	for axis, dim := range inputs[0].Dimensions {
+		if reduced[axis] {
+			if step.KeepDims {
+				info.Dimensions = append(info.Dimensions, graph.Dimension{Kind: graph.FixedDimension, Value: 1})
+			}
+		} else {
+			info.Dimensions = append(info.Dimensions, dim)
+		}
+	}
+
+	return info, nil
+}
+
+// ResolveReduceAxes validates and normalizes reduction axes for a tensor of the
+// given rank. Empty or omitted axes reduce all axes unless noopWithEmpty is true.
+func ResolveReduceAxes(rank int, axes []int64, noopWithEmpty bool) (reduced []bool, err error) {
+	reduced = make([]bool, rank)
+	if len(axes) == 0 {
+		if noopWithEmpty {
+			return reduced, nil
+		}
+
+		for axis := range reduced {
+			reduced[axis] = true
+		}
+
+		return reduced, nil
+	}
+
+	for _, raw := range axes {
+		var normalized int
+		if normalized, err = tensor.NormalizeAxis(raw, rank); err != nil {
+			return nil, fmt.Errorf("%w: ReduceMean axis %d out of range for rank %d", graph.ErrInvalidModel, raw, rank)
+		}
+
+		if reduced[normalized] {
+			return nil, fmt.Errorf("%w: duplicate ReduceMean axis %d", graph.ErrInvalidModel, normalized)
+		}
+
+		reduced[normalized] = true
+	}
+
+	return reduced, nil
 }
 
 func broadcastDimensions(left, right []graph.Dimension) (dimensions []graph.Dimension, err error) {

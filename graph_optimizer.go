@@ -946,8 +946,9 @@ func (o *graphOptimizer) compact() (err error) {
 
 func isFoldableOperator(operator string) (ok bool) {
 	switch operator {
-	case "Add", "Sub", "Mul", "Div",
+	case "Add", "Sub", "Mul", "Div", "Pow",
 		"Relu", "Sigmoid", "Tanh", "Softmax", "Gelu",
+		"Clip", "LeakyRelu", "Erf", "Sqrt", "ReduceMean",
 		"Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze",
 		"Gather", "Concat", "MatMul", "Gemm", "Shape":
 		return true

@@ -324,6 +324,92 @@ func BenchmarkMetalVsCPU(b *testing.B) {
 			}
 		})
 	}
+
+	b.Run("DecomposedGeluLN_B4_S32", func(group *testing.B) {
+		const (
+			batch  int64 = 4
+			seqLen int64 = 32
+			dim    int64 = 512
+			ffnDim int64 = 2048
+		)
+
+		graph := buildDecomposedGeluLNGraph(group, batch, seqLen, dim, ffnDim)
+		x, err := NewFloat32([]int64{batch, seqLen, dim}, deterministicFloats(int(batch*seqLen*dim), 1801))
+		if err != nil {
+			group.Fatal(err)
+		}
+
+		inputs := map[string]*Tensor{"x": x}
+		for _, mode := range modes {
+			group.Run(mode.name, func(sub *testing.B) {
+				if mode.execution.Device == DeviceMetal && !metalAvailable() {
+					sub.Skip("Metal device unavailable in this build or host")
+				}
+
+				benchmarkModelMode(sub, graph, inputs, mode.execution)
+			})
+		}
+	})
+
+	b.Run("ClipLeakyReluMLP_M32", func(group *testing.B) {
+		const batch int64 = 32
+		graph := buildClipLeakyReluMLPGraph(group, batch, hidden, ffn)
+		features, err := NewFloat32([]int64{batch, hidden}, deterministicFloats(int(batch*hidden), 1802))
+		if err != nil {
+			group.Fatal(err)
+		}
+
+		inputs := map[string]*Tensor{"features": features}
+		for _, mode := range modes {
+			group.Run(mode.name, func(sub *testing.B) {
+				if mode.execution.Device == DeviceMetal && !metalAvailable() {
+					sub.Skip("Metal device unavailable in this build or host")
+				}
+
+				benchmarkModelMode(sub, graph, inputs, mode.execution)
+			})
+		}
+	})
+}
+
+func buildClipLeakyReluMLPGraph(tb testing.TB, batch, hidden, ffn int64) (data []byte) {
+	tb.Helper()
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+		Graph: &onnxpb.GraphProto{
+			Name:   proto.String("clip_leakyrelu_mlp"),
+			Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("features", []int64{batch, hidden})},
+			Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("output", []int64{batch, hidden})},
+			Initializer: []*onnxpb.TensorProto{
+				makeFloatInitializer("w1", []int64{hidden, ffn}, deterministicFloats(int(hidden*ffn), 1811)),
+				makeFloatInitializer("b1", []int64{ffn}, deterministicFloats(int(ffn), 1812)),
+				makeFloatInitializer("w2", []int64{ffn, hidden}, deterministicFloats(int(ffn*hidden), 1813)),
+				makeFloatInitializer("b2", []int64{hidden}, deterministicFloats(int(hidden), 1814)),
+				makeFloatInitializer("cmin", nil, []float32{-6}),
+				makeFloatInitializer("cmax", nil, []float32{6}),
+			},
+			Node: []*onnxpb.NodeProto{
+				{Name: proto.String("gemm1"), OpType: proto.String("Gemm"), Input: []string{"features", "w1", "b1"}, Output: []string{"h1"}},
+				{
+					Name:      proto.String("lrelu"),
+					OpType:    proto.String("LeakyRelu"),
+					Input:     []string{"h1"},
+					Output:    []string{"h2"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("alpha"), Type: onnxpb.AttributeProto_FLOAT.Enum(), F: proto.Float32(0.01)}},
+				},
+				{Name: proto.String("gemm2"), OpType: proto.String("Gemm"), Input: []string{"h2", "w2", "b2"}, Output: []string{"h3"}},
+				{Name: proto.String("clip"), OpType: proto.String("Clip"), Input: []string{"h3", "cmin", "cmax"}, Output: []string{"output"}},
+			},
+		},
+	}
+
+	var err error
+	if data, err = proto.Marshal(wire); err != nil {
+		tb.Fatal(err)
+	}
+
+	return data
 }
 
 func buildAttentionQKTransposeGraph(tb testing.TB, batch, heads, seqLen, headDim int64) (data []byte) {
