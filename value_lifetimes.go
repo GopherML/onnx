@@ -146,3 +146,24 @@ func (l *valueLifetimes) scheduleRetirements(ctx context.Context, steps int, wor
 	}
 	return nil
 }
+
+func (l *valueLifetimes) extendLifetime(valueIdx, consumerPos int) {
+	if l == nil || valueIdx < 0 || valueIdx >= len(l.owners) || consumerPos < 0 || consumerPos >= len(l.retire) {
+		return
+	}
+
+	owner := l.owners[valueIdx]
+	if l.pinned[owner] {
+		return
+	}
+
+	for pos := 0; pos < consumerPos; pos++ {
+		for idx, retired := range l.retire[pos] {
+			if retired == owner {
+				l.retire[pos] = append(l.retire[pos][:idx], l.retire[pos][idx+1:]...)
+				l.retire[consumerPos] = append(l.retire[consumerPos], owner)
+				return
+			}
+		}
+	}
+}

@@ -2,6 +2,7 @@ package onnx
 
 import (
 	"context"
+	"math"
 	"slices"
 
 	"github.com/itsmontoya/neuralnetwork/tensor"
@@ -67,6 +68,14 @@ func (o *graphOptimizer) optimize() (err error) {
 		if !changed {
 			break
 		}
+	}
+
+	if err = o.fuseLayerNorm(); err != nil {
+		return err
+	}
+
+	if err = o.fuseGelu(); err != nil {
+		return err
 	}
 
 	if err = o.fuseMatMulAdd(); err != nil {
@@ -628,6 +637,626 @@ func (o *graphOptimizer) refineConcreteInfo(valueIdx int, dataType DataType, sha
 	info.Dimensions = dims
 	o.plan.values[valueIdx].Info = info
 	o.plan.values[valueIdx].Deferred = false
+}
+
+const fusionConstTolerance = 1e-5
+
+func (o *graphOptimizer) buildStepGraphIndex() (consumers, producerPos, singleConsumerPos []int, err error) {
+	consumers = make([]int, len(o.plan.values))
+	producerPos = make([]int, len(o.plan.values))
+	singleConsumerPos = make([]int, len(o.plan.values))
+	for index := range producerPos {
+		producerPos[index] = -1
+		singleConsumerPos[index] = -1
+	}
+
+	for pos, step := range o.plan.steps {
+		if err = o.ctx.Err(); err != nil {
+			return nil, nil, nil, err
+		}
+
+		if o.eliminated[pos] {
+			continue
+		}
+
+		for _, index := range step.Inputs {
+			if index >= 0 {
+				consumers[index]++
+				if consumers[index] == 1 {
+					singleConsumerPos[index] = pos
+				} else {
+					singleConsumerPos[index] = -1
+				}
+			}
+		}
+
+		for _, outIdx := range step.Outputs {
+			if outIdx >= 0 {
+				producerPos[outIdx] = pos
+			}
+		}
+	}
+
+	return consumers, producerPos, singleConsumerPos, nil
+}
+
+func (o *graphOptimizer) scalarFloat32(valueIdx int) (val float32, ok bool) {
+	if valueIdx < 0 || valueIdx >= len(o.constants) {
+		return 0, false
+	}
+
+	constant := o.constants[valueIdx]
+	if constant == nil || constant.DataType() != Float32 {
+		return 0, false
+	}
+
+	shape := constant.Borrow().Shape()
+	if len(shape) != 0 && !(len(shape) == 1 && shape[0] == 1) {
+		return 0, false
+	}
+
+	var (
+		values []float32
+		err    error
+	)
+
+	if values, err = constant.Float32Values(); err != nil || len(values) != 1 {
+		return 0, false
+	}
+
+	if math.IsNaN(float64(values[0])) {
+		return 0, false
+	}
+
+	return values[0], true
+}
+
+func (o *graphOptimizer) isScalarClose(valueIdx int, target float64) (ok bool) {
+	val, valid := o.scalarFloat32(valueIdx)
+	if !valid {
+		return false
+	}
+
+	return math.Abs(float64(val)-target) <= fusionConstTolerance
+}
+
+func (o *graphOptimizer) canEliminateIntermediate(valueIdx, expectedConsumers int, consumers, producerPos []int) (pos int, ok bool) {
+	if valueIdx < 0 || valueIdx >= len(o.plan.values) {
+		return -1, false
+	}
+
+	if o.isOutput[valueIdx] || o.plan.values[valueIdx].Input || o.aliases[valueIdx] != valueIdx {
+		return -1, false
+	}
+
+	if consumers[valueIdx] != expectedConsumers {
+		return -1, false
+	}
+
+	pos = producerPos[valueIdx]
+	if pos < 0 || o.eliminated[pos] {
+		return -1, false
+	}
+
+	return pos, true
+}
+
+func (o *graphOptimizer) intermediateDeclarationsSafe(valueIdx int, expectedType DataType, expectedInfo graph.ValueInfo) (ok bool) {
+	for _, decl := range o.plan.values[valueIdx].Declarations {
+		if decl.DataType != Invalid && decl.DataType != expectedType {
+			return false
+		}
+
+		if !decl.ShapeKnown {
+			continue
+		}
+
+		if !expectedInfo.ShapeKnown || len(decl.Dimensions) != len(expectedInfo.Dimensions) {
+			return false
+		}
+
+		for axis, dim := range decl.Dimensions {
+			if dim.Kind != graph.UnknownDimension && !sameStaticDim(dim, expectedInfo.Dimensions[axis]) {
+				return false
+			}
+		}
+	}
+
+	return true
+}
+
+func (o *graphOptimizer) fuseGelu() (err error) {
+	var (
+		consumers   []int
+		producerPos []int
+	)
+
+	if consumers, producerPos, _, err = o.buildStepGraphIndex(); err != nil {
+		return err
+	}
+
+	for finalPos := range o.plan.steps {
+		if err = o.ctx.Err(); err != nil {
+			return err
+		}
+
+		if o.eliminated[finalPos] {
+			continue
+		}
+
+		finalStep := o.plan.steps[finalPos]
+		if finalStep.Operator != "Mul" || len(finalStep.Inputs) != 2 || finalStep.Inputs[0] < 0 || finalStep.Inputs[1] < 0 || len(finalStep.Outputs) != 1 || finalStep.Outputs[0] < 0 {
+			continue
+		}
+
+		if finalStep.Inputs[0] == finalStep.Inputs[1] {
+			continue
+		}
+
+		o.tryFuseGelu(finalPos, consumers, producerPos)
+	}
+
+	return nil
+}
+
+func (o *graphOptimizer) tryFuseGelu(finalPos int, consumers, producerPos []int) (fused bool) {
+	finalStep := o.plan.steps[finalPos]
+	aIdx, bIdx := finalStep.Inputs[0], finalStep.Inputs[1]
+
+	// Pattern A: Mul(Mul(x, Add(Erf(Div(x, sqrt2)), 1)), 0.5) (commutative).
+	if o.isScalarClose(aIdx, 0.5) && o.matchGeluMulWithHalf(finalPos, bIdx, consumers, producerPos) {
+		return true
+	}
+
+	if o.isScalarClose(bIdx, 0.5) && o.matchGeluMulWithHalf(finalPos, aIdx, consumers, producerPos) {
+		return true
+	}
+
+	// Pattern B: Mul(Mul(x, 0.5), Add(Erf(Div(x, sqrt2)), 1)) (commutative).
+	if o.matchGeluAddAndHalfX(finalPos, aIdx, bIdx, consumers, producerPos) {
+		return true
+	}
+
+	if o.matchGeluAddAndHalfX(finalPos, bIdx, aIdx, consumers, producerPos) {
+		return true
+	}
+
+	// Pattern C: Mul(x, Mul(Add(Erf(Div(x, sqrt2)), 1), 0.5)) (commutative).
+	if o.matchGeluXAndHalfAdd(finalPos, aIdx, bIdx, consumers, producerPos) {
+		return true
+	}
+
+	return o.matchGeluXAndHalfAdd(finalPos, bIdx, aIdx, consumers, producerPos)
+}
+
+func (o *graphOptimizer) matchGeluMulWithHalf(finalPos, mulIdx int, consumers, producerPos []int) (fused bool) {
+	mulPos, ok := o.canEliminateIntermediate(mulIdx, 1, consumers, producerPos)
+	if !ok {
+		return false
+	}
+
+	mulStep := o.plan.steps[mulPos]
+	if mulStep.Operator != "Mul" || len(mulStep.Inputs) != 2 || mulStep.Inputs[0] < 0 || mulStep.Inputs[1] < 0 || mulStep.Inputs[0] == mulStep.Inputs[1] {
+		return false
+	}
+
+	if o.finishGeluFusion(finalPos, mulPos, mulIdx, mulStep.Inputs[0], mulStep.Inputs[1], consumers, producerPos) {
+		return true
+	}
+
+	return o.finishGeluFusion(finalPos, mulPos, mulIdx, mulStep.Inputs[1], mulStep.Inputs[0], consumers, producerPos)
+}
+
+func (o *graphOptimizer) matchGeluAddAndHalfX(finalPos, addIdx, halfXIdx int, consumers, producerPos []int) (fused bool) {
+	halfXPos, ok := o.canEliminateIntermediate(halfXIdx, 1, consumers, producerPos)
+	if !ok {
+		return false
+	}
+
+	halfXStep := o.plan.steps[halfXPos]
+	if halfXStep.Operator != "Mul" || len(halfXStep.Inputs) != 2 || halfXStep.Inputs[0] < 0 || halfXStep.Inputs[1] < 0 {
+		return false
+	}
+
+	var xIdx int
+	switch {
+	case o.isScalarClose(halfXStep.Inputs[0], 0.5):
+		xIdx = halfXStep.Inputs[1]
+	case o.isScalarClose(halfXStep.Inputs[1], 0.5):
+		xIdx = halfXStep.Inputs[0]
+	default:
+		return false
+	}
+
+	return o.finishGeluFusion(finalPos, halfXPos, halfXIdx, xIdx, addIdx, consumers, producerPos)
+}
+
+func (o *graphOptimizer) matchGeluXAndHalfAdd(finalPos, xIdx, halfAddIdx int, consumers, producerPos []int) (fused bool) {
+	halfAddPos, ok := o.canEliminateIntermediate(halfAddIdx, 1, consumers, producerPos)
+	if !ok {
+		return false
+	}
+
+	halfAddStep := o.plan.steps[halfAddPos]
+	if halfAddStep.Operator != "Mul" || len(halfAddStep.Inputs) != 2 || halfAddStep.Inputs[0] < 0 || halfAddStep.Inputs[1] < 0 {
+		return false
+	}
+
+	var addIdx int
+	switch {
+	case o.isScalarClose(halfAddStep.Inputs[0], 0.5):
+		addIdx = halfAddStep.Inputs[1]
+	case o.isScalarClose(halfAddStep.Inputs[1], 0.5):
+		addIdx = halfAddStep.Inputs[0]
+	default:
+		return false
+	}
+
+	return o.finishGeluFusion(finalPos, halfAddPos, halfAddIdx, xIdx, addIdx, consumers, producerPos)
+}
+
+func (o *graphOptimizer) finishGeluFusion(
+	finalPos int,
+	midMulPos int,
+	midMulIdx int,
+	xIdx int,
+	addIdx int,
+	consumers []int,
+	producerPos []int,
+) (fused bool) {
+	if xIdx < 0 || xIdx >= len(o.plan.values) || o.plan.values[xIdx].Info.DataType != Float32 {
+		return false
+	}
+
+	addPos, ok := o.canEliminateIntermediate(addIdx, 1, consumers, producerPos)
+	if !ok {
+		return false
+	}
+
+	addStep := o.plan.steps[addPos]
+	if addStep.Operator != "Add" || len(addStep.Inputs) != 2 || addStep.Inputs[0] < 0 || addStep.Inputs[1] < 0 {
+		return false
+	}
+
+	var erfIdx int
+	switch {
+	case o.isScalarClose(addStep.Inputs[0], 1.0):
+		erfIdx = addStep.Inputs[1]
+	case o.isScalarClose(addStep.Inputs[1], 1.0):
+		erfIdx = addStep.Inputs[0]
+	default:
+		return false
+	}
+
+	erfPos, ok := o.canEliminateIntermediate(erfIdx, 1, consumers, producerPos)
+	if !ok {
+		return false
+	}
+
+	erfStep := o.plan.steps[erfPos]
+	if erfStep.Operator != "Erf" || len(erfStep.Inputs) != 1 || erfStep.Inputs[0] < 0 {
+		return false
+	}
+
+	divIdx := erfStep.Inputs[0]
+	divPos, ok := o.canEliminateIntermediate(divIdx, 1, consumers, producerPos)
+	if !ok {
+		return false
+	}
+
+	divStep := o.plan.steps[divPos]
+	if divStep.Operator != "Div" || len(divStep.Inputs) != 2 || divStep.Inputs[0] != xIdx || !o.isScalarClose(divStep.Inputs[1], math.Sqrt2) {
+		return false
+	}
+
+	xInfo := o.plan.values[xIdx].Info
+	if !o.intermediateDeclarationsSafe(divIdx, Float32, xInfo) ||
+		!o.intermediateDeclarationsSafe(erfIdx, Float32, xInfo) ||
+		!o.intermediateDeclarationsSafe(addIdx, Float32, xInfo) ||
+		!o.intermediateDeclarationsSafe(midMulIdx, Float32, xInfo) {
+		return false
+	}
+
+	finalStep := o.plan.steps[finalPos]
+	o.eliminated[divPos] = true
+	o.eliminated[erfPos] = true
+	o.eliminated[addPos] = true
+	o.eliminated[midMulPos] = true
+	o.plan.steps[finalPos] = operators.Step{
+		Index:         finalStep.Index,
+		Name:          finalStep.Name,
+		Domain:        finalStep.Domain,
+		Operator:      "Gelu",
+		Opset:         finalStep.Opset,
+		SchemaVersion: finalStep.SchemaVersion,
+		Inputs:        []int{xIdx},
+		Outputs:       finalStep.Outputs,
+		Approximate:   "none",
+	}
+	return true
+}
+
+func (o *graphOptimizer) fuseLayerNorm() (err error) {
+	var (
+		consumers         []int
+		producerPos       []int
+		singleConsumerPos []int
+	)
+
+	if consumers, producerPos, singleConsumerPos, err = o.buildStepGraphIndex(); err != nil {
+		return err
+	}
+
+	for scalePos := range o.plan.steps {
+		if err = o.ctx.Err(); err != nil {
+			return err
+		}
+
+		if o.eliminated[scalePos] {
+			continue
+		}
+
+		scaleStep := o.plan.steps[scalePos]
+		if scaleStep.Operator != "Mul" || len(scaleStep.Inputs) != 2 || scaleStep.Inputs[0] < 0 || scaleStep.Inputs[1] < 0 || len(scaleStep.Outputs) != 1 || scaleStep.Outputs[0] < 0 {
+			continue
+		}
+
+		if scaleStep.Inputs[0] == scaleStep.Inputs[1] {
+			continue
+		}
+
+		if o.tryFuseLayerNormSlot(scalePos, scaleStep.Inputs[0], scaleStep.Inputs[1], consumers, producerPos, singleConsumerPos) {
+			continue
+		}
+
+		o.tryFuseLayerNormSlot(scalePos, scaleStep.Inputs[1], scaleStep.Inputs[0], consumers, producerPos, singleConsumerPos)
+	}
+
+	return nil
+}
+
+func (o *graphOptimizer) tryFuseLayerNormSlot(
+	scalePos int,
+	normIdx int,
+	scaleIdx int,
+	consumers []int,
+	producerPos []int,
+	singleConsumerPos []int,
+) (fused bool) {
+	normPos, ok := o.canEliminateIntermediate(normIdx, 1, consumers, producerPos)
+	if !ok {
+		return false
+	}
+
+	normStep := o.plan.steps[normPos]
+	if normStep.Operator != "Div" || len(normStep.Inputs) != 2 || normStep.Inputs[0] < 0 || normStep.Inputs[1] < 0 {
+		return false
+	}
+
+	diffIdx, stdIdx := normStep.Inputs[0], normStep.Inputs[1]
+	stdPos, ok := o.canEliminateIntermediate(stdIdx, 1, consumers, producerPos)
+	if !ok {
+		return false
+	}
+
+	stdStep := o.plan.steps[stdPos]
+	if stdStep.Operator != "Sqrt" || len(stdStep.Inputs) != 1 || stdStep.Inputs[0] < 0 {
+		return false
+	}
+
+	varEpsIdx := stdStep.Inputs[0]
+	varEpsPos, ok := o.canEliminateIntermediate(varEpsIdx, 1, consumers, producerPos)
+	if !ok {
+		return false
+	}
+
+	varEpsStep := o.plan.steps[varEpsPos]
+	if varEpsStep.Operator != "Add" || len(varEpsStep.Inputs) != 2 || varEpsStep.Inputs[0] < 0 || varEpsStep.Inputs[1] < 0 {
+		return false
+	}
+
+	varIdx, varPos, eps, foundVar := o.matchLayerNormVarEps(varEpsStep, consumers, producerPos)
+	if !foundVar {
+		return false
+	}
+
+	varStep := o.plan.steps[varPos]
+	if len(varStep.Inputs) < 1 || varStep.Inputs[0] < 0 {
+		return false
+	}
+
+	sqIdx := varStep.Inputs[0]
+	sqPos, ok := o.canEliminateIntermediate(sqIdx, 1, consumers, producerPos)
+	if !ok {
+		return false
+	}
+
+	sqStep := o.plan.steps[sqPos]
+	var expectedDiffConsumers int
+	switch sqStep.Operator {
+	case "Pow":
+		if len(sqStep.Inputs) != 2 || sqStep.Inputs[0] != diffIdx || !o.isScalarClose(sqStep.Inputs[1], 2.0) {
+			return false
+		}
+
+		expectedDiffConsumers = 2
+	case "Mul":
+		if len(sqStep.Inputs) != 2 || sqStep.Inputs[0] != diffIdx || sqStep.Inputs[1] != diffIdx {
+			return false
+		}
+
+		expectedDiffConsumers = 3
+	default:
+		return false
+	}
+
+	diffPos, ok := o.canEliminateIntermediate(diffIdx, expectedDiffConsumers, consumers, producerPos)
+	if !ok {
+		return false
+	}
+
+	diffStep := o.plan.steps[diffPos]
+	if diffStep.Operator != "Sub" || len(diffStep.Inputs) != 2 || diffStep.Inputs[0] < 0 || diffStep.Inputs[1] < 0 {
+		return false
+	}
+
+	xIdx, meanIdx := diffStep.Inputs[0], diffStep.Inputs[1]
+	meanPos, ok := o.canEliminateIntermediate(meanIdx, 1, consumers, producerPos)
+	if !ok {
+		return false
+	}
+
+	meanStep := o.plan.steps[meanPos]
+	if meanStep.Operator != "ReduceMean" || len(meanStep.Inputs) < 1 || meanStep.Inputs[0] != xIdx {
+		return false
+	}
+
+	if xIdx < 0 || xIdx >= len(o.plan.values) {
+		return false
+	}
+
+	xInfo := o.plan.values[xIdx].Info
+	if xInfo.DataType != Float32 || !xInfo.ShapeKnown || len(xInfo.Dimensions) < 1 {
+		return false
+	}
+
+	rank := len(xInfo.Dimensions)
+	if !o.isLastAxisReduceMean(meanStep, rank) || !o.isLastAxisReduceMean(varStep, rank) {
+		return false
+	}
+
+	widthDim := xInfo.Dimensions[rank-1]
+	if !o.isLayerNormParam(scaleIdx, widthDim) {
+		return false
+	}
+
+	if scaleIdx == meanIdx || scaleIdx == diffIdx || scaleIdx == sqIdx || scaleIdx == varIdx || scaleIdx == varEpsIdx || scaleIdx == stdIdx || scaleIdx == normIdx {
+		return false
+	}
+
+	reducedInfo := xInfo
+	reducedInfo.Dimensions = slices.Clone(xInfo.Dimensions)
+	reducedInfo.Dimensions[rank-1] = graph.Dimension{Kind: graph.FixedDimension, Value: 1}
+	if !o.intermediateDeclarationsSafe(meanIdx, Float32, reducedInfo) ||
+		!o.intermediateDeclarationsSafe(varIdx, Float32, reducedInfo) ||
+		!o.intermediateDeclarationsSafe(varEpsIdx, Float32, reducedInfo) ||
+		!o.intermediateDeclarationsSafe(stdIdx, Float32, reducedInfo) ||
+		!o.intermediateDeclarationsSafe(diffIdx, Float32, xInfo) ||
+		!o.intermediateDeclarationsSafe(sqIdx, Float32, xInfo) ||
+		!o.intermediateDeclarationsSafe(normIdx, Float32, xInfo) {
+		return false
+	}
+
+	scaleStep := o.plan.steps[scalePos]
+	scaledIdx := scaleStep.Outputs[0]
+	anchorPos := scalePos
+	anchorStep := scaleStep
+	lnInputs := []int{xIdx, scaleIdx}
+	eliminateScale := false
+
+	if !o.isOutput[scaledIdx] && !o.plan.values[scaledIdx].Input && o.aliases[scaledIdx] == scaledIdx && consumers[scaledIdx] == 1 && o.intermediateDeclarationsSafe(scaledIdx, Float32, xInfo) {
+		addPos := singleConsumerPos[scaledIdx]
+		if addPos >= 0 && !o.eliminated[addPos] {
+			addStep := o.plan.steps[addPos]
+			if addStep.Operator == "Add" && len(addStep.Inputs) == 2 && len(addStep.Outputs) == 1 && addStep.Outputs[0] >= 0 && addStep.Inputs[0] != addStep.Inputs[1] {
+				biasIdx := addStep.Inputs[0]
+				if biasIdx == scaledIdx {
+					biasIdx = addStep.Inputs[1]
+				}
+
+				if o.isLayerNormParam(biasIdx, widthDim) &&
+					biasIdx != meanIdx && biasIdx != diffIdx && biasIdx != sqIdx &&
+					biasIdx != varIdx && biasIdx != varEpsIdx && biasIdx != stdIdx && biasIdx != normIdx {
+					anchorPos = addPos
+					anchorStep = addStep
+					lnInputs = append(lnInputs, biasIdx)
+					eliminateScale = true
+				}
+			}
+		}
+	}
+
+	o.eliminated[meanPos] = true
+	o.eliminated[diffPos] = true
+	o.eliminated[sqPos] = true
+	o.eliminated[varPos] = true
+	o.eliminated[varEpsPos] = true
+	o.eliminated[stdPos] = true
+	o.eliminated[normPos] = true
+	if eliminateScale {
+		o.eliminated[scalePos] = true
+	}
+
+	o.plan.steps[anchorPos] = operators.Step{
+		Index:         anchorStep.Index,
+		Name:          anchorStep.Name,
+		Domain:        anchorStep.Domain,
+		Operator:      "LayerNormalization",
+		Opset:         anchorStep.Opset,
+		SchemaVersion: 17,
+		Inputs:        lnInputs,
+		Outputs:       anchorStep.Outputs,
+		Axis:          -1,
+		Epsilon:       eps,
+	}
+	return true
+}
+
+func (o *graphOptimizer) matchLayerNormVarEps(varEpsStep operators.Step, consumers, producerPos []int) (varIdx, varPos int, eps float32, ok bool) {
+	aIdx, bIdx := varEpsStep.Inputs[0], varEpsStep.Inputs[1]
+	if val, valid := o.scalarFloat32(bIdx); valid && val > 0 && !math.IsInf(float64(val), 0) {
+		if pos, canElim := o.canEliminateIntermediate(aIdx, 1, consumers, producerPos); canElim && o.plan.steps[pos].Operator == "ReduceMean" {
+			return aIdx, pos, val, true
+		}
+	}
+
+	if val, valid := o.scalarFloat32(aIdx); valid && val > 0 && !math.IsInf(float64(val), 0) {
+		if pos, canElim := o.canEliminateIntermediate(bIdx, 1, consumers, producerPos); canElim && o.plan.steps[pos].Operator == "ReduceMean" {
+			return bIdx, pos, val, true
+		}
+	}
+
+	return -1, -1, 0, false
+}
+
+func (o *graphOptimizer) isLastAxisReduceMean(step operators.Step, rank int) (ok bool) {
+	if step.Operator != "ReduceMean" || !step.KeepDims || rank < 1 {
+		return false
+	}
+
+	var axes []int64
+	if step.SchemaVersion == 18 {
+		if len(step.Inputs) > 1 && step.Inputs[1] >= 0 {
+			axesConst := o.constants[step.Inputs[1]]
+			if axesConst == nil || axesConst.DataType() != Int64 || axesConst.Rank() != 1 {
+				return false
+			}
+
+			var err error
+			if axes, err = axesConst.Int64Values(); err != nil {
+				return false
+			}
+		} else if rank == 1 && !step.NoopWithEmptyAxes {
+			return true
+		}
+	} else {
+		axes = step.Axes
+	}
+
+	return len(axes) == 1 && (axes[0] == -1 || axes[0] == int64(rank-1))
+}
+
+func (o *graphOptimizer) isLayerNormParam(valueIdx int, widthDim graph.Dimension) (ok bool) {
+	if valueIdx < 0 || valueIdx >= len(o.plan.values) {
+		return false
+	}
+
+	info := o.plan.values[valueIdx].Info
+	if info.DataType != Float32 || !info.ShapeKnown || len(info.Dimensions) != 1 {
+		return false
+	}
+
+	return sameStaticDim(info.Dimensions[0], widthDim)
 }
 
 func (o *graphOptimizer) fuseMatMulAdd() (err error) {

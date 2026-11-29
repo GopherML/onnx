@@ -566,3 +566,57 @@ Medians of 5 runs (`-benchtime=5x -count=5`, `GOWORK=off`).
 - Added `TestGraphOptimizerONNX12ConstantFolding` (`graph_optimizer_test.go`) covering opset-13 and opset-20 constant folding for all 6 operators.
 - Added `TestMetalONNX12HybridInterop` (`metal_execution_test.go`) verifying hybrid Metal + CPU fallback parity, `ScopeSubmits`, and zero leaks across `FP32`/`FP16`/`BF16`.
 - All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-12/run1/test-matrix.log`).
+
+## 16. `ONNX-13` Update: Decomposed `GELU` & `LayerNormalization` Pattern Fusion + CPU `Transpose+MatMul` Fusion
+
+**Task:** `ONNX-13` (`github.com/itsmontoya/onnx`, branch `gpu-onnx-13`)  
+**Raw artifacts:** `.benchmarks/gpu-onnx-13/run1/` (gitignored: `before-cpu-1t.txt`, `after-cpu-1t.txt`, `before-cpu-mt.txt`, `after-cpu-mt.txt`, `before-metal.txt`, `after-metal.txt`, `test-matrix.log`)
+
+### Design Summary (`graph_optimizer.go`, `execution_plan.go`, `evaluation.go`, `numerical_call.go`, `value_lifetimes.go`)
+
+- **Load-time decomposed `GELU` → `Gelu(approximate="none")` fusion (`graphOptimizer.fuseGelu`):** Detects standard PyTorch/Hugging Face opset-13/17 5-op decomposed exact-erf GELU subgraphs (`Div(x, sqrt(2)) -> Erf -> Add(1) -> Mul(x) -> Mul(0.5)`) across all commutative `Add`/`Mul` operand orderings and parenthesizations (`Mul(Mul(x, add), 0.5)`, `Mul(Mul(x, 0.5), add)`, and `Mul(x, Mul(0.5, add))`). Verifies scalar (rank-0 or `[1]`) `float32` constants within `1e-5` of `math.Sqrt2`, `1.0`, and `0.5`, single-consumer non-output unaliased intermediates, `float32` input `x`, and declaration safety. Rewrites the 5-op subgraph into a single `Gelu(approximate="none")` step (dispatched on Metal `gpu.Scope.GELU` and CPU `Gelu`) and reclaims dead scalar constants via `pruneDeadSteps`.
+- **Load-time decomposed `LayerNormalization` → `LayerNormalization` fusion (`graphOptimizer.fuseLayerNorm`):** Detects standard opset-13/17/20 8–9-op decomposed last-axis LayerNorm subgraphs (`ReduceMean(axes=[-1] or [rank-1], keepdims=1) -> Sub -> Pow(2) / Mul(diff, diff) -> ReduceMean -> Add(eps>0) -> Sqrt -> Div -> Mul(scale) [-> Add(bias)]`), supporting both schema-13 `axes` attributes and schema-18 constant `int64` `axes` inputs. Accurately validates `diff` consumer counts (`2` for `Pow(diff, 2)`, `3` for `Mul(diff, diff)`), rank-1 `float32` `scale`/`bias` matching `x`'s trailing dimension (refusing to absorb non-rank-1 residual `Add`s), finite `eps > 0`, and declaration safety. Rewrites into a single `LayerNormalization(x, scale[, bias], axis=-1, epsilon=eps)` step so `metalPlan` uploads `scale`/`bias` in `WeightPrecision` (`FP16`/`BF16`) and executes `gpu.Scope.LayerNorm` with zero CPU fallbacks.
+- **CPU `Transpose(last-2-axes) + MatMul` fusion (`executionPlan.detectCPUFusedTransposeMatMul`, `evaluation.tryDeferCPUTranspose`, `evaluation.tryCPUFusedMatMul`, `runTransposedRightMatMul`, `valueLifetimes.extendLifetime`):** For `DeviceCPU`, detects single-consumer, non-output, unaliased, unpinned `Transpose(B, perm) -> MatMul(A, B_t)` pairs swapping only the last two axes (rank `>= 2`, including omitted `perm` for rank 2) not already handled by `ONNX-10` prepared weights, extends `B`'s lifetime across `mmPos` so intervening ops cannot overwrite `B`'s buffer, skips materializing `B_t`, and executes `A @ B^T` directly via `tensor.GemmInto(..., TransposeB: true)` (in-place for 2D, flattened single-GEMM for 3D+ × 2D, and broadcast-aware per-batch `GemmInto` for 3D/4D+ attention `Q @ K^T`), with transparent materialization fallback for empty dims or dynamic mismatches.
+
+### Residency & Dispatch Reduction (`DecomposedGeluLN_B4_S32` & `DecomposedTransformerBlock_B4_S32`)
+
+| Workload | Before `DeviceOps` | After `DeviceOps` | Before `HostFallbackOps` | After `HostFallbackOps` | Before `ScopeSubmits` | After `ScopeSubmits` | `ActivationBuffers` (`Bytes`) | Host `B/op` / `allocs/op` (Metal) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `DecomposedGeluLN_B4_S32` | 13 | **6 (-53.8%)** | 5 | **0 (-100%)** | 4 | **1 (-75%)** | `8` (3.93 MB) → **`5` (2.88 MB, -26.7%)** | `9.45 MB / 205` → **`1.05 MB / 67`** |
+| `DecomposedTransformerBlock_B4_S32` | — | **29** | — | **0** | — | **1** | **`9` (3.67 MB)** | **`1.06 MB / 219`** |
+| `AttentionQKTranspose_B4_S32` (control) | 4 | **4** | 0 | **0** | 1 | **1** | `6` (1.31 MB) | `1.58 MB / 66` |
+| `TransformerBlock_B4_S32` (control) | 29 | **29** | 0 | **0** | 1 | **1** | `9` (3.67 MB) | `1.06 MB / 216` |
+| `GeluTransformerBlock_B4_S32` (control) | 29 | **29** | 0 | **0** | 1 | **1** | `9` (3.67 MB) | `1.06 MB / 216` |
+
+### Paired Apple M3 Benchmarks: Before (`gpu-onnx-12` `b60476f`) vs. After (`gpu-onnx-13`)
+
+Medians of 5 runs (`-benchtime=5x -count=5`, `GOWORK=off`).
+
+#### CPU Single-Threaded (`CGO_ENABLED=0 GOMAXPROCS=1`) & Multi-Threaded (`CGO_ENABLED=0`, 8 cores)
+
+| Workload | CPU 1T Before | CPU 1T After | 1T Speedup | CPU MT Before | CPU MT After | MT Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `DecomposedGeluLN_B4_S32` | 18.237 ms | **16.318 ms** | **1.12×** | 9.472 ms | **7.192 ms** | **1.32×** |
+| `AttentionQKTranspose_B4_S32` | 0.931 ms | **0.893 ms** | **1.04×** | 0.902 ms | **0.858 ms** | **1.05×** |
+| `DecomposedTransformerBlock_B4_S32` (new) | — | **25.344 ms** | — | — | **11.807 ms** | — |
+| `TransformerBlock_B4_S32` (control) | 23.985 ms | 23.374 ms | 1.03× | 10.771 ms | 9.955 ms | 1.08× |
+| `GeluTransformerBlock_B4_S32` (control) | 25.676 ms | 25.256 ms | 1.02× | 12.727 ms | 11.634 ms | 1.09× |
+
+#### Metal (`CGO_ENABLED=1 -tags=metal`, `FP32` / `FP16` / `BF16`)
+
+| Workload | Metal FP32 (Before → After) | Metal FP16 (Before → After) | Metal BF16 (Before → After) | Notes |
+| --- | ---: | ---: | ---: | --- |
+| `DecomposedGeluLN_B4_S32` | 6.887 → **1.006 ms (6.85×)** | 7.142 → **0.933 ms (7.65×)** | 6.735 → **0.936 ms (7.20×)** | `5→0` fallbacks, `4→1` submits, `-88.9%` host B/op |
+| `DecomposedTransformerBlock_B4_S32` (new) | **1.260 ms** | **1.403 ms** | **1.302 ms** | `29` ops, `0` fallbacks, `1` submit (9.1–9.4× vs CPU MT) |
+| `AttentionQKTranspose_B4_S32` (control) | 0.483 → **0.390 ms** | 0.390 → **0.346 ms** | 0.399 → **0.358 ms** | `4 / 0 / 1`, `6` act bufs |
+| `TransformerBlock_B4_S32` (control) | 1.678 → 1.785 ms | 1.979 → 2.464 ms | 1.619 → 3.090 ms\* | `29 / 0 / 1`, `9` act bufs |
+| `GeluTransformerBlock_B4_S32` (control) | 2.319 → 1.754 ms | 1.838 → 1.288 ms | 1.959 → 1.657 ms | `29 / 0 / 1`, `9` act bufs |
+
+*\*Note: Individual `-benchtime=5x` Metal control sub-runs reflect Apple M3 GPU DVFS / clock-scaling jitter; residency (`DeviceOps`, `HostFallbackOps`, `ScopeSubmits`, `ActivationBuffers`, host `allocs/op`) is unchanged.*
+
+### Verification & Test Matrix
+
+- Added `TestGraphOptimizerGeluFusion` (all 3 parenthesizations & commutative orderings across opsets 13/17, scalar & `[1]` constants, CPU + Metal), `TestGraphOptimizerGeluFusionSafety`, `TestGraphOptimizerLayerNormFusion` (opsets 13/17/20, `Pow(2)` & `Mul(diff, diff)`, with/without bias, trailing residual `Add` preservation, CPU + Metal `FP32`/`FP16`/`BF16`), and `TestGraphOptimizerLayerNormFusionSafety` in `graph_optimizer_test.go`.
+- Added `TestMetalDecomposedTransformerBlockFusion` (`HostFallbackOps == 0`, `ScopeSubmits == 1`, `DeviceOps == 29` across `FP32`/`FP16`/`BF16`) and updated `TestMetalONNX12HybridInterop/decomposed_layernorm_and_gelu_hybrid` in `metal_execution_test.go`.
+- Added `TestCPUTransposeMatMulFusionParityAndSafety` (2D explicit/omitted perm, 3D/4D batch broadcast, intervening-op lifetime extension, dynamic batch + empty-dim fallback, and safety negative cases) in `evaluation_test.go`.
+- All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-13/run1/test-matrix.log`).

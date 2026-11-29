@@ -302,3 +302,261 @@ func TestEvaluationRetainedConstantsNeverBecomeDestinations(t *testing.T) {
 		})
 	}
 }
+
+func TestCPUTransposeMatMulFusionParityAndSafety(t *testing.T) {
+	t.Run("2d_explicit_and_omitted_perm", func(t *testing.T) {
+		for _, omitPerm := range []bool{false, true} {
+			name := "explicit_perm"
+			if omitPerm {
+				name = "omitted_perm"
+			}
+
+			t.Run(name, func(t *testing.T) {
+				trNode := &onnxpb.NodeProto{
+					Name:   proto.String("tr"),
+					OpType: proto.String("Transpose"),
+					Input:  []string{"b"},
+					Output: []string{"bt"},
+				}
+				if !omitPerm {
+					trNode.Attribute = []*onnxpb.AttributeProto{
+						{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1, 0}},
+					}
+				}
+
+				wire := &onnxpb.ModelProto{
+					IrVersion:   proto.Int64(8),
+					OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+					Graph: &onnxpb.GraphProto{
+						Name: proto.String("cpu_tr_mm_2d"),
+						Input: []*onnxpb.ValueInfoProto{
+							makeFixedFloatValueInfo("a", []int64{5, 16}),
+							makeFixedFloatValueInfo("b", []int64{12, 16}),
+						},
+						Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{5, 12})},
+						Node: []*onnxpb.NodeProto{
+							trNode,
+							{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"a", "bt"}, Output: []string{"y"}},
+						},
+					},
+				}
+
+				data := modelBytes(t, wire)
+				model := loadedModel(t, data, Options{})
+				if len(model.plan.cpuFusedTranspose) != 1 || len(model.plan.cpuFusedMatMul) != 1 {
+					t.Fatalf("expected 1 CPU fused Transpose+MatMul, got tr=%d mm=%d", len(model.plan.cpuFusedTranspose), len(model.plan.cpuFusedMatMul))
+				}
+
+				unoptModel := loadUnoptimizedModel(t, data, Options{})
+				unoptModel.plan.cpuFusedTranspose = nil
+				unoptModel.plan.cpuFusedMatMul = nil
+
+				inputs := map[string]*Tensor{
+					"a": floatTensor(t, []int64{5, 16}, deterministicFloats(5*16, 9401)),
+					"b": floatTensor(t, []int64{12, 16}, deterministicFloats(12*16, 9402)),
+				}
+
+				want, err := modelSession(t, unoptModel).Run(context.Background(), inputs, RunOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				got, err := modelSession(t, model).Run(context.Background(), inputs, RunOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				compareOutputsAgainstCPU(t, want, got, 1e-5, 1e-5)
+			})
+		}
+	})
+
+	t.Run("3d_and_4d_with_broadcast_and_intervening_op", func(t *testing.T) {
+		type testcase struct {
+			name   string
+			aShape []int64
+			bShape []int64
+			yShape []int64
+			perm   []int64
+		}
+
+		tests := []testcase{
+			{name: "3d_batched", aShape: []int64{2, 4, 8}, bShape: []int64{2, 6, 8}, yShape: []int64{2, 4, 6}, perm: []int64{0, 2, 1}},
+			{name: "3d_with_2d_right", aShape: []int64{2, 4, 8}, bShape: []int64{6, 8}, yShape: []int64{2, 4, 6}, perm: []int64{1, 0}},
+			{name: "4d_attention_broadcast", aShape: []int64{2, 3, 5, 8}, bShape: []int64{1, 3, 7, 8}, yShape: []int64{2, 3, 5, 7}, perm: []int64{0, 1, 3, 2}},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				// Produce b_act via Relu(b) and put an intervening Relu(a) between
+				// Transpose(b_act) and MatMul(a_act, bt) to verify extendLifetime.
+				wire := &onnxpb.ModelProto{
+					IrVersion:   proto.Int64(8),
+					OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+					Graph: &onnxpb.GraphProto{
+						Name: proto.String("cpu_tr_mm_" + tt.name),
+						Input: []*onnxpb.ValueInfoProto{
+							makeFixedFloatValueInfo("a", tt.aShape),
+							makeFixedFloatValueInfo("b", tt.bShape),
+						},
+						Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", tt.yShape)},
+						Node: []*onnxpb.NodeProto{
+							{Name: proto.String("b_relu"), OpType: proto.String("Relu"), Input: []string{"b"}, Output: []string{"b_act"}},
+							{
+								Name: proto.String("tr"), OpType: proto.String("Transpose"), Input: []string{"b_act"}, Output: []string{"bt"},
+								Attribute: []*onnxpb.AttributeProto{{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: tt.perm}},
+							},
+							{Name: proto.String("a_relu"), OpType: proto.String("Relu"), Input: []string{"a"}, Output: []string{"a_act"}},
+							{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"a_act", "bt"}, Output: []string{"y"}},
+						},
+					},
+				}
+
+				data := modelBytes(t, wire)
+				model := loadedModel(t, data, Options{})
+				if len(model.plan.cpuFusedTranspose) != 1 {
+					t.Fatalf("expected 1 CPU fused Transpose+MatMul, got %d", len(model.plan.cpuFusedTranspose))
+				}
+
+				unoptModel := loadUnoptimizedModel(t, data, Options{})
+				unoptModel.plan.cpuFusedTranspose = nil
+				unoptModel.plan.cpuFusedMatMul = nil
+
+				aElems, bElems := int64(1), int64(1)
+				for _, d := range tt.aShape {
+					aElems *= d
+				}
+
+				for _, d := range tt.bShape {
+					bElems *= d
+				}
+
+				inputs := map[string]*Tensor{
+					"a": floatTensor(t, tt.aShape, deterministicFloats(int(aElems), 9501)),
+					"b": floatTensor(t, tt.bShape, deterministicFloats(int(bElems), 9502)),
+				}
+
+				want, err := modelSession(t, unoptModel).Run(context.Background(), inputs, RunOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				got, err := modelSession(t, model).Run(context.Background(), inputs, RunOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				compareOutputsAgainstCPU(t, want, got, 1e-5, 1e-5)
+			})
+		}
+	})
+
+	t.Run("dynamic_batch_including_empty_dim_fallback", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("cpu_tr_mm_dynamic"),
+				Input: []*onnxpb.ValueInfoProto{
+					makeDynamicFloatValueInfo("a", "batch", 8),
+					makeFixedFloatValueInfo("b", []int64{6, 8}),
+				},
+				Output: []*onnxpb.ValueInfoProto{makeDynamicFloatValueInfo("y", "batch", 6)},
+				Node: []*onnxpb.NodeProto{
+					{
+						Name: proto.String("tr"), OpType: proto.String("Transpose"), Input: []string{"b"}, Output: []string{"bt"},
+						Attribute: []*onnxpb.AttributeProto{{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1, 0}}},
+					},
+					{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"a", "bt"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		model := loadedModel(t, data, Options{})
+		unoptModel := loadUnoptimizedModel(t, data, Options{})
+		unoptModel.plan.cpuFusedTranspose = nil
+		unoptModel.plan.cpuFusedMatMul = nil
+
+		sess := modelSession(t, model)
+		unoptSess := modelSession(t, unoptModel)
+		bTensor := floatTensor(t, []int64{6, 8}, deterministicFloats(48, 9601))
+
+		for _, batch := range []int64{1, 4, 0} {
+			aTensor := floatTensor(t, []int64{batch, 8}, deterministicFloats(int(batch*8), 9602))
+			inputs := map[string]*Tensor{"a": aTensor, "b": bTensor}
+			want, err := unoptSess.Run(context.Background(), inputs, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := sess.Run(context.Background(), inputs, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			compareOutputsAgainstCPU(t, want, got, 1e-5, 1e-5)
+		}
+	})
+
+	t.Run("safety_negative_cases", func(t *testing.T) {
+		multiConsumer := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("cpu_tr_multi"),
+				Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("a", []int64{4, 8}), makeFixedFloatValueInfo("b", []int64{6, 8})},
+				Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{4, 6}), makeFixedFloatValueInfo("z", []int64{8, 6})},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("tr"), OpType: proto.String("Transpose"), Input: []string{"b"}, Output: []string{"bt"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1, 0}}}},
+					{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"a", "bt"}, Output: []string{"y"}},
+					{Name: proto.String("r"), OpType: proto.String("Relu"), Input: []string{"bt"}, Output: []string{"z"}},
+				},
+			},
+		}
+
+		graphOutput := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("cpu_tr_out"),
+				Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("a", []int64{4, 8}), makeFixedFloatValueInfo("b", []int64{6, 8})},
+				Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{4, 6}), makeFixedFloatValueInfo("bt", []int64{8, 6})},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("tr"), OpType: proto.String("Transpose"), Input: []string{"b"}, Output: []string{"bt"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1, 0}}}},
+					{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"a", "bt"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		nonLastTwo := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("cpu_tr_perm"),
+				Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("a", []int64{2, 3, 4, 8}), makeFixedFloatValueInfo("b", []int64{2, 6, 3, 8})},
+				Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{2, 3, 4, 6})},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("tr"), OpType: proto.String("Transpose"), Input: []string{"b"}, Output: []string{"bt"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{0, 2, 3, 1}}}},
+					{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"a", "bt"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		for _, tc := range []struct {
+			name string
+			wire *onnxpb.ModelProto
+		}{
+			{"multi_consumer", multiConsumer},
+			{"graph_output", graphOutput},
+			{"non_last_two_axes", nonLastTwo},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				model := loadedModel(t, modelBytes(t, tc.wire), Options{})
+				if len(model.plan.cpuFusedTranspose) != 0 || len(model.plan.cpuFusedMatMul) != 0 {
+					t.Fatalf("unexpected CPU Transpose+MatMul fusion in %s", tc.name)
+				}
+			})
+		}
+	})
+}
