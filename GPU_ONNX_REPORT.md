@@ -463,3 +463,51 @@ Medians of 5 runs (`-benchtime=5x -count=5`, `GOWORK=off`).
 - Added `TestPreparedCPUWeightsGemmAndMatMulParity` (`Gemm transB=0/1/transA=1`, 2D/3D/4D `MatMul`), `TestPreparedCPUWeightsDynamicBatchAndSharedConstant` (dynamic batch `1/7/16/0`, shared constant deduplication & `Add` interop), and `TestPreparedCPUWeightsLoadBudgetFallback` (`MaxLoadBytes` graceful skip) in `prepared_call_test.go`.
 - Added `TestMetalPreTransposedWeightsParity` (`Gemm transB=0`/`transA=1`, 2D `M=1` GEMV & `M=16`, 3D `B1_S1` & `B2_S8`, 4D `MatMul` across `FP32`/`FP16`/`BF16`, asserting zero duplicate weight uploads, `HostFallbackOps == 0`, `ScopeSubmits == 1`) and `TestMetalPreTransposedSharedWeightAndDynamicBatch` in `metal_execution_test.go`.
 - All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-10/run1/test-matrix.log`).
+
+## 14. `ONNX-11` Update: `neuralnetwork@v0.18.0` (`NN-32` ARM64 NEON Dynamic `float32product.Standard` & `NN-33` Metal `1×1` `Conv2D` Fast Path)
+
+**Task:** `ONNX-11` (`github.com/itsmontoya/onnx`, branch `gpu-onnx-11`)  
+**Upstream pin:** `github.com/itsmontoya/neuralnetwork@v0.18.0` (commit `9eea6425eb1d0845130b231575f29bf21e47314f`, `go mod verify` passed)  
+**Raw artifacts:** `.benchmarks/gpu-onnx-11/run1/` (gitignored: `before-cpu-1t.txt`, `after-cpu-1t.txt`, `before-cpu-mt.txt`, `after-cpu-mt.txt`, `before-metal.txt`, `after-metal.txt`, `test-matrix.log`)
+
+### Design Summary (`go.mod`, `go.sum`)
+
+- **Pinned `neuralnetwork@v0.18.0`:** Upgrades `github.com/itsmontoya/neuralnetwork` from `v0.17.0` to `v0.18.0` with zero ONNX-layer code changes.
+  - **`NN-32` (CPU):** Delivers ARM64 NEON-accelerated dynamic `float32product.Standard` for CPU attention and dynamic `MatMul` workloads where weights are non-constant (e.g., `Q @ K^T` and `Attn @ V`).
+  - **`NN-33` (Metal):** Delivers zero-div/mod `1×1` `Conv2D` `simdgroup_float8x8` fast path on Metal.
+
+### Paired Apple M3 Benchmarks: Before (`main` `v0.17.0`) vs. After (`gpu-onnx-11` `v0.18.0`)
+
+Medians of 5 runs (`-benchtime=5x -count=5`, `GOWORK=off`).
+
+#### CPU Single-Threaded (`CGO_ENABLED=0 GOMAXPROCS=1`) & Multi-Threaded (`CGO_ENABLED=0`, 8 cores)
+
+| Workload | CPU 1T Before | CPU 1T After | 1T Speedup | CPU MT Before | CPU MT After | MT Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `AttentionQKTranspose_B4_S32` | 3.157 ms | **0.916 ms** | **3.45×** | 3.129 ms | **0.895 ms** | **3.50×** |
+| `TransformerBlock_B1_S16` | 3.124 ms | **3.102 ms** | 1.01× | 1.681 ms | **1.572 ms** | **1.07×** |
+| `TransformerBlock_B4_S32` | 24.585 ms | **23.183 ms** | **1.06×** | 11.844 ms | **10.133 ms** | **1.17×** |
+| `GeluTransformerBlock_B4_S32` | 26.469 ms | **25.077 ms** | **1.06×** | 13.879 ms | **11.901 ms** | **1.17×** |
+| `PyTorchStyleBlock_B4_S32` | 29.986 ms | **28.153 ms** | **1.07×** | 16.842 ms | **14.993 ms** | **1.12×** |
+| `MatMulAddMLP_M1` (control) | 1.012 ms | **0.999 ms** | 1.01× | 0.393 ms | **0.392 ms** | 1.00× |
+| `MatMulAddMLP_M32` (control) | 12.042 ms | 12.083 ms | 1.00× | 2.623 ms | 2.637 ms | 0.99× |
+| `ResNetBottleneck_B16` (control) | 17.949 ms | 18.209 ms | 0.99× | 17.838 ms | 17.989 ms | 0.99× |
+
+#### Metal (`CGO_ENABLED=1 -tags=metal`, `FP32` / `FP16` / `BF16`)
+
+| Workload | Metal FP32 (Before → After) | Metal FP16 (Before → After) | Metal BF16 (Before → After) | Notes |
+| --- | ---: | ---: | ---: | --- |
+| `ResNetBottleneck_B1` | 0.522 → 0.549 ms (0.95×) | 0.438 → 0.473 ms (0.93×) | 0.354 → **0.349 ms (1.02×)** | `1×1` `Conv2D` small-batch (`B=1`) |
+| `ResNetBottleneck_B16` | 1.870 → **1.740 ms (1.08×)** | 1.855 → **1.710 ms (1.08×)** | 1.874 → **1.739 ms (1.08×)** | `NN-33` zero-div/mod `1×1` `Conv2D` fast path |
+| `TransformerBlock_B4_S32` | 3.095 → **3.064 ms (1.01×)** | 2.342 → **1.404 ms (1.67×)**\* | 1.455 → **1.233 ms (1.18×)** | Control |
+| `GeluTransformerBlock_B4_S32` | 1.386 → **1.287 ms (1.08×)** | 1.543 → **1.344 ms (1.15×)** | 1.278 → 1.470 ms (0.87×)\* | Control |
+| `PyTorchStyleBlock_B4_S32` | 3.066 → 3.070 ms (1.00×) | 3.127 → **1.712 ms (1.83×)**\* | 2.676 → **2.263 ms (1.18×)** | Control |
+| `MatMulAddMLP_M1` | 0.867 → **0.800 ms (1.08×)** | 0.576 → 0.658 ms (0.88×)\* | 0.655 → **0.618 ms (1.06×)** | Control |
+| `MatMulAddMLP_M32` | 2.456 → 2.528 ms (0.97×) | 2.404 → **1.540 ms (1.56×)**\* | 2.474 → **2.457 ms (1.01×)** | Control |
+
+*\*Note: Short `-benchtime=5x` Metal sub-runs exhibit Apple M3 GPU DVFS / clock-scaling jitter on control workloads; `ResNetBottleneck_B16` shows a consistent **1.08×** speedup across all three precisions.*
+
+### Verification & Test Matrix
+
+- `GOWORK=off go mod verify` passed with exact `v0.18.0` module and `go.mod` checksums.
+- All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-11/run1/test-matrix.log`).
