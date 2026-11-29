@@ -261,10 +261,11 @@ func (m *metalEvaluation) tryMatMul(e *evaluation, step operators.Step) (handled
 	}
 
 	var (
-		left    *gpu.Tensor
-		right   *gpu.Tensor
-		dst     *gpu.Tensor
-		dstRoot *gpu.Tensor
+		left          *gpu.Tensor
+		right         *gpu.Tensor
+		dst           *gpu.Tensor
+		dstRoot       *gpu.Tensor
+		preTransposed bool
 	)
 
 	if left, err = m.ensureDeviceInput(e, leftIdx); err != nil {
@@ -273,6 +274,13 @@ func (m *metalEvaluation) tryMatMul(e *evaluation, step operators.Step) (handled
 
 	if isDeferred {
 		right = deferred.srcTensor
+	} else if len(rightShape) == 2 {
+		if weightT, ok := m.plan.transposedWeights[rightIdx]; ok {
+			right = weightT
+			preTransposed = true
+		} else if right, err = m.ensureDeviceInput(e, rightIdx); err != nil {
+			return true, err
+		}
 	} else {
 		if right, err = m.ensureDeviceInput(e, rightIdx); err != nil {
 			return true, err
@@ -293,6 +301,14 @@ func (m *metalEvaluation) tryMatMul(e *evaluation, step operators.Step) (handled
 		} else {
 			err = m.scope.BatchedMatMulRightTranspose(left, right, dst)
 		}
+	} else if preTransposed {
+		if len(leftShape) == 2 {
+			err = m.scope.MatMulRightTranspose(left, right, dst)
+		} else if outerRowsOne(leftShape) {
+			err = m.encodeFlattenedMatMulRightTranspose(left, leftShape, right, dst, outShape)
+		} else {
+			err = m.scope.BatchedMatMulRightTranspose(left, right, dst)
+		}
 	} else if len(leftShape) == 2 && len(rightShape) == 2 {
 		err = m.scope.MatMul(left, right, dst)
 	} else {
@@ -304,6 +320,49 @@ func (m *metalEvaluation) tryMatMul(e *evaluation, step operators.Step) (handled
 	}
 
 	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
+}
+
+func outerRowsOne(shape []int64) (one bool) {
+	for _, dim := range shape[:len(shape)-1] {
+		if dim != 1 {
+			return false
+		}
+	}
+
+	return true
+}
+
+func (m *metalEvaluation) encodeFlattenedMatMulRightTranspose(
+	left *gpu.Tensor,
+	leftShape []int64,
+	right *gpu.Tensor,
+	dst *gpu.Tensor,
+	outShape []int64,
+) (err error) {
+	outerRows := int64(1)
+	for _, dim := range leftShape[:len(leftShape)-1] {
+		outerRows *= dim
+	}
+
+	kDim := leftShape[len(leftShape)-1]
+	nDim := outShape[len(outShape)-1]
+
+	var (
+		left2D *gpu.Tensor
+		dst2D  *gpu.Tensor
+	)
+
+	if left2D, err = left.View([]int64{outerRows, kDim}); err != nil {
+		return err
+	}
+
+	m.views = append(m.views, left2D)
+	if dst2D, err = dst.View([]int64{outerRows, nDim}); err != nil {
+		return err
+	}
+
+	m.views = append(m.views, dst2D)
+	return m.scope.MatMulRightTranspose(left2D, right, dst2D)
 }
 
 func (m *metalEvaluation) tryGemm(e *evaluation, step operators.Step) (handled bool, err error) {
@@ -394,18 +453,28 @@ func (m *metalEvaluation) tryGemm(e *evaluation, step operators.Step) (handled b
 	}
 
 	var (
-		left    *gpu.Tensor
-		right   *gpu.Tensor
-		dst     *gpu.Tensor
-		dstRoot *gpu.Tensor
+		left          *gpu.Tensor
+		right         *gpu.Tensor
+		dst           *gpu.Tensor
+		dstRoot       *gpu.Tensor
+		preTransposed bool
 	)
 
 	if left, err = m.ensureDeviceInput(e, leftIdx); err != nil {
 		return true, err
 	}
 
-	if right, err = m.ensureDeviceInput(e, rightIdx); err != nil {
-		return true, err
+	if !step.Gemm.TransposeA && !step.Gemm.TransposeB {
+		if weightT, ok := m.plan.transposedWeights[rightIdx]; ok {
+			right = weightT
+			preTransposed = true
+		}
+	}
+
+	if !preTransposed {
+		if right, err = m.ensureDeviceInput(e, rightIdx); err != nil {
+			return true, err
+		}
 	}
 
 	if dst, dstRoot, err = m.acquireBuffer(outShape); err != nil {
@@ -427,7 +496,11 @@ func (m *metalEvaluation) tryGemm(e *evaluation, step operators.Step) (handled b
 
 	switch {
 	case !step.Gemm.TransposeA && !step.Gemm.TransposeB:
-		err = m.scope.MatMul(left, right, prodDst)
+		if preTransposed {
+			err = m.scope.MatMulRightTranspose(left, right, prodDst)
+		} else {
+			err = m.scope.MatMul(left, right, prodDst)
+		}
 	case !step.Gemm.TransposeA && step.Gemm.TransposeB:
 		err = m.scope.MatMulRightTranspose(left, right, prodDst)
 	case step.Gemm.TransposeA && !step.Gemm.TransposeB:

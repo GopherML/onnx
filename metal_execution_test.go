@@ -3743,3 +3743,243 @@ func TestMetalFoldedConstantConvBatchNormInterop(t *testing.T) {
 		})
 	}
 }
+
+func TestMetalPreTransposedWeightsParity(t *testing.T) {
+	requireMetal(t)
+
+	type testcase struct {
+		name               string
+		op                 string
+		inputShape         []int64
+		weightShape        []int64
+		biasShape          []int64
+		transA             int64
+		transB             int64
+		alpha              float32
+		beta               float32
+		expectTransposed   int
+		expectGeneralCount int
+	}
+
+	tests := []testcase{
+		{
+			name:               "gemm_transB0_alpha_beta",
+			op:                 "Gemm",
+			inputShape:         []int64{8, 32},
+			weightShape:        []int64{32, 24},
+			biasShape:          []int64{24},
+			alpha:              1.5,
+			beta:               0.5,
+			expectTransposed:   1,
+			expectGeneralCount: 1, // bias only; no duplicate untransposed weight
+		},
+		{
+			name:               "gemm_transA1_transB0",
+			op:                 "Gemm",
+			inputShape:         []int64{32, 8},
+			weightShape:        []int64{32, 24},
+			biasShape:          []int64{24},
+			transA:             1,
+			alpha:              1,
+			beta:               1,
+			expectTransposed:   0,
+			expectGeneralCount: 2, // untransposed weight + bias
+		},
+		{
+			name:               "matmul_2d_m1_gemv",
+			op:                 "MatMul",
+			inputShape:         []int64{1, 64},
+			weightShape:        []int64{64, 48},
+			expectTransposed:   1,
+			expectGeneralCount: 0,
+		},
+		{
+			name:               "matmul_2d_m16",
+			op:                 "MatMul",
+			inputShape:         []int64{16, 64},
+			weightShape:        []int64{64, 48},
+			expectTransposed:   1,
+			expectGeneralCount: 0,
+		},
+		{
+			name:               "matmul_3d_b1_s1",
+			op:                 "MatMul",
+			inputShape:         []int64{1, 1, 64},
+			weightShape:        []int64{64, 32},
+			expectTransposed:   1,
+			expectGeneralCount: 0,
+		},
+		{
+			name:               "matmul_3d_b2_s8",
+			op:                 "MatMul",
+			inputShape:         []int64{2, 8, 64},
+			weightShape:        []int64{64, 32},
+			expectTransposed:   1,
+			expectGeneralCount: 0,
+		},
+		{
+			name:               "matmul_4d",
+			op:                 "MatMul",
+			inputShape:         []int64{2, 3, 4, 32},
+			weightShape:        []int64{32, 24},
+			expectTransposed:   1,
+			expectGeneralCount: 0,
+		},
+	}
+
+	precisions := []struct {
+		precision WeightPrecision
+		atol      float64
+		rtol      float64
+	}{
+		{WeightFloat32, 1e-5, 1e-5},
+		{WeightFloat16, 5e-3, 5e-3},
+		{WeightBFloat16, 2e-2, 2e-2},
+	}
+
+	for idx, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inElems := int64(1)
+			for _, d := range tt.inputShape {
+				inElems *= d
+			}
+
+			wElems := tt.weightShape[0] * tt.weightShape[1]
+			inits := []*onnxpb.TensorProto{
+				makeFloatInitializer("w", tt.weightShape, deterministicFloats(int(wElems), 7100+idx*10)),
+			}
+			nodeInputs := []string{"x", "w"}
+			var attrs []*onnxpb.AttributeProto
+			if tt.op == "Gemm" {
+				if len(tt.biasShape) > 0 {
+					inits = append(inits, makeFloatInitializer("b", tt.biasShape, deterministicFloats(int(tt.biasShape[0]), 7101+idx*10)))
+					nodeInputs = append(nodeInputs, "b")
+				}
+
+				attrs = []*onnxpb.AttributeProto{
+					{Name: proto.String("transA"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(tt.transA)},
+					{Name: proto.String("transB"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(tt.transB)},
+					{Name: proto.String("alpha"), Type: onnxpb.AttributeProto_FLOAT.Enum(), F: proto.Float32(tt.alpha)},
+					{Name: proto.String("beta"), Type: onnxpb.AttributeProto_FLOAT.Enum(), F: proto.Float32(tt.beta)},
+				}
+			}
+
+			wire := &onnxpb.ModelProto{
+				IrVersion:   proto.Int64(8),
+				OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(17)}},
+				Graph: &onnxpb.GraphProto{
+					Name:        proto.String(tt.name),
+					Input:       []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", tt.inputShape)},
+					Output:      []*onnxpb.ValueInfoProto{{Name: proto.String("y"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(1)}}}}},
+					Initializer: inits,
+					Node: []*onnxpb.NodeProto{
+						{Name: proto.String("op"), OpType: proto.String(tt.op), Input: nodeInputs, Output: []string{"y"}, Attribute: attrs},
+					},
+				},
+			}
+
+			data := modelBytes(t, wire)
+			inputs := map[string]*Tensor{
+				"x": floatTensor(t, tt.inputShape, deterministicFloats(int(inElems), 7102+idx*10)),
+			}
+
+			cpuOutputs, err := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), inputs, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for _, prec := range precisions {
+				t.Run(prec.precision.String(), func(t *testing.T) {
+					gpuModel := loadedModel(t, data, Options{
+						Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: prec.precision},
+					})
+					if got := len(gpuModel.plan.metal.transposedWeights); got != tt.expectTransposed {
+						t.Fatalf("transposedWeights len = %d, want %d", got, tt.expectTransposed)
+					}
+
+					if got := len(gpuModel.plan.metal.weights); got != tt.expectGeneralCount {
+						t.Fatalf("general weights len = %d, want %d", got, tt.expectGeneralCount)
+					}
+
+					gpuSess := modelSession(t, gpuModel)
+					gpuOutputs, runErr := gpuSess.Run(context.Background(), inputs, RunOptions{})
+					if runErr != nil {
+						t.Fatal(runErr)
+					}
+
+					stats, statsErr := gpuSess.GPUStats()
+					if statsErr != nil || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
+						t.Fatalf("expected HostFallbackOps=0 ScopeSubmits=1, got %+v err=%v", stats, statsErr)
+					}
+
+					compareOutputsAgainstCPU(t, cpuOutputs, gpuOutputs, prec.atol, prec.rtol)
+				})
+			}
+		})
+	}
+}
+
+func TestMetalPreTransposedSharedWeightAndDynamicBatch(t *testing.T) {
+	requireMetal(t)
+
+	const dim int64 = 32
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(17)}},
+		Graph: &onnxpb.GraphProto{
+			Name: proto.String("metal_shared_dynamic"),
+			Input: []*onnxpb.ValueInfoProto{
+				makeDynamicFloatValueInfo("x", "batch", dim),
+				makeFixedFloatValueInfo("y", []int64{dim, dim}),
+			},
+			Output: []*onnxpb.ValueInfoProto{
+				{Name: proto.String("z"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(1)}}}},
+				{Name: proto.String("sum"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(1)}}}},
+			},
+			Initializer: []*onnxpb.TensorProto{
+				makeFloatInitializer("w", []int64{dim, dim}, deterministicFloats(int(dim*dim), 7201)),
+			},
+			Node: []*onnxpb.NodeProto{
+				{Name: proto.String("mm1"), OpType: proto.String("MatMul"), Input: []string{"x", "w"}, Output: []string{"h"}},
+				{Name: proto.String("mm2"), OpType: proto.String("MatMul"), Input: []string{"h", "w"}, Output: []string{"z"}},
+				{Name: proto.String("add_w"), OpType: proto.String("Add"), Input: []string{"y", "w"}, Output: []string{"sum"}},
+			},
+		},
+	}
+
+	data := modelBytes(t, wire)
+	cpuSess := modelSession(t, loadedModel(t, data, Options{}))
+	gpuModel := loadedModel(t, data, Options{
+		Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat16},
+	})
+	if len(gpuModel.plan.metal.transposedWeights) != 1 || len(gpuModel.plan.metal.weights) != 1 {
+		t.Fatalf("expected 1 transposed weight (FP16) and 1 general weight (FP32 for Add), got transposed=%d general=%d",
+			len(gpuModel.plan.metal.transposedWeights), len(gpuModel.plan.metal.weights))
+	}
+
+	gpuSess := modelSession(t, gpuModel)
+	y := floatTensor(t, []int64{dim, dim}, deterministicFloats(int(dim*dim), 7202))
+
+	for _, batch := range []int64{1, 16, 3} {
+		inputs := map[string]*Tensor{
+			"x": floatTensor(t, []int64{batch, dim}, deterministicFloats(int(batch*dim), 7210+int(batch))),
+			"y": y,
+		}
+		cpuOut, err := cpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatalf("batch=%d cpu: %v", batch, err)
+		}
+
+		gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatalf("batch=%d gpu: %v", batch, err)
+		}
+
+		stats, statsErr := gpuSess.GPUStats()
+		if statsErr != nil || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
+			t.Fatalf("batch=%d expected HostFallbackOps=0 ScopeSubmits=1, got %+v err=%v", batch, stats, statsErr)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 5e-3, 5e-3)
+	}
+}
