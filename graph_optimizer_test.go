@@ -676,7 +676,7 @@ func TestGraphOptimizerLoadBudgetGuardAndCancellation(t *testing.T) {
 	}
 
 	// Set MaxLoadBytes to allow loading the unoptimized plan, but NOT the extra 4096B folded constant.
-	tightLimit := unopt.plan.loadBytes + 512
+	tightLimit := unopt.plan.loadBytes - unopt.plan.callBytes + 512
 	skipped := loadedModel(t, data, Options{Limits: Limits{MaxLoadBytes: tightLimit}})
 	if len(skipped.plan.steps) != 1 || skipped.plan.steps[0].Operator != "MatMul" {
 		t.Fatalf("expected oversized fold to be skipped gracefully under MaxLoadBytes=%d, got %+v", tightLimit, skipped.plan.steps)

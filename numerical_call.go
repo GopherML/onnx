@@ -68,11 +68,12 @@ func newPreparedNumericalCall(step operators.Step, shapes [][]int64, limits Limi
 // numericalCall audits the pinned kernel paths before numerical allocation.
 // Workspace conservatively includes every call-local buffer across all batches.
 type numericalCall struct {
-	step      operators.Step
-	inputs    []*tensor.Tensor
-	shape     []int64
-	bytes     int64
-	workspace int64
+	step           operators.Step
+	inputs         []*tensor.Tensor
+	preparedWeight *tensor.PreparedRightTranspose
+	shape          []int64
+	bytes          int64
+	workspace      int64
 }
 
 func (c *numericalCall) plan(left, right, bias []int64, hasBias bool, limits Limits) (err error) {
@@ -179,14 +180,24 @@ func (c *numericalCall) run(ctx context.Context, destination *tensor.Tensor) (ou
 	case "Div":
 		err = tensor.DivInto(left, c.inputs[1], out)
 	case "MatMul":
-		err = tensor.MatMulInto(left, c.inputs[1], out)
+		if c.preparedWeight != nil && c.bytes != 0 && left.Rank() >= 2 {
+			err = c.runPreparedMatMul(left, out)
+		} else {
+			err = tensor.MatMulInto(left, c.inputs[1], out)
+		}
 	case "Gemm":
 		var bias *tensor.Tensor
 		if len(c.inputs) > 2 {
 			bias = c.inputs[2]
 		}
 
-		err = tensor.GemmInto(left, c.inputs[1], bias, out, c.step.Gemm)
+		if c.preparedWeight != nil && c.bytes != 0 {
+			cfg := c.step.Gemm
+			cfg.TransposeB = true
+			err = c.preparedWeight.GemmInto(left, bias, out, cfg)
+		} else {
+			err = tensor.GemmInto(left, c.inputs[1], bias, out, c.step.Gemm)
+		}
 	case "Relu":
 		err = tensor.ReLUInto(left, out)
 	case "Sigmoid":
@@ -205,6 +216,45 @@ func (c *numericalCall) run(ctx context.Context, destination *tensor.Tensor) (ou
 	}
 
 	return out, nil
+}
+
+func (c *numericalCall) runPreparedMatMul(left, out *tensor.Tensor) (err error) {
+	cfg := tensor.GemmConfig{
+		Alpha:      1,
+		Beta:       0,
+		TransposeB: true,
+	}
+	if left.Rank() == 2 {
+		return c.preparedWeight.GemmInto(left, nil, out, cfg)
+	}
+
+	leftShape := left.Shape()
+	kDim := leftShape[len(leftShape)-1]
+	outerRows := left.Len() / kDim
+	nDim := c.shape[len(c.shape)-1]
+
+	var (
+		flatLeft *tensor.Tensor
+		flatOut  *tensor.Tensor
+	)
+
+	if flatLeft, err = tensor.New(Float32, []int64{outerRows, kDim}); err != nil {
+		return err
+	}
+
+	if err = tensor.ReshapeInto(left, flatLeft); err != nil {
+		return err
+	}
+
+	if flatOut, err = tensor.New(Float32, []int64{outerRows, nDim}); err != nil {
+		return err
+	}
+
+	if err = c.preparedWeight.GemmInto(flatLeft, nil, flatOut, cfg); err != nil {
+		return err
+	}
+
+	return tensor.ReshapeInto(flatOut, out)
 }
 
 // runPreservingRelu retains the legacy private destination on NaNs and

@@ -272,6 +272,7 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 			return err
 		}
 
+		call.preparedWeight = e.plan.preparedWeight(position)
 		var destination *tensor.Tensor
 		if destination, err = e.storage.destination(Float32, call.shape, call.bytes, call.workspace); err != nil {
 			return err

@@ -3,6 +3,7 @@ package onnx
 import (
 	"context"
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/itsmontoya/neuralnetwork/tensor"
@@ -82,7 +83,7 @@ func newExecutionPlanWithOptimize(ctx context.Context, compiled *operators.Plan,
 		}
 	}
 
-	if err = p.prepareCalls(ctx); err != nil {
+	if err = p.prepareCalls(ctx, execution.Device != DeviceMetal); err != nil {
 		return nil, err
 	}
 
@@ -118,13 +119,14 @@ type executionPlan struct {
 	outputNames        map[string]int
 	lifetimes          *valueLifetimes
 	calls              []*preparedCall
+	preparedWeights    []*tensor.PreparedRightTranspose
 	callBytes          int64
 	destinationLimit   int64
 	destinationMinimum int64
 	metal              *metalPlan
 }
 
-func (p *executionPlan) prepareCalls(ctx context.Context) (err error) {
+func (p *executionPlan) prepareCalls(ctx context.Context, packCPUWeights bool) (err error) {
 	var constants []*graph.Constant
 	for position, step := range p.steps {
 		if err = ctx.Err(); err != nil {
@@ -182,7 +184,143 @@ func (p *executionPlan) prepareCalls(ctx context.Context) (err error) {
 		p.loadBytes += bytes
 		p.callBytes += bytes
 	}
+
+	if packCPUWeights {
+		if constants, err = p.prepareCPUWeights(ctx, constants); err != nil {
+			return err
+		}
+	}
+
 	return p.prepareReshapes(ctx, constants)
+}
+
+type preparedWeightKey struct {
+	valueIndex int
+	transpose  bool
+}
+
+func (p *executionPlan) prepareCPUWeights(ctx context.Context, constants []*graph.Constant) (out []*graph.Constant, err error) {
+	var byKey map[preparedWeightKey]*tensor.PreparedRightTranspose
+	for position, step := range p.steps {
+		if err = ctx.Err(); err != nil {
+			return constants, err
+		}
+
+		if len(step.Inputs) < 2 || step.Inputs[1] < 0 {
+			continue
+		}
+
+		var needTranspose bool
+		switch step.Operator {
+		case "MatMul":
+			needTranspose = true
+		case "Gemm":
+			if step.Gemm.TransposeA {
+				continue
+			}
+
+			needTranspose = !step.Gemm.TransposeB
+		default:
+			continue
+		}
+
+		if constants == nil {
+			if constants, err = preparedCallConstants(ctx, p.values, p.steps); err != nil {
+				return nil, err
+			}
+		}
+
+		rightIdx := step.Inputs[1]
+		rightConst := constants[rightIdx]
+		if rightConst == nil || rightConst.DataType() != Float32 || rightConst.Rank() != 2 {
+			continue
+		}
+
+		shape := rightConst.Shape()
+		if shape[0] <= 0 || shape[1] <= 0 {
+			continue
+		}
+
+		key := preparedWeightKey{valueIndex: rightIdx, transpose: needTranspose}
+		var prepared *tensor.PreparedRightTranspose
+		if byKey != nil {
+			prepared = byKey[key]
+		}
+
+		if prepared == nil {
+			outRows, outCols := shape[0], shape[1]
+			if needTranspose {
+				outRows, outCols = shape[1], shape[0]
+			}
+
+			if outRows > math.MaxInt64-7 {
+				continue
+			}
+
+			packedRows := ((outRows + 7) / 8) * 8
+			available := p.limits.MaxLoadBytes - p.loadBytes
+			if outCols > available/4 || packedRows > available/(outCols*4) {
+				continue
+			}
+
+			packedBytes := packedRows * outCols * 4
+			var values []float32
+			if values, err = rightConst.Float32Values(); err != nil {
+				err = nil
+				continue
+			}
+
+			if needTranspose {
+				values = transposeFloat32Matrix(values, shape[0], shape[1])
+			}
+
+			var prepErr error
+			if prepared, prepErr = tensor.PrepareRightTranspose([]int64{outRows, outCols}, values); prepErr != nil {
+				continue
+			}
+
+			if byKey == nil {
+				byKey = make(map[preparedWeightKey]*tensor.PreparedRightTranspose)
+			}
+
+			byKey[key] = prepared
+			p.loadBytes += packedBytes
+			p.callBytes += packedBytes
+		}
+
+		if p.preparedWeights == nil {
+			p.preparedWeights = make([]*tensor.PreparedRightTranspose, len(p.steps))
+		}
+
+		p.preparedWeights[position] = prepared
+		if position < len(p.calls) && p.calls[position] != nil && p.calls[position].numerical != nil {
+			p.calls[position].numerical.preparedWeight = prepared
+		}
+	}
+
+	return constants, nil
+}
+
+func (p *executionPlan) preparedWeight(position int) (weight *tensor.PreparedRightTranspose) {
+	if position < 0 || position >= len(p.preparedWeights) {
+		return nil
+	}
+
+	return p.preparedWeights[position]
+}
+
+func transposeFloat32Matrix(values []float32, rows, cols int64) (out []float32) {
+	out = make([]float32, len(values))
+	rCount := int(rows)
+	cCount := int(cols)
+	for r := range rCount {
+		srcRow := values[r*cCount : (r+1)*cCount]
+		for c, v := range srcRow {
+			out[c*rCount+r] = v
+		}
+	}
+
+	return out
 }
 
 func (p *executionPlan) prepareReshapes(ctx context.Context, constants []*graph.Constant) (err error) {

@@ -39,6 +39,7 @@ func newMetalPlan(
 	p.device = device
 	p.options = options
 	p.weights = make(map[int]*gpu.Tensor)
+	p.transposedWeights = make(map[int]*gpu.Tensor)
 	p.foldedConvs = make(map[int]foldedConv)
 	p.foldedBNStep = make(map[int]int)
 	p.fusedTransposeStep = make(map[int]fusedTransposeInfo)
@@ -74,6 +75,7 @@ type metalPlan struct {
 	device             *gpu.Device
 	options            ExecutionOptions
 	weights            map[int]*gpu.Tensor
+	transposedWeights  map[int]*gpu.Tensor
 	foldedConvs        map[int]foldedConv
 	foldedBNStep       map[int]int
 	fusedTransposeStep map[int]fusedTransposeInfo
@@ -92,6 +94,7 @@ func (p *metalPlan) uploadConstants(
 		constants         = make([]*graph.Constant, len(values))
 		convStepsByOutput = make(map[int]operators.Step)
 		usedGeneral       = make([]bool, len(values))
+		usedTransposed    = make([]bool, len(values))
 		needsFloat32      = make([]bool, len(values))
 		reducedEligible   = make([]bool, len(values))
 	)
@@ -181,7 +184,7 @@ func (p *metalPlan) uploadConstants(
 			}
 		}
 
-		p.classifyStepInputs(step, constants, usedGeneral, needsFloat32, reducedEligible)
+		p.classifyStepInputs(step, constants, usedGeneral, usedTransposed, needsFloat32, reducedEligible)
 	}
 
 	for index, constant := range constants {
@@ -189,7 +192,7 @@ func (p *metalPlan) uploadConstants(
 			return err
 		}
 
-		if constant == nil || !usedGeneral[index] {
+		if constant == nil || (!usedGeneral[index] && !usedTransposed[index]) {
 			continue
 		}
 
@@ -206,18 +209,34 @@ func (p *metalPlan) uploadConstants(
 			return fmt.Errorf("read constant %q for Metal upload: %w", values[index].Name, err)
 		}
 
-		dtype := gpu.Float32
-		if p.options.WeightPrecision != WeightFloat32 && reducedEligible[index] && !needsFloat32[index] && len(shape) >= 1 && len(shape) <= 6 {
-			dtype = p.options.WeightPrecision.gpuDType()
+		if usedGeneral[index] {
+			dtype := gpu.Float32
+			if p.options.WeightPrecision != WeightFloat32 && reducedEligible[index] && !needsFloat32[index] && len(shape) >= 1 && len(shape) <= 6 {
+				dtype = p.options.WeightPrecision.gpuDType()
+			}
+
+			var weight *gpu.Tensor
+			if weight, err = p.uploadTensor(uploadShape, dtype, hostValues); err != nil {
+				return fmt.Errorf("upload Metal weight %q: %w", values[index].Name, err)
+			}
+
+			p.weights[index] = weight
+			p.recordWeight(weight, uint64(len(hostValues))*4)
 		}
 
-		var weight *gpu.Tensor
-		if weight, err = p.uploadTensor(uploadShape, dtype, hostValues); err != nil {
-			return fmt.Errorf("upload Metal weight %q: %w", values[index].Name, err)
-		}
+		if usedTransposed[index] {
+			transposed := transposeFloat32Matrix(hostValues, shape[0], shape[1])
+			transposedShape := []int64{shape[1], shape[0]}
+			dtype := p.options.WeightPrecision.gpuDType()
 
-		p.weights[index] = weight
-		p.recordWeight(weight, uint64(len(hostValues))*4)
+			var weightT *gpu.Tensor
+			if weightT, err = p.uploadTensor(transposedShape, dtype, transposed); err != nil {
+				return fmt.Errorf("upload pre-transposed Metal weight %q: %w", values[index].Name, err)
+			}
+
+			p.transposedWeights[index] = weightT
+			p.recordWeight(weightT, uint64(len(transposed))*4)
+		}
 	}
 
 	return nil
@@ -547,6 +566,7 @@ func (p *metalPlan) classifyStepInputs(
 	step operators.Step,
 	constants []*graph.Constant,
 	usedGeneral []bool,
+	usedTransposed []bool,
 	needsFloat32 []bool,
 	reducedEligible []bool,
 ) {
@@ -558,11 +578,15 @@ func (p *metalPlan) classifyStepInputs(
 		}
 
 		if right := step.Inputs[1]; right >= 0 {
-			usedGeneral[right] = true
-			if constants[right] != nil && constants[right].Rank() >= 2 && constants[right].Rank() <= 6 {
-				reducedEligible[right] = true
+			if constants[right] != nil && constants[right].Rank() == 2 && validGPUShape(constants[right].Borrow().Shape()) {
+				usedTransposed[right] = true
 			} else {
-				needsFloat32[right] = true
+				usedGeneral[right] = true
+				if constants[right] != nil && constants[right].Rank() >= 2 && constants[right].Rank() <= 6 {
+					reducedEligible[right] = true
+				} else {
+					needsFloat32[right] = true
+				}
 			}
 		}
 	case "Gemm":
@@ -572,11 +596,15 @@ func (p *metalPlan) classifyStepInputs(
 		}
 
 		if right := step.Inputs[1]; right >= 0 {
-			usedGeneral[right] = true
-			if constants[right] != nil && constants[right].Rank() == 2 {
-				reducedEligible[right] = true
+			if !step.Gemm.TransposeA && !step.Gemm.TransposeB && constants[right] != nil && constants[right].Rank() == 2 && validGPUShape(constants[right].Borrow().Shape()) {
+				usedTransposed[right] = true
 			} else {
-				needsFloat32[right] = true
+				usedGeneral[right] = true
+				if constants[right] != nil && constants[right].Rank() == 2 {
+					reducedEligible[right] = true
+				} else {
+					needsFloat32[right] = true
+				}
 			}
 		}
 
@@ -702,6 +730,14 @@ func (p *metalPlan) close() (err error) {
 		}
 
 		delete(p.weights, index)
+	}
+
+	for index, weight := range p.transposedWeights {
+		if weight != nil {
+			err = errors.Join(err, weight.Close())
+		}
+
+		delete(p.transposedWeights, index)
 	}
 
 	for index, folded := range p.foldedConvs {

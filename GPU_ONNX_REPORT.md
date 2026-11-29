@@ -412,3 +412,54 @@ Medians of 5 runs (`-benchtime=5x -count=5`, `GOWORK=off`).
 - Added `TestGraphOptimizerMatMulAddToGemmFusion` (commutative `Add`, `[]`/`[N]`/`[1,N]`/`[M,1]`/`[M,N]`, dynamic batch, CPU + Metal FP32/FP16/BF16 weight precision) and `TestGraphOptimizerMatMulAddToGemmSafety` (multi-consumer, graph-output, rank-3, dynamic-rank, bidirectional broadcast) in `graph_optimizer_test.go`.
 - Updated `TestDestinationStorageMNISTBoundAndLifetimeMap` in `destination_storage_test.go` to reflect MNIST's fused final `MatMul+Add → Gemm` buffer reduction (`9→8` slots, `83,664→83,624` B).
 - All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-09/run1/test-matrix.log`).
+
+## 13. `ONNX-10` Update: Load-Time Constant 2D Weight Pre-Transpose on CPU (`PreparedRightTranspose`) & Metal (`MatMulRightTranspose`)
+
+**Task:** `ONNX-10` (`github.com/itsmontoya/onnx`, branch `gpu-onnx-10`)  
+**Raw artifacts:** `.benchmarks/gpu-onnx-10/run1/` (gitignored: `before-cpu-1t.txt`, `after-cpu-1t.txt`, `before-cpu-mt.txt`, `after-cpu-mt.txt`, `before-metal.txt`, `after-metal.txt`, `test-matrix.log`)
+
+### Design Summary (`execution_plan.go`, `numerical_call.go`, `evaluation.go`, `metal_plan.go`, `metal_evaluation.go`)
+
+- **CPU load-time `PreparedRightTranspose` packing:** `executionPlan.prepareCPUWeights` runs at `Load*` time (for `DeviceCPU`) and identifies every `Gemm(transA=0, transB=0/1)` and `MatMul` step whose right operand is a compile-time `Float32` rank-2 constant with positive dimensions. Non-transposed `[K, N]` weights are transposed once to `[N, K]` and packed via `tensor.PrepareRightTranspose([]int64{N, K}, values)` (deduplicated by `(valueIndex, needTranspose)` across steps). Before allocating, it checks `Limits.MaxLoadBytes` against the conservative 8-row-tiled packed byte size and gracefully skips packing on budget exhaustion without failing `Load`. Packed weights are stored on `executionPlan.preparedWeights` (covering both static-shape `preparedCall` and dynamic-batch `newNumericalCall` paths). At runtime, `Gemm` calls `preparedWeight.GemmInto(left, bias, out, cfg)` with `cfg.TransposeB = true`; 2D `MatMul` calls `preparedWeight.GemmInto(left, nil, out, GemmConfig{Alpha: 1, TransposeB: true})` directly with zero extra allocations, and 3D+ `MatMul` flattens `[d0, ..., d_{r-2}, K]` → `[outerRows, K]` via `tensor.ReshapeInto` to unlock ARM64 NEON packed assembly + multi-core parallel dispatch instead of the scalar `float32product.Standard` loop. Empty dimensions, rank-1 vectors, and `Gemm(transA=1)` fall back to `tensor.MatMulInto` / `tensor.GemmInto`.
+- **Metal load-time constant weight pre-transpose:** `metalPlan.uploadConstants` and `classifyStepInputs` identify rank-2 `Float32` constants used as the right operand of `MatMul` or `Gemm(transA=0, transB=0)`, transpose `[K, N]` → `[N, K]` once at load time, and upload a single `WeightPrecision` (`Float32`, `Float16`, or `BFloat16`) tensor into `metalPlan.transposedWeights[index]`. When no other operator requires the untransposed `[K, N]` layout, the untransposed upload is skipped so total `WeightTensors` and `WeightBytes` remain unchanged. In `metalEvaluation`:
+  - `tryGemm` (`transA=0, transB=0`) dispatches `Scope.MatMulRightTranspose(left, weightT, prodDst)`.
+  - `tryMatMul` dispatches `Scope.MatMulRightTranspose` for 2D `left`, zero-copy `Tensor.View([1, K])` → `Scope.MatMulRightTranspose` for 3D–6D `left` with `outerRows == 1` (unlocking the `M == 1` SIMD GEMV kernel), and `Scope.BatchedMatMulRightTranspose` for 3D–6D `left` with `outerRows > 1` (zero extra host allocations).
+  - `metalPlan.close()` releases all `transposedWeights` cleanly with zero leaks.
+
+### Paired Apple M3 Benchmarks: Before (`main` `878f566`) vs. After (`gpu-onnx-10`)
+
+Medians of 5 runs (`-benchtime=5x -count=5`, `GOWORK=off`).
+
+#### CPU Single-Threaded (`CGO_ENABLED=0 GOMAXPROCS=1`) & Multi-Threaded (`CGO_ENABLED=0`, 8 cores)
+
+| Workload | CPU 1T Before | CPU 1T After | 1T Speedup | CPU MT Before | CPU MT After | MT Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `MatMulAddMLP_M1` | 4.503 ms | **1.048 ms** | **4.30×** | 4.554 ms | **0.415 ms** | **10.97×** |
+| `MatMulAddMLP_M32` | 142.038 ms | **12.549 ms** | **11.32×** | 143.345 ms | **2.892 ms** | **49.56×** |
+| `TransformerBlock_B1_S16` | 26.532 ms | **3.277 ms** | **8.10×** | 27.721 ms | **1.730 ms** | **16.03×** |
+| `TransformerBlock_B4_S32` | 211.758 ms | **25.805 ms** | **8.21×** | 219.301 ms | **12.841 ms** | **17.08×** |
+| `GeluTransformerBlock_B4_S32` | 215.398 ms | **27.441 ms** | **7.85×** | 221.672 ms | **14.554 ms** | **15.23×** |
+| `PyTorchStyleBlock_B1_S16` | 27.943 ms | **3.884 ms** | **7.19×** | 27.965 ms | **2.300 ms** | **12.16×** |
+| `PyTorchStyleBlock_B4_S32` | 222.656 ms | **30.964 ms** | **7.19×** | 224.489 ms | **17.613 ms** | **12.75×** |
+| `HybridMLP_M32` (`transB=1`) | 25.261 ms | **12.170 ms** | **2.08×** | 5.825 ms | **2.920 ms** | **2.00×** |
+
+#### Metal (`CGO_ENABLED=1 -tags=metal`, `FP32` / `FP16` / `BF16`)
+
+| Workload | Metal FP32 (Before → After) | Metal FP16 (Before → After) | Metal BF16 (Before → After) | Notes |
+| --- | ---: | ---: | ---: | --- |
+| `MatMulAddMLP_M1` | 1.787 → **0.788 ms (2.27×)** | 1.999 → **0.691 ms (2.89×)** | 1.745 → **0.637 ms (2.74×)** | Unlocks `M==1` SIMD GEMV; `WeightBytes` unchanged |
+| `MatMulAddMLP_M32` | 1.309 → 2.089 ms* | 1.487 → **1.455 ms (1.02×)** | 1.199 → 2.234 ms* | Same `58` allocs, `0` fallbacks, `1` submit |
+| `TransformerBlock_B1_S16` | 1.027 → 1.028 ms | 0.816 → 1.004 ms* | 0.817 → 0.963 ms* | `216` allocs unchanged; warmed `-benchtime=20x` FP16 ~0.85–1.10 ms |
+| `TransformerBlock_B4_S32` | 1.135 → 1.269 ms* | 1.092 → 1.436 ms* | 1.114 → 1.279 ms* | Warmed `-benchtime=20x` FP16 **1.074–1.097 ms**; `216` allocs |
+| `GeluTransformerBlock_B4_S32` | 1.135 → 1.313 ms* | 1.099 → 2.073 ms* | 1.094 → 1.609 ms* | Warmed `-benchtime=20x` FP16 **1.102 ms**; `216` allocs |
+| `PyTorchStyleBlock_B1_S16` | 2.053 → 2.112 ms | 1.231 → 2.103 ms* | 1.715 → 2.053 ms* | `225` allocs unchanged |
+| `PyTorchStyleBlock_B4_S32` | 3.008 → **1.821 ms (1.65×)** | 3.049 → **1.719 ms (1.77×)** | 2.595 → **1.842 ms (1.41×)** | Pre-transposed 3D `BatchedMatMulRightTranspose`; `217` allocs |
+| `HybridMLP_M32` (control, `transB=1`) | 1.393 → 2.555 ms* | 1.506 → 2.455 ms* | 1.173 → **1.063 ms (1.10×)** | Unchanged Metal kernel path (`transB=1`) |
+
+*\*Note: Short `-benchtime=5x` Metal sub-runs exhibit Apple M3 GPU DVFS / clock-scaling jitter (also visible on the unchanged `HybridMLP_M32` `transB=1` control); warmed `-benchtime=20x` verification confirmed `TransformerBlock_B4_S32/FP16` at `1.074–1.097 ms` and `GeluTransformerBlock_B4_S32/FP16` at `1.102 ms`.*
+
+### Verification & Test Matrix
+
+- Added `TestPreparedCPUWeightsGemmAndMatMulParity` (`Gemm transB=0/1/transA=1`, 2D/3D/4D `MatMul`), `TestPreparedCPUWeightsDynamicBatchAndSharedConstant` (dynamic batch `1/7/16/0`, shared constant deduplication & `Add` interop), and `TestPreparedCPUWeightsLoadBudgetFallback` (`MaxLoadBytes` graceful skip) in `prepared_call_test.go`.
+- Added `TestMetalPreTransposedWeightsParity` (`Gemm transB=0`/`transA=1`, 2D `M=1` GEMV & `M=16`, 3D `B1_S1` & `B2_S8`, 4D `MatMul` across `FP32`/`FP16`/`BF16`, asserting zero duplicate weight uploads, `HostFallbackOps == 0`, `ScopeSubmits == 1`) and `TestMetalPreTransposedSharedWeightAndDynamicBatch` in `metal_execution_test.go`.
+- All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-10/run1/test-matrix.log`).

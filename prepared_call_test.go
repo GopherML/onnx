@@ -825,3 +825,260 @@ func preparedConstantReshapeWire(t *testing.T, source, target string) (wire *onn
 	}
 	return wire
 }
+
+func TestPreparedCPUWeightsGemmAndMatMulParity(t *testing.T) {
+	type testcase struct {
+		name         string
+		op           string
+		inputShape   []int64
+		weightShape  []int64
+		biasShape    []int64
+		transA       int64
+		transB       int64
+		alpha        float32
+		beta         float32
+		expectPacked bool
+	}
+
+	tests := []testcase{
+		{
+			name:         "gemm_transB0_alpha_beta",
+			op:           "Gemm",
+			inputShape:   []int64{6, 24},
+			weightShape:  []int64{24, 19},
+			biasShape:    []int64{19},
+			alpha:        1.25,
+			beta:         0.5,
+			expectPacked: true,
+		},
+		{
+			name:         "gemm_transB1_bias",
+			op:           "Gemm",
+			inputShape:   []int64{5, 24},
+			weightShape:  []int64{17, 24},
+			biasShape:    []int64{17},
+			transB:       1,
+			alpha:        1,
+			beta:         1,
+			expectPacked: true,
+		},
+		{
+			name:         "gemm_transA1_skips_packing",
+			op:           "Gemm",
+			inputShape:   []int64{24, 5},
+			weightShape:  []int64{24, 17},
+			biasShape:    []int64{17},
+			transA:       1,
+			alpha:        1,
+			beta:         1,
+			expectPacked: false,
+		},
+		{
+			name:         "matmul_2d",
+			op:           "MatMul",
+			inputShape:   []int64{7, 32},
+			weightShape:  []int64{32, 23},
+			expectPacked: true,
+		},
+		{
+			name:         "matmul_3d",
+			op:           "MatMul",
+			inputShape:   []int64{2, 5, 32},
+			weightShape:  []int64{32, 21},
+			expectPacked: true,
+		},
+		{
+			name:         "matmul_4d",
+			op:           "MatMul",
+			inputShape:   []int64{2, 3, 4, 16},
+			weightShape:  []int64{16, 13},
+			expectPacked: true,
+		},
+	}
+
+	for idx, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inElems := int64(1)
+			for _, d := range tt.inputShape {
+				inElems *= d
+			}
+
+			wElems := tt.weightShape[0] * tt.weightShape[1]
+			inits := []*onnxpb.TensorProto{
+				makeFloatInitializer("w", tt.weightShape, deterministicFloats(int(wElems), 6100+idx*10)),
+			}
+			nodeInputs := []string{"x", "w"}
+			var attrs []*onnxpb.AttributeProto
+			if tt.op == "Gemm" {
+				if len(tt.biasShape) > 0 {
+					inits = append(inits, makeFloatInitializer("b", tt.biasShape, deterministicFloats(int(tt.biasShape[0]), 6101+idx*10)))
+					nodeInputs = append(nodeInputs, "b")
+				}
+
+				attrs = []*onnxpb.AttributeProto{
+					{Name: proto.String("transA"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(tt.transA)},
+					{Name: proto.String("transB"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(tt.transB)},
+					{Name: proto.String("alpha"), Type: onnxpb.AttributeProto_FLOAT.Enum(), F: proto.Float32(tt.alpha)},
+					{Name: proto.String("beta"), Type: onnxpb.AttributeProto_FLOAT.Enum(), F: proto.Float32(tt.beta)},
+				}
+			}
+
+			wire := &onnxpb.ModelProto{
+				IrVersion:   proto.Int64(8),
+				OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(17)}},
+				Graph: &onnxpb.GraphProto{
+					Name:        proto.String(tt.name),
+					Input:       []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", tt.inputShape)},
+					Output:      []*onnxpb.ValueInfoProto{{Name: proto.String("y"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(1)}}}}},
+					Initializer: inits,
+					Node: []*onnxpb.NodeProto{
+						{Name: proto.String("op"), OpType: proto.String(tt.op), Input: nodeInputs, Output: []string{"y"}, Attribute: attrs},
+					},
+				},
+			}
+
+			data := modelBytes(t, wire)
+			packedModel := loadedModel(t, data, Options{})
+			hasPacked := packedModel.plan.preparedWeight(0) != nil
+			if hasPacked != tt.expectPacked {
+				t.Fatalf("preparedWeight(0) != nil = %v, want %v", hasPacked, tt.expectPacked)
+			}
+
+			// Load a fallback copy with tight MaxLoadBytes that skips optional packing.
+			minLoad := packedModel.plan.loadBytes - packedModel.plan.callBytes
+			unpackedModel := loadedModel(t, data, Options{Limits: Limits{MaxLoadBytes: minLoad}})
+			if unpackedModel.plan.preparedWeight(0) != nil {
+				t.Fatalf("expected tight load budget to skip CPU weight packing")
+			}
+
+			x := floatTensor(t, tt.inputShape, deterministicFloats(int(inElems), 6102+idx*10))
+			inputs := map[string]*Tensor{"x": x}
+			packedOut, err := modelSession(t, packedModel).Run(context.Background(), inputs, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			unpackedOut, err := modelSession(t, unpackedModel).Run(context.Background(), inputs, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			compareOutputsAgainstCPU(t, unpackedOut, packedOut, 1e-5, 1e-5)
+		})
+	}
+}
+
+func TestPreparedCPUWeightsDynamicBatchAndSharedConstant(t *testing.T) {
+	// Graph with dynamic batch dimension and a shared [16, 16] constant used in
+	// two MatMul steps and one Add step.
+	const dim int64 = 16
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(17)}},
+		Graph: &onnxpb.GraphProto{
+			Name: proto.String("dynamic_shared_weight"),
+			Input: []*onnxpb.ValueInfoProto{
+				makeDynamicFloatValueInfo("x", "batch", dim),
+				makeFixedFloatValueInfo("y", []int64{dim, dim}),
+			},
+			Output: []*onnxpb.ValueInfoProto{
+				{Name: proto.String("z"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(1)}}}},
+				{Name: proto.String("sum"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(1)}}}},
+			},
+			Initializer: []*onnxpb.TensorProto{
+				makeFloatInitializer("w", []int64{dim, dim}, deterministicFloats(int(dim*dim), 6201)),
+			},
+			Node: []*onnxpb.NodeProto{
+				{Name: proto.String("mm1"), OpType: proto.String("MatMul"), Input: []string{"x", "w"}, Output: []string{"h"}},
+				{Name: proto.String("mm2"), OpType: proto.String("MatMul"), Input: []string{"h", "w"}, Output: []string{"z"}},
+				{Name: proto.String("add_w"), OpType: proto.String("Add"), Input: []string{"y", "w"}, Output: []string{"sum"}},
+			},
+		},
+	}
+
+	data := modelBytes(t, wire)
+	packedModel := loadedModel(t, data, Options{})
+	w0 := packedModel.plan.preparedWeight(0)
+	w1 := packedModel.plan.preparedWeight(1)
+	if w0 == nil || w1 == nil {
+		t.Fatalf("expected dynamic-batch MatMul steps to have packed weights, got w0=%v w1=%v", w0, w1)
+	}
+
+	if w0 != w1 {
+		t.Fatalf("expected shared constant weight to be deduplicated across MatMul steps")
+	}
+
+	minLoad := packedModel.plan.loadBytes - packedModel.plan.callBytes
+	unpackedModel := loadedModel(t, data, Options{Limits: Limits{MaxLoadBytes: minLoad}})
+	packedSess := modelSession(t, packedModel)
+	unpackedSess := modelSession(t, unpackedModel)
+	y := floatTensor(t, []int64{dim, dim}, deterministicFloats(int(dim*dim), 6202))
+
+	for _, batch := range []int64{1, 7, 16, 0} {
+		var xValues []float32
+		if batch > 0 {
+			xValues = deterministicFloats(int(batch*dim), 6210+int(batch))
+		}
+
+		x := floatTensor(t, []int64{batch, dim}, xValues)
+		inputs := map[string]*Tensor{"x": x, "y": y}
+		packedOut, err := packedSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatalf("batch=%d packed run: %v", batch, err)
+		}
+
+		unpackedOut, err := unpackedSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatalf("batch=%d unpacked run: %v", batch, err)
+		}
+
+		compareOutputsAgainstCPU(t, unpackedOut, packedOut, 1e-5, 1e-5)
+	}
+}
+
+func TestPreparedCPUWeightsLoadBudgetFallback(t *testing.T) {
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(17)}},
+		Graph: &onnxpb.GraphProto{
+			Name:   proto.String("weight_budget_fallback"),
+			Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{4, 32})},
+			Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{4, 64})},
+			Initializer: []*onnxpb.TensorProto{
+				makeFloatInitializer("w", []int64{32, 64}, deterministicFloats(32*64, 6301)),
+			},
+			Node: []*onnxpb.NodeProto{
+				{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"x", "w"}, Output: []string{"y"}},
+			},
+		},
+	}
+
+	data := modelBytes(t, wire)
+	baseline := loadedModel(t, data, Options{})
+	if baseline.plan.preparedWeight(0) == nil {
+		t.Fatal("expected baseline model to pack weight under default limits")
+	}
+
+	tightLimit := baseline.plan.loadBytes - 1
+	limited := loadedModel(t, data, Options{Limits: Limits{MaxLoadBytes: tightLimit}})
+	if limited.plan.loadBytes > tightLimit {
+		t.Fatalf("limited loadBytes %d exceeded MaxLoadBytes %d", limited.plan.loadBytes, tightLimit)
+	}
+
+	if limited.plan.preparedWeight(0) != nil {
+		t.Fatal("expected tight MaxLoadBytes to skip CPU weight packing gracefully")
+	}
+
+	inputs := map[string]*Tensor{"x": floatTensor(t, []int64{4, 32}, deterministicFloats(4*32, 6302))}
+	baseOut, err := modelSession(t, baseline).Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	limOut, err := modelSession(t, limited).Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	compareOutputsAgainstCPU(t, limOut, baseOut, 1e-5, 1e-5)
+}
