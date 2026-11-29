@@ -17,7 +17,7 @@ import (
 
 func TestCapabilitiesCanonicalManifest(t *testing.T) {
 	records := Capabilities()
-	if len(records) != 78 {
+	if len(records) != 96 {
 		t.Fatalf("capability count = %d", len(records))
 	}
 
@@ -29,15 +29,15 @@ func TestCapabilitiesCanonicalManifest(t *testing.T) {
 
 		if record.Status == "implemented" {
 			implemented++
-			if record.MinOpset == 20 && record.Task != "ONNX-07" {
+			if record.MinOpset == 20 && record.Task != "ONNX-07" && record.Task != "ONNX-12" {
 				t.Fatalf("unexpected opset-20 profile task: %+v", record)
 			}
 
-			if record.MinOpset == 17 && record.Task != "RT-17" && !(record.Operator == "LayerNormalization" && record.Task == "RT-19") {
+			if record.MinOpset == 17 && record.Task != "RT-17" && record.Task != "ONNX-12" && !(record.Operator == "LayerNormalization" && record.Task == "RT-19") {
 				t.Fatalf("unexpected profile task: %+v", record)
 			}
 
-			if record.MinOpset == 13 && (record.Operator == "Identity" && record.Task != "RT-07" || record.Operator != "Identity" && record.Task != "RT-09" && record.Task != "RT-12" && record.Task != "RT-13") {
+			if record.MinOpset == 13 && (record.Operator == "Identity" && record.Task != "RT-07" || record.Operator != "Identity" && record.Task != "RT-09" && record.Task != "RT-12" && record.Task != "RT-13" && record.Task != "ONNX-12") {
 				t.Fatalf("unexpected implemented operator: %+v", record)
 			}
 		}
@@ -47,7 +47,7 @@ func TestCapabilitiesCanonicalManifest(t *testing.T) {
 		}
 	}
 
-	if implemented != 78 {
+	if implemented != 96 {
 		t.Fatalf("implemented count = %d", implemented)
 	}
 

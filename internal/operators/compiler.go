@@ -170,11 +170,11 @@ func (c *compiler) node(node graph.Node) (err error) {
 	step.Domain, step.Operator = node.Domain, node.Operator
 	step.Opset, step.SchemaVersion = c.plan.metadata.Opset, record.SchemaVersion
 	step.DocString, step.Metadata = node.DocString, node.Metadata
-	for _, name := range node.Inputs {
+	for slot, name := range node.Inputs {
 		index := c.plan.indices[name]
 		if name == "" {
 			index = -1
-		} else if !acceptsType(record.DataTypes, c.plan.values[index].Info.DataType) {
+		} else if !acceptsInputType(node.Operator, record.SchemaVersion, slot, record.DataTypes, c.plan.values[index].Info.DataType) {
 			return fmt.Errorf("%w: input value %q type %v", graph.ErrUnsupported, name, c.plan.values[index].Info.DataType)
 		}
 
@@ -273,6 +273,8 @@ func (c *compiler) infer(node graph.Node, step *Step) (info graph.ValueInfo, con
 		}
 		if node.Operator == "LayerNormalization" {
 			info, err = inferNormalization(node, step, inputs)
+		} else if node.Operator == "ReduceMean" {
+			info, err = c.inferReduceMean(node, step, inputs)
 		} else if IsCNNOperator(node.Operator) {
 			info, err = inferCNN(node, step, inputs)
 		} else if IsShapeOperator(node.Operator) {
@@ -348,6 +350,57 @@ func (c *compiler) inferShape(node graph.Node, step *Step, inputs []graph.ValueI
 
 	planner := newShapePlanner(c.ctx, step, inputs, values, known)
 	return planner.infer(node)
+}
+
+func (c *compiler) inferReduceMean(node graph.Node, step *Step, inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
+	for _, attribute := range node.Attributes {
+		if attribute.Name == "axes" {
+			if len(attribute.Ints) > c.limits.MaxRank {
+				return info, fmt.Errorf("%w: ReduceMean axes length exceeds rank limit", graph.ErrLimit)
+			}
+
+			if err = c.reserve(int64(len(attribute.Ints)) * 8); err != nil {
+				return info, err
+			}
+		}
+	}
+
+	var (
+		axesValues []int64
+		axesKnown  bool
+	)
+
+	if step.SchemaVersion == 18 && len(step.Inputs) > 1 && step.Inputs[1] >= 0 {
+		if inputs[1].ShapeKnown && len(inputs[1].Dimensions) == 1 && inputs[1].Dimensions[0].Kind == graph.FixedDimension {
+			count := inputs[1].Dimensions[0].Value
+			if count > int64(c.limits.MaxRank) {
+				return info, fmt.Errorf("%w: ReduceMean axes length exceeds rank limit", graph.ErrLimit)
+			}
+
+			if err = c.reserve(count * 8); err != nil {
+				return info, err
+			}
+		}
+
+		constantInput := c.constants[step.Inputs[1]]
+		if constantInput != nil && constantInput.DataType() == tensor.Int64 {
+			if constantInput.Rank() != 1 {
+				return info, fmt.Errorf("%w: ReduceMean axes input must be rank 1", graph.ErrInvalidModel)
+			}
+
+			if err = c.reserve(constantInput.ByteSize()); err != nil {
+				return info, err
+			}
+
+			if axesValues, err = constantInput.Int64Values(); err != nil {
+				return info, err
+			}
+
+			axesKnown = true
+		}
+	}
+
+	return inferReduceMean(node, step, inputs, axesValues, axesKnown)
 }
 
 func (c *compiler) constantInfo(name string, constant *graph.Constant) (info graph.ValueInfo, err error) {
@@ -482,6 +535,14 @@ func concrete(info graph.ValueInfo) (known bool) {
 		}
 	}
 	return true
+}
+
+func acceptsInputType(operator string, schemaVersion int64, slot int, names []string, dataType tensor.DataType) (accepted bool) {
+	if operator == "ReduceMean" && schemaVersion == 18 && slot == 1 {
+		return dataType == tensor.Invalid || dataType == tensor.Int64
+	}
+
+	return acceptsType(names, dataType)
 }
 
 func acceptsType(names []string, dataType tensor.DataType) (accepted bool) {

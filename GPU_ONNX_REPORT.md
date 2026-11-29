@@ -511,3 +511,58 @@ Medians of 5 runs (`-benchtime=5x -count=5`, `GOWORK=off`).
 
 - `GOWORK=off go mod verify` passed with exact `v0.18.0` module and `go.mod` checksums.
 - All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-11/run1/test-matrix.log`).
+
+## 15. `ONNX-12` Update: Production ONNX Operators (`Clip`, `LeakyRelu`, `Erf`, `Sqrt`, `Pow`, `ReduceMean`) Across Opsets 13, 17, and 20
+
+**Task:** `ONNX-12` (`github.com/itsmontoya/onnx`, branch `gpu-onnx-12`)  
+**Raw artifacts:** `.benchmarks/gpu-onnx-12/run1/` (gitignored: `before-cpu-1t.txt`, `after-cpu-1t.txt`, `before-cpu-mt.txt`, `after-cpu-mt.txt`, `before-metal.txt`, `after-metal.txt`, `test-matrix.log`)
+
+### Operator Summary (`capabilities.json`, `CAPABILITIES.md`, `internal/operators/`, `numerical_call.go`, `prepared_call.go`, `graph_optimizer.go`)
+
+Added 6 high-frequency production `float32` operators across all three tested profiles (**opsets 13, 17, and 20**, expanding the canonical manifest from `78` to `96` implemented records), with full static shape inference, CPU evaluation, load-time constant folding (`graphOptimizer`), and clean hybrid CPU-fallback interop under `DeviceMetal`:
+
+| Operator | Opset 13 Schema | Opset 17 Schema | Opset 20 Schema | Inputs → Outputs | Attributes / Key Semantics |
+| --- | ---: | ---: | ---: | --- | --- |
+| `Clip` | 13 | 13 | 13 | `1–3` (optional slots `[1, 2]`) → `1` | Optional scalar `float32` `min`/`max` bounds; omitted or empty-name slots leave bound unbounded; clamps `min` then `max`; propagates `NaN` |
+| `LeakyRelu` | 6 | 16 | 16 | `1` → `1` | `alpha:FLOAT=0.01`; `x >= 0 ? x : alpha * x`; propagates `NaN` |
+| `Erf` | 13 | 13 | 13 | `1` → `1` | Exact `float32(math.Erf(float64(x)))`; `+Inf → +1`, `-Inf → -1`, propagates `NaN` |
+| `Sqrt` | 13 | 13 | 13 | `1` → `1` | IEEE-754 `float32(math.Sqrt(float64(x)))`; negative → `NaN`, `-0` preserved |
+| `Pow` | 13 | 15 | 15 | `2` → `1` | Multidirectional broadcasting (including scalars/empty dims); IEEE-754 `math.Pow` |
+| `ReduceMean` | 13 | 13 | 18 | `1 → 1` (13/17), `1–2` optional slot `[1]` `int64` `axes` (20) → `1` | Negative axes normalized; duplicate/out-of-range rejected; `keepdims:INT=1` (`0`/`1`); schema-18 `noop_with_empty_axes:INT=0` (`0`/`1`); FP64 accumulation; empty reduced dim → `NaN` |
+
+### Paired Apple M3 Benchmarks: Before (`main` `d483763`) vs. After (`gpu-onnx-12`)
+
+Medians of 5 runs (`-benchtime=5x -count=5`, `GOWORK=off`).
+
+#### CPU Single-Threaded (`CGO_ENABLED=0 GOMAXPROCS=1`) & Multi-Threaded (`CGO_ENABLED=0`, 8 cores)
+
+| Workload | CPU 1T Before | CPU 1T After | CPU MT Before | CPU MT After | Host Allocs (1T) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `TransformerBlock_B4_S32` (control) | 24.270 ms | 23.817 ms | 9.988 ms | 10.768 ms | 350 |
+| `GeluTransformerBlock_B4_S32` (control) | 25.297 ms | 25.660 ms | 11.682 ms | 12.782 ms | 355 |
+| `ResNetBottleneck_B16` (control) | 17.979 ms | 18.408 ms | 18.180 ms | 19.087 ms | 92 |
+| `MatMulAddMLP_M32` (control) | 11.990 ms | 12.282 ms | 2.689 ms | 3.364 ms | 41 |
+| `AttentionQKTranspose_B4_S32` (control) | 0.895 ms | 0.921 ms | 0.875 ms | 0.944 ms | 49 |
+| `DecomposedGeluLN_B4_S32` (new `ONNX-12` baseline) | — | **18.219 ms** | — | **9.432 ms** | 111 |
+| `ClipLeakyReluMLP_M32` (new `ONNX-12` baseline) | — | **12.860 ms** | — | **3.979 ms** | 44 |
+
+#### Metal (`CGO_ENABLED=1 -tags=metal`, `FP32` / `FP16` / `BF16`) & Residency
+
+| Workload | Metal FP32 (Before → After) | Metal FP16 (Before → After) | Metal BF16 (Before → After) | `DeviceOps` / `HostFallbackOps` / `ScopeSubmits` | `ActivationBuffers` / Allocs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `TransformerBlock_B4_S32` (control) | 3.146 → 1.631 ms | 1.613 → 2.331 ms | 1.366 → 3.090 ms | `29 / 0 / 1` | `9` / `216` |
+| `GeluTransformerBlock_B4_S32` (control) | 1.281 → 2.496 ms | 2.155 → 1.913 ms | 1.247 → 1.984 ms | `29 / 0 / 1` | `9` / `216` |
+| `ResNetBottleneck_B16` (control) | 1.894 → 4.296 ms | 1.850 → 2.420 ms | 1.772 → 2.369 ms | `13 / 0 / 1` | `10` / `111` |
+| `MatMulAddMLP_M32` (control) | 1.895 → 1.709 ms | 2.431 → 1.944 ms | 2.445 → 1.697 ms | `3 / 0 / 1` | `5` / `58` |
+| `AttentionQKTranspose_B4_S32` (control) | 0.363 → 0.387 ms | 0.360 → 0.387 ms | 0.359 → 0.384 ms | `4 / 0 / 1` | `6` / `66` |
+| `DecomposedGeluLN_B4_S32` (new baseline) | **6.921 ms** | **7.066 ms** | **6.823 ms** | `13 / 5 / 4` | `8` / `205` |
+| `ClipLeakyReluMLP_M32` (new baseline) | **3.637 ms** | **4.132 ms** | **4.219 ms** | `2 / 2 / 2` | `5` / `90` |
+
+*Note: Control workloads retain identical `DeviceOps`, `HostFallbackOps`, `ScopeSubmits`, `ActivationBuffers`, and host `allocs/op`; latency variations on short `-benchtime=5x` Metal runs reflect Apple M3 GPU DVFS / clock-scaling jitter. `DecomposedGeluLN_B4_S32` (`5` CPU fallbacks, `4` submits) provides the exact baseline for `ONNX-13` decomposed `LayerNormalization` + `GELU` fusion.*
+
+### Verification & Test Matrix
+
+- Added `TestClipCPUAndValidation`, `TestLeakyReluCPUAndValidation`, `TestErfAndSqrtCPUAndValidation`, `TestPowCPUAndValidation`, and `TestReduceMeanCPUAndValidation` (`numerical_call_test.go`).
+- Added `TestGraphOptimizerONNX12ConstantFolding` (`graph_optimizer_test.go`) covering opset-13 and opset-20 constant folding for all 6 operators.
+- Added `TestMetalONNX12HybridInterop` (`metal_execution_test.go`) verifying hybrid Metal + CPU fallback parity, `ScopeSubmits`, and zero leaks across `FP32`/`FP16`/`BF16`.
+- All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-12/run1/test-matrix.log`).

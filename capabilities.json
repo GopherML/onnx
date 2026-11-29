@@ -932,6 +932,183 @@
     },
     {
       "domain": "",
+      "operator": "Clip",
+      "schema_version": 13,
+      "min_opset": 13,
+      "max_opset": 13,
+      "status": "implemented",
+      "task": "ONNX-12",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 3,
+        "optional_slots": [
+          1,
+          2
+        ]
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 arbitrary rank including scalar/empty; optional scalar float32 min and max inputs",
+        "omitted or empty-name bound slots leave that bound unbounded; clamps min then max; propagates NaN"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "LeakyRelu",
+      "schema_version": 6,
+      "min_opset": 13,
+      "max_opset": 13,
+      "status": "implemented",
+      "task": "ONNX-12",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "alpha": {
+          "type": "FLOAT",
+          "required": false,
+          "default": 0.009999999776482582
+        }
+      },
+      "restrictions": [
+        "float32 arbitrary rank including scalar/empty; alpha defaults to float32 0.01; propagates NaN"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Erf",
+      "schema_version": 13,
+      "min_opset": 13,
+      "max_opset": 13,
+      "status": "implemented",
+      "task": "ONNX-12",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 arbitrary rank including scalar/empty; propagates NaN; +Inf maps to +1 and -Inf maps to -1"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Sqrt",
+      "schema_version": 13,
+      "min_opset": 13,
+      "max_opset": 13,
+      "status": "implemented",
+      "task": "ONNX-12",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 arbitrary rank including scalar/empty; IEEE-754 sqrt (negative maps to NaN, -0 preserved)"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Pow",
+      "schema_version": 13,
+      "min_opset": 13,
+      "max_opset": 13,
+      "status": "implemented",
+      "task": "ONNX-12",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 multidirectional broadcasting, including scalars/empty dimensions; IEEE-754 pow"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "ReduceMean",
+      "schema_version": 13,
+      "min_opset": 13,
+      "max_opset": 13,
+      "status": "implemented",
+      "task": "ONNX-12",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "axes": {
+          "type": "INTS",
+          "required": false
+        },
+        "keepdims": {
+          "type": "INT",
+          "required": false,
+          "default": 1
+        }
+      },
+      "restrictions": [
+        "float32 arbitrary rank including scalar/empty; negative axes normalized; duplicate or out-of-range axes rejected",
+        "omitted or empty axes reduce all axes; keepdims restricted to 0/1 (default 1); FP64 accumulation; empty reduction yields NaN"
+      ]
+    },
+    {
+      "domain": "",
       "operator": "Identity",
       "schema_version": 16,
       "min_opset": 17,
@@ -1862,6 +2039,183 @@
         "Scale and optional B must be unidirectionally broadcastable to X; Y preserves X shape",
         "optional Mean/InvStdDev slots preserve position; reduced dimensions retained as 1",
         "NN-12 ReduceMean/Sqrt/arithmetic composition; synchronous cancellation between kernels; conservative workspace reservations"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Clip",
+      "schema_version": 13,
+      "min_opset": 17,
+      "max_opset": 17,
+      "status": "implemented",
+      "task": "ONNX-12",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 3,
+        "optional_slots": [
+          1,
+          2
+        ]
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 arbitrary rank including scalar/empty; optional scalar float32 min and max inputs",
+        "omitted or empty-name bound slots leave that bound unbounded; clamps min then max; propagates NaN"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "LeakyRelu",
+      "schema_version": 16,
+      "min_opset": 17,
+      "max_opset": 17,
+      "status": "implemented",
+      "task": "ONNX-12",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "alpha": {
+          "type": "FLOAT",
+          "required": false,
+          "default": 0.009999999776482582
+        }
+      },
+      "restrictions": [
+        "float32 arbitrary rank including scalar/empty; alpha defaults to float32 0.01; propagates NaN"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Erf",
+      "schema_version": 13,
+      "min_opset": 17,
+      "max_opset": 17,
+      "status": "implemented",
+      "task": "ONNX-12",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 arbitrary rank including scalar/empty; propagates NaN; +Inf maps to +1 and -Inf maps to -1"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Sqrt",
+      "schema_version": 13,
+      "min_opset": 17,
+      "max_opset": 17,
+      "status": "implemented",
+      "task": "ONNX-12",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 arbitrary rank including scalar/empty; IEEE-754 sqrt (negative maps to NaN, -0 preserved)"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Pow",
+      "schema_version": 15,
+      "min_opset": 17,
+      "max_opset": 17,
+      "status": "implemented",
+      "task": "ONNX-12",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 multidirectional broadcasting, including scalars/empty dimensions; IEEE-754 pow"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "ReduceMean",
+      "schema_version": 13,
+      "min_opset": 17,
+      "max_opset": 17,
+      "status": "implemented",
+      "task": "ONNX-12",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "axes": {
+          "type": "INTS",
+          "required": false
+        },
+        "keepdims": {
+          "type": "INT",
+          "required": false,
+          "default": 1
+        }
+      },
+      "restrictions": [
+        "float32 arbitrary rank including scalar/empty; negative axes normalized; duplicate or out-of-range axes rejected",
+        "omitted or empty axes reduce all axes; keepdims restricted to 0/1 (default 1); FP64 accumulation; empty reduction yields NaN"
       ]
     },
     {
@@ -2830,6 +3184,187 @@
         "float32 arbitrary rank including scalar/empty",
         "approximate defaults to none (exact erf) or tanh; unknown values rejected",
         "propagates NaN; +Inf maps to +Inf and -Inf maps to 0"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Clip",
+      "schema_version": 13,
+      "min_opset": 20,
+      "max_opset": 20,
+      "status": "implemented",
+      "task": "ONNX-12",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 3,
+        "optional_slots": [
+          1,
+          2
+        ]
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 arbitrary rank including scalar/empty; optional scalar float32 min and max inputs",
+        "omitted or empty-name bound slots leave that bound unbounded; clamps min then max; propagates NaN"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "LeakyRelu",
+      "schema_version": 16,
+      "min_opset": 20,
+      "max_opset": 20,
+      "status": "implemented",
+      "task": "ONNX-12",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "alpha": {
+          "type": "FLOAT",
+          "required": false,
+          "default": 0.009999999776482582
+        }
+      },
+      "restrictions": [
+        "float32 arbitrary rank including scalar/empty; alpha defaults to float32 0.01; propagates NaN"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Erf",
+      "schema_version": 13,
+      "min_opset": 20,
+      "max_opset": 20,
+      "status": "implemented",
+      "task": "ONNX-12",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 arbitrary rank including scalar/empty; propagates NaN; +Inf maps to +1 and -Inf maps to -1"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Sqrt",
+      "schema_version": 13,
+      "min_opset": 20,
+      "max_opset": 20,
+      "status": "implemented",
+      "task": "ONNX-12",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 arbitrary rank including scalar/empty; IEEE-754 sqrt (negative maps to NaN, -0 preserved)"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Pow",
+      "schema_version": 15,
+      "min_opset": 20,
+      "max_opset": 20,
+      "status": "implemented",
+      "task": "ONNX-12",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 multidirectional broadcasting, including scalars/empty dimensions; IEEE-754 pow"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "ReduceMean",
+      "schema_version": 18,
+      "min_opset": 20,
+      "max_opset": 20,
+      "status": "implemented",
+      "task": "ONNX-12",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 2,
+        "optional_slots": [
+          1
+        ]
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "keepdims": {
+          "type": "INT",
+          "required": false,
+          "default": 1
+        },
+        "noop_with_empty_axes": {
+          "type": "INT",
+          "required": false,
+          "default": 0
+        }
+      },
+      "restrictions": [
+        "float32 arbitrary rank including scalar/empty; optional rank-one int64 axes input",
+        "negative axes normalized; duplicate or out-of-range axes rejected; keepdims and noop_with_empty_axes restricted to 0/1",
+        "omitted or empty axes reduce all axes unless noop_with_empty_axes=1 (identity); FP64 accumulation; empty reduction yields NaN"
       ]
     }
   ]

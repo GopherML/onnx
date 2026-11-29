@@ -3983,3 +3983,201 @@ func TestMetalPreTransposedSharedWeightAndDynamicBatch(t *testing.T) {
 		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 5e-3, 5e-3)
 	}
 }
+
+func TestMetalONNX12HybridInterop(t *testing.T) {
+	if !metalAvailable() {
+		t.Skip("Metal device unavailable in this build or host")
+	}
+
+	t.Run("gemm_clip_leakyrelu_gemm", func(t *testing.T) {
+		const (
+			batch  int64 = 4
+			hidden int64 = 32
+		)
+
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("metal_clip_leakyrelu"),
+				Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{batch, hidden})},
+				Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{batch, hidden})},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("w1", []int64{hidden, hidden}, deterministicFloats(int(hidden*hidden), 8101)),
+					makeFloatInitializer("b1", []int64{hidden}, deterministicFloats(int(hidden), 8102)),
+					makeFloatInitializer("cmin", nil, []float32{-1.5}),
+					makeFloatInitializer("cmax", nil, []float32{1.5}),
+					makeFloatInitializer("w2", []int64{hidden, hidden}, deterministicFloats(int(hidden*hidden), 8103)),
+					makeFloatInitializer("b2", []int64{hidden}, deterministicFloats(int(hidden), 8104)),
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("g1"), OpType: proto.String("Gemm"), Input: []string{"x", "w1", "b1"}, Output: []string{"h1"}},
+					{Name: proto.String("clip"), OpType: proto.String("Clip"), Input: []string{"h1", "cmin", "cmax"}, Output: []string{"h2"}},
+					{
+						Name:      proto.String("lrelu"),
+						OpType:    proto.String("LeakyRelu"),
+						Input:     []string{"h2"},
+						Output:    []string{"h3"},
+						Attribute: []*onnxpb.AttributeProto{{Name: proto.String("alpha"), Type: onnxpb.AttributeProto_FLOAT.Enum(), F: proto.Float32(0.1)}},
+					},
+					{Name: proto.String("g2"), OpType: proto.String("Gemm"), Input: []string{"h3", "w2", "b2"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		inputs := map[string]*Tensor{"x": floatTensor(t, []int64{batch, hidden}, deterministicFloats(int(batch*hidden), 8105))}
+		cpuOut, err := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, prec := range []struct {
+			name string
+			wp   WeightPrecision
+			tol  float64
+		}{
+			{"FP32", WeightFloat32, 1e-4},
+			{"FP16", WeightFloat16, 1e-2},
+			{"BF16", WeightBFloat16, 5e-2},
+		} {
+			t.Run(prec.name, func(t *testing.T) {
+				gpuModel := loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: prec.wp}})
+				gpuSess := modelSession(t, gpuModel)
+				gpuOut, runErr := gpuSess.Run(context.Background(), inputs, RunOptions{})
+				if runErr != nil {
+					t.Fatal(runErr)
+				}
+
+				stats, statsErr := gpuSess.GPUStats()
+				if statsErr != nil || stats.DeviceOps != 2 || stats.HostFallbackOps != 2 || stats.ScopeSubmits != 2 {
+					t.Fatalf("unexpected hybrid stats: %+v err=%v", stats, statsErr)
+				}
+
+				compareOutputsAgainstCPU(t, cpuOut, gpuOut, prec.tol, prec.tol)
+			})
+		}
+	})
+
+	t.Run("decomposed_layernorm_and_gelu_hybrid", func(t *testing.T) {
+		data := buildDecomposedGeluLNGraph(t, 2, 8, 32, 64)
+		inputs := map[string]*Tensor{"x": floatTensor(t, []int64{2, 8, 32}, deterministicFloats(2*8*32, 8201))}
+		cpuOut, err := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuModel := loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat32}})
+		gpuSess := modelSession(t, gpuModel)
+		gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		stats, err := gpuSess.GPUStats()
+		if err != nil || stats.DeviceOps == 0 || stats.HostFallbackOps != 5 || stats.ScopeSubmits < 2 {
+			t.Fatalf("unexpected decomposed hybrid stats: %+v err=%v", stats, err)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-4, 1e-4)
+	})
+
+	t.Run("opset20_reducemean_between_metal_ops", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(20)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("metal_opset20_rm"),
+				Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{4, 16})},
+				Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{4, 1})},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("w", []int64{16, 16}, deterministicFloats(16*16, 8301)),
+					{Name: proto.String("axes"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{-1}},
+					makeFloatInitializer("bias", nil, []float32{0.5}),
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"x", "w"}, Output: []string{"h1"}},
+					{Name: proto.String("rm"), OpType: proto.String("ReduceMean"), Input: []string{"h1", "axes"}, Output: []string{"h2"}},
+					{Name: proto.String("add"), OpType: proto.String("Add"), Input: []string{"h2", "bias"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		inputs := map[string]*Tensor{"x": floatTensor(t, []int64{4, 16}, deterministicFloats(4*16, 8302))}
+		cpuOut, err := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuModel := loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat32}})
+		gpuSess := modelSession(t, gpuModel)
+		gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		stats, err := gpuSess.GPUStats()
+		if err != nil || stats.DeviceOps != 2 || stats.HostFallbackOps != 1 || stats.ScopeSubmits != 2 {
+			t.Fatalf("unexpected opset20 ReduceMean hybrid stats: %+v err=%v", stats, err)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-4, 1e-4)
+	})
+}
+
+// buildDecomposedGeluLNGraph constructs an opset-13 block with decomposed
+// LayerNormalization (ReduceMean -> Sub -> Pow -> ReduceMean -> Add -> Sqrt -> Div -> Mul -> Add)
+// followed by a two-layer FFN with decomposed exact-erf GELU (Div -> Erf -> Add -> Mul -> Mul).
+func buildDecomposedGeluLNGraph(tb testing.TB, batch, seqLen, hidden, ffn int64) (data []byte) {
+	tb.Helper()
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(13)}},
+		Graph: &onnxpb.GraphProto{
+			Name:   proto.String("decomposed_gelu_ln"),
+			Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{batch, seqLen, hidden})},
+			Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{batch, seqLen, hidden})},
+			Initializer: []*onnxpb.TensorProto{
+				makeFloatInitializer("two", nil, []float32{2}),
+				makeFloatInitializer("eps", nil, []float32{1e-5}),
+				makeFloatInitializer("gamma", []int64{hidden}, deterministicFloats(int(hidden), 8401)),
+				makeFloatInitializer("beta", []int64{hidden}, deterministicFloats(int(hidden), 8402)),
+				makeFloatInitializer("w1", []int64{hidden, ffn}, deterministicFloats(int(hidden*ffn), 8403)),
+				makeFloatInitializer("b1", []int64{ffn}, deterministicFloats(int(ffn), 8404)),
+				makeFloatInitializer("sqrt2", nil, []float32{float32(math.Sqrt2)}),
+				makeFloatInitializer("one", nil, []float32{1}),
+				makeFloatInitializer("half", nil, []float32{0.5}),
+				makeFloatInitializer("w2", []int64{ffn, hidden}, deterministicFloats(int(ffn*hidden), 8405)),
+				makeFloatInitializer("b2", []int64{hidden}, deterministicFloats(int(hidden), 8406)),
+			},
+			Node: []*onnxpb.NodeProto{
+				{Name: proto.String("ln_mean"), OpType: proto.String("ReduceMean"), Input: []string{"x"}, Output: []string{"mean"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axes"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{-1}}}},
+				{Name: proto.String("ln_sub"), OpType: proto.String("Sub"), Input: []string{"x", "mean"}, Output: []string{"centered"}},
+				{Name: proto.String("ln_pow"), OpType: proto.String("Pow"), Input: []string{"centered", "two"}, Output: []string{"sq"}},
+				{Name: proto.String("ln_var"), OpType: proto.String("ReduceMean"), Input: []string{"sq"}, Output: []string{"variance"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axes"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{-1}}}},
+				{Name: proto.String("ln_add_eps"), OpType: proto.String("Add"), Input: []string{"variance", "eps"}, Output: []string{"var_eps"}},
+				{Name: proto.String("ln_sqrt"), OpType: proto.String("Sqrt"), Input: []string{"var_eps"}, Output: []string{"std"}},
+				{Name: proto.String("ln_div"), OpType: proto.String("Div"), Input: []string{"centered", "std"}, Output: []string{"normed"}},
+				{Name: proto.String("ln_mul"), OpType: proto.String("Mul"), Input: []string{"normed", "gamma"}, Output: []string{"scaled"}},
+				{Name: proto.String("ln_add"), OpType: proto.String("Add"), Input: []string{"scaled", "beta"}, Output: []string{"ln_out"}},
+				{Name: proto.String("ffn_mm1"), OpType: proto.String("MatMul"), Input: []string{"ln_out", "w1"}, Output: []string{"ffn_mm1_out"}},
+				{Name: proto.String("ffn_b1"), OpType: proto.String("Add"), Input: []string{"ffn_mm1_out", "b1"}, Output: []string{"ffn_pre"}},
+				{Name: proto.String("gelu_div"), OpType: proto.String("Div"), Input: []string{"ffn_pre", "sqrt2"}, Output: []string{"g_div"}},
+				{Name: proto.String("gelu_erf"), OpType: proto.String("Erf"), Input: []string{"g_div"}, Output: []string{"g_erf"}},
+				{Name: proto.String("gelu_add"), OpType: proto.String("Add"), Input: []string{"g_erf", "one"}, Output: []string{"g_add"}},
+				{Name: proto.String("gelu_mul1"), OpType: proto.String("Mul"), Input: []string{"ffn_pre", "g_add"}, Output: []string{"g_mul1"}},
+				{Name: proto.String("gelu_mul2"), OpType: proto.String("Mul"), Input: []string{"g_mul1", "half"}, Output: []string{"ffn_act"}},
+				{Name: proto.String("ffn_mm2"), OpType: proto.String("MatMul"), Input: []string{"ffn_act", "w2"}, Output: []string{"ffn_mm2_out"}},
+				{Name: proto.String("ffn_b2"), OpType: proto.String("Add"), Input: []string{"ffn_mm2_out", "b2"}, Output: []string{"y"}},
+			},
+		},
+	}
+
+	var err error
+	if data, err = proto.Marshal(wire); err != nil {
+		tb.Fatal(err)
+	}
+
+	return data
+}
