@@ -696,3 +696,28 @@ Measured **live** on this Apple M3 host using `/opt/homebrew/opt/onnxruntime/lib
 
 - `GOWORK=off go mod verify` passed; `go.sum` matches the immutable `v0.19.0` module (`h1:i15hwXDOKkgQVDsGGUtbY5oCNYpxEEPwUtInOqcUbyU=`) and `go.mod` (`h1:SafbkuDehVErsuJAL5FHFsLhKJbeh/OI3ItvbmwDafw=`) checksums.
 - All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-14/run1/test-matrix.log`).
+
+## 18. `ONNX-15` Update: `Slice`, `Split`, and `ConstantOfShape` Across Opsets 13/17/20
+
+**Task:** `ONNX-15` (`github.com/itsmontoya/onnx`, branch `gpu-onnx-15`)  
+**Raw artifacts:** `.benchmarks/gpu-onnx-15/run1/` (gitignored: `cpu-1t.txt`, `cpu-mt.txt`, `metal.txt`, `test-matrix.log`)
+
+### Design Summary (`capabilities.json`, `CAPABILITIES.md`, `internal/operators/`, `shape_call.go`, `split_call.go`, `evaluation.go`, `graph_optimizer.go`)
+
+- **Manifest & Registry (`96 → 105` implemented records across opsets 13, 17, 20):**
+  - **`Slice` (schema 13 for opsets 13/17/20):** `float32`/`int64` data (rank `>= 1`) with rank-1 `int64` `starts`, `ends`, optional `axes` (default `[0..k-1]`), and optional `steps` (default `1`, nonzero). Implements exact `Slice-13` overflow-safe index clamping (`math.MinInt64`/`math.MaxInt64`), negative-step reversal, static shape inference (preserving dtype, rank, and unsliced dims when `axes` is known), and load-time constant folding.
+  - **`Split` (schema 13 for opsets 13/17; schema 18 for opset 20):** Multi-output `float32`/`int64` splitting along normalized `axis` (default `0`). Schema 13 requires even division when `split` is omitted; schema 18 supports optional `num_outputs` (mutually exclusive with `split`) with ceiling chunking (`1 + (dim-1)/num_outputs`) and trailing remainder (`7/3 → [3,3,1]`, `5/3 → [2,2,1]`, `0/3 → [0,0,0]`, `2/3 → [1,1,0]`). Per-slot static shape inference in `internal/operators/compiler.go` and multi-output execution via `splitCall` (`split_call.go`) / `evaluation.split` (`evaluation.go`) with exact budget accounting and zero leaks.
+  - **`ConstantOfShape` (schema 9 for opsets 13/17/20):** Rank-1 nonnegative `int64` shape input (empty `[0]` produces rank-0 scalar output), optional single-element `float32`/`int64` `value` tensor attribute (default `float32 [0.0]`), preserving `-0.0` bits and exact `int64` values, enforcing `MaxRank`, `MaxDimension`, `MaxTensorBytes`, and `runBudget`, plus static shape inference and load-time constant folding (including `Shape -> Slice -> ConstantOfShape` pipelines).
+- **Metal Hybrid Interoperability (`TestMetalONNX15HybridInterop`):** Verified `Slice`, multi-output `Split`, and `ConstantOfShape` interoperate cleanly with `DeviceMetal` (`FP32`/`FP16`/`BF16`), with `6` `DeviceOps`, `5` `HostFallbackOps`, `2` `ScopeSubmits`, zero buffer/budget leaks, and exact parity against CPU.
+
+### Paired Apple M3 Benchmarks (`GOWORK=off`, `-benchtime=5x -count=5`, medians of 5 runs)
+
+| Workload | CPU 1T | CPU MT (8c) | Metal `FP32` | Metal `FP16` | Metal `BF16` | `DeviceOps` / `Fallback` / `Submits` | Host `allocs/op` (`1T` / `MT` / `Metal`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ONNX15SliceSplitHybrid_B4_S32` | 2.004 ms | 0.715 ms | 0.740 ms | **0.707 ms** | 1.115 ms | `6 / 5 / 2` | `143 / 161 / 156` |
+| `TransformerBlock_B4_S32` (control) | 21.961 ms | 8.836 ms | 1.689 ms | 1.656 ms | **1.400 ms** | `29 / 0 / 1` | `330 / 394 / 216` |
+| `ResNetBottleneck_B16` (control) | 16.750 ms | 10.143 ms | 1.846 ms | **1.777 ms** | 1.893 ms | `13 / 0 / 1` | `92 / 120 / 111` |
+
+### Verification & Test Matrix
+
+- All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-15/run1/test-matrix.log`).

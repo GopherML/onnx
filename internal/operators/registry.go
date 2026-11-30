@@ -91,9 +91,13 @@ func hasPlanner(record capability.Record) (supported bool) {
 			record.SchemaVersion == 16 && ((record.MinOpset == 17 && record.MaxOpset == 17) || (record.MinOpset == 20 && record.MaxOpset == 20))
 	}
 
-	if record.Operator == "ReduceMean" {
+	if record.Operator == "ReduceMean" || record.Operator == "Split" {
 		return record.SchemaVersion == 13 && ((record.MinOpset == 13 && record.MaxOpset == 13) || (record.MinOpset == 17 && record.MaxOpset == 17)) ||
 			record.SchemaVersion == 18 && record.MinOpset == 20 && record.MaxOpset == 20
+	}
+
+	if record.Operator == "ConstantOfShape" {
+		return record.SchemaVersion == 9
 	}
 
 	if IsCNNOperator(record.Operator) {
@@ -107,7 +111,7 @@ func hasPlanner(record capability.Record) (supported bool) {
 	}
 
 	switch record.Operator {
-	case "Identity", "Constant", "Add", "Sub", "Mul", "Div", "Pow", "MatMul", "Gemm", "Relu", "Sigmoid", "Tanh", "Clip", "LeakyRelu", "Erf", "Sqrt", "Softmax", "Shape", "Flatten", "Transpose", "Reshape", "Squeeze", "Unsqueeze", "Gather", "Concat":
+	case "Identity", "Constant", "Add", "Sub", "Mul", "Div", "Pow", "MatMul", "Gemm", "Relu", "Sigmoid", "Tanh", "Clip", "LeakyRelu", "Erf", "Sqrt", "Softmax", "Shape", "Flatten", "Transpose", "Reshape", "Squeeze", "Unsqueeze", "Gather", "Concat", "Slice":
 		return true
 	}
 	return false

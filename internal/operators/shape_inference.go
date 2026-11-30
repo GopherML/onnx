@@ -2,6 +2,7 @@ package operators
 
 import (
 	"fmt"
+	"math"
 	"slices"
 
 	"github.com/itsmontoya/neuralnetwork/tensor"
@@ -300,4 +301,117 @@ func validateBiasDimensions(bias, output []graph.Dimension) (err error) {
 		}
 	}
 	return nil
+}
+
+func inferSplit(node graph.Node, step *Step, inputs []graph.ValueInfo, splitValues []int64, splitKnown bool) (outputs []graph.ValueInfo, err error) {
+	step.Axis = 0
+	for _, attribute := range node.Attributes {
+		switch attribute.Name {
+		case "axis":
+			step.Axis = attribute.Int
+		case "num_outputs":
+			step.NumOutputs, step.NumOutputsSet = attribute.Int, true
+		}
+	}
+
+	numOutputs := len(step.Outputs)
+	hasSplit := len(step.Inputs) > 1 && step.Inputs[1] >= 0
+	if step.SchemaVersion == 18 {
+		if hasSplit && step.NumOutputsSet {
+			return nil, fmt.Errorf("%w: Split-18 forbids setting both split input and num_outputs attribute", graph.ErrInvalidModel)
+		}
+
+		if step.NumOutputsSet && (step.NumOutputs <= 0 || step.NumOutputs != int64(numOutputs)) {
+			return nil, fmt.Errorf("%w: Split-18 num_outputs %d must be positive and equal output count %d", graph.ErrInvalidModel, step.NumOutputs, numOutputs)
+		}
+	}
+
+	if hasSplit {
+		if inputs[1].DataType != tensor.Invalid && inputs[1].DataType != tensor.Int64 {
+			return nil, fmt.Errorf("%w: Split split input must be int64", graph.ErrInvalidModel)
+		}
+
+		if inputs[1].ShapeKnown {
+			if len(inputs[1].Dimensions) != 1 {
+				return nil, fmt.Errorf("%w: Split split input must have rank one", graph.ErrInvalidModel)
+			}
+
+			if inputs[1].Dimensions[0].Kind == graph.FixedDimension && inputs[1].Dimensions[0].Value != int64(numOutputs) {
+				return nil, fmt.Errorf("%w: Split split length %d differs from outputs %d", graph.ErrInvalidModel, inputs[1].Dimensions[0].Value, numOutputs)
+			}
+		}
+	}
+
+	var splitSum int64
+	if hasSplit && splitKnown {
+		if len(splitValues) != numOutputs {
+			return nil, fmt.Errorf("%w: Split split length %d differs from outputs %d", graph.ErrInvalidModel, len(splitValues), numOutputs)
+		}
+
+		for _, value := range splitValues {
+			if value < 0 {
+				return nil, fmt.Errorf("%w: Split size %d must be nonnegative", graph.ErrInvalidModel, value)
+			}
+
+			if value > math.MaxInt64-splitSum {
+				return nil, fmt.Errorf("%w: Split sizes overflow int64", graph.ErrInvalidModel)
+			}
+
+			splitSum += value
+		}
+	}
+
+	outputs = make([]graph.ValueInfo, numOutputs)
+	if !inputs[0].ShapeKnown {
+		for index := range outputs {
+			outputs[index] = graph.ValueInfo{DataType: inputs[0].DataType}
+		}
+
+		return outputs, nil
+	}
+
+	rank := len(inputs[0].Dimensions)
+	if rank == 0 {
+		return nil, fmt.Errorf("%w: Split input rank must be at least 1", graph.ErrInvalidModel)
+	}
+
+	var axis int
+	if axis, err = tensor.NormalizeAxis(step.Axis, rank); err != nil {
+		return nil, fmt.Errorf("%w: Split axis: %w", graph.ErrInvalidModel, err)
+	}
+
+	axisDims := make([]graph.Dimension, numOutputs)
+	inAxisDim := inputs[0].Dimensions[axis]
+	if hasSplit {
+		if splitKnown {
+			if inAxisDim.Kind == graph.FixedDimension && splitSum != inAxisDim.Value {
+				return nil, fmt.Errorf("%w: Split sizes sum %d differs from axis size %d", graph.ErrInvalidModel, splitSum, inAxisDim.Value)
+			}
+
+			for index, value := range splitValues {
+				axisDims[index] = fixed(value)
+			}
+		}
+	} else if inAxisDim.Kind == graph.FixedDimension {
+		var sizes []int64
+		if sizes, err = ResolveSplitSizes(inAxisDim.Value, numOutputs, step.SchemaVersion, nil, false); err != nil {
+			return nil, err
+		}
+
+		for index, size := range sizes {
+			axisDims[index] = fixed(size)
+		}
+	}
+
+	for index := range outputs {
+		dims := slices.Clone(inputs[0].Dimensions)
+		dims[axis] = axisDims[index]
+		outputs[index] = graph.ValueInfo{
+			DataType:   inputs[0].DataType,
+			ShapeKnown: true,
+			Dimensions: dims,
+		}
+	}
+
+	return outputs, nil
 }

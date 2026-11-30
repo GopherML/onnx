@@ -4356,3 +4356,138 @@ func TestMetalDecomposedTransformerBlockFusion(t *testing.T) {
 		})
 	}
 }
+
+func TestMetalONNX15HybridInterop(t *testing.T) {
+	if !metalAvailable() {
+		t.Skip("Metal device unavailable in this build or host")
+	}
+
+	const (
+		batch  int64 = 4
+		seqLen int64 = 8
+		dim    int64 = 32
+	)
+
+	// Pipeline:
+	// x -> MatMul(w_in) -> Split(axis=-1, [16, 16]) -> (h_a, h_b)
+	// h_a -> Slice(first 4 seq positions) -> MatMul(w_a) -> a_proj
+	// h_b -> Slice(last 4 seq positions) + ConstantOfShape([batch, 4, 16], fill=0.25) -> MatMul(w_b) -> b_proj
+	// a_proj + b_proj -> Relu -> y
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(20)}},
+		Graph: &onnxpb.GraphProto{
+			Name:   proto.String("metal_onnx15_hybrid"),
+			Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{batch, seqLen, dim})},
+			Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{batch, seqLen / 2, dim / 2})},
+			Initializer: []*onnxpb.TensorProto{
+				makeFloatInitializer("w_in", []int64{dim, dim}, deterministicFloats(int(dim*dim), 8701)),
+				makeFloatInitializer("w_a", []int64{dim / 2, dim / 2}, deterministicFloats(int((dim/2)*(dim/2)), 8702)),
+				makeFloatInitializer("w_b", []int64{dim / 2, dim / 2}, deterministicFloats(int((dim/2)*(dim/2)), 8703)),
+				{Name: proto.String("s_front"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{0}},
+				{Name: proto.String("e_front"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{seqLen / 2}},
+				{Name: proto.String("s_back"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{seqLen / 2}},
+				{Name: proto.String("e_back"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{seqLen}},
+				{Name: proto.String("ax1"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{1}},
+				{Name: proto.String("s_shape"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{0}},
+				{Name: proto.String("e_shape"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{3}},
+			},
+			Node: []*onnxpb.NodeProto{
+				{Name: proto.String("mm_in"), OpType: proto.String("MatMul"), Input: []string{"x", "w_in"}, Output: []string{"h_in"}},
+				{
+					Name:      proto.String("split"),
+					OpType:    proto.String("Split"),
+					Input:     []string{"h_in"},
+					Output:    []string{"h_a", "h_b"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(-1)}, {Name: proto.String("num_outputs"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(2)}},
+				},
+				{Name: proto.String("slice_a"), OpType: proto.String("Slice"), Input: []string{"h_a", "s_front", "e_front", "ax1"}, Output: []string{"a_slice"}},
+				{Name: proto.String("slice_b"), OpType: proto.String("Slice"), Input: []string{"h_b", "s_back", "e_back", "ax1"}, Output: []string{"b_slice"}},
+				// Dynamic Shape -> Slice -> ConstantOfShape (cannot be folded away because batch is dynamic if unfixed, or keep runtime ConstantOfShape by using dynamic shape).
+				{Name: proto.String("b_shape"), OpType: proto.String("Shape"), Input: []string{"b_slice"}, Output: []string{"b_dims"}},
+				{
+					Name:   proto.String("cos_offset"),
+					OpType: proto.String("ConstantOfShape"),
+					Input:  []string{"b_dims"},
+					Output: []string{"offset"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("value"), Type: onnxpb.AttributeProto_TENSOR.Enum(), T: makeFloatInitializer("fill", []int64{1}, []float32{0.25})},
+					},
+				},
+				{Name: proto.String("b_shift"), OpType: proto.String("Add"), Input: []string{"b_slice", "offset"}, Output: []string{"b_shifted"}},
+				{Name: proto.String("mm_a"), OpType: proto.String("MatMul"), Input: []string{"a_slice", "w_a"}, Output: []string{"a_proj"}},
+				{Name: proto.String("mm_b"), OpType: proto.String("MatMul"), Input: []string{"b_shifted", "w_b"}, Output: []string{"b_proj"}},
+				{Name: proto.String("merge"), OpType: proto.String("Add"), Input: []string{"a_proj", "b_proj"}, Output: []string{"sum"}},
+				{Name: proto.String("act"), OpType: proto.String("Relu"), Input: []string{"sum"}, Output: []string{"y"}},
+			},
+		},
+	}
+
+	// Make x dynamic on batch so Shape->ConstantOfShape executes at runtime!
+	wire.Graph.Input[0] = &onnxpb.ValueInfoProto{
+		Name: proto.String("x"),
+		Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{
+			ElemType: proto.Int32(1),
+			Shape: &onnxpb.TensorShapeProto{Dim: []*onnxpb.TensorShapeProto_Dimension{
+				{Value: &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "batch"}},
+				{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: seqLen}},
+				{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: dim}},
+			}},
+		}}},
+	}
+	wire.Graph.Output[0] = &onnxpb.ValueInfoProto{
+		Name: proto.String("y"),
+		Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{
+			ElemType: proto.Int32(1),
+			Shape: &onnxpb.TensorShapeProto{Dim: []*onnxpb.TensorShapeProto_Dimension{
+				{Value: &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "batch"}},
+				{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: seqLen / 2}},
+				{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: dim / 2}},
+			}},
+		}}},
+	}
+
+	data := modelBytes(t, wire)
+	inputs := map[string]*Tensor{
+		"x": floatTensor(t, []int64{batch, seqLen, dim}, deterministicFloats(int(batch*seqLen*dim), 8704)),
+	}
+
+	cpuOut, err := modelSession(t, loadedModel(t, data, Options{Limits: largeModelLimits()})).Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, prec := range []struct {
+		name string
+		wp   WeightPrecision
+		tol  float64
+	}{
+		{"FP32", WeightFloat32, 1e-4},
+		{"FP16", WeightFloat16, 2e-2},
+		{"BF16", WeightBFloat16, 1e-1},
+	} {
+		t.Run(prec.name, func(t *testing.T) {
+			gpuModel := loadedModel(t, data, Options{
+				Limits:    largeModelLimits(),
+				Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: prec.wp},
+			})
+			gpuSess := modelSession(t, gpuModel)
+			for repeat := 0; repeat < 2; repeat++ {
+				gpuOut, runErr := gpuSess.Run(context.Background(), inputs, RunOptions{})
+				if runErr != nil {
+					t.Fatal(runErr)
+				}
+
+				compareOutputsAgainstCPU(t, cpuOut, gpuOut, prec.tol, prec.tol)
+			}
+
+			stats, statsErr := gpuSess.GPUStats()
+			// DeviceOps: mm_in, b_shift, mm_a, mm_b, merge, act = 6.
+			// HostFallbackOps: split, slice_a, slice_b, b_shape, cos_offset = 5.
+			// ScopeSubmits: mm_in (1) -> host fallback -> b_shift..act (2).
+			if statsErr != nil || stats.DeviceOps != 6 || stats.HostFallbackOps != 5 || stats.ScopeSubmits != 2 {
+				t.Fatalf("unexpected Metal ONNX-15 hybrid stats (%s): %+v err=%v", prec.name, stats, statsErr)
+			}
+		})
+	}
+}

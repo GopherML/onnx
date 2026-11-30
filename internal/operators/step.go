@@ -40,6 +40,11 @@ type Step struct {
 	Approximate       string
 	Permutation       []int64
 	PermutationSet    bool
+	NumOutputs        int64
+	NumOutputsSet     bool
+	FillType          tensor.DataType
+	FillFloat32       float32
+	FillInt64         int64
 }
 
 func (s Step) clone() (out Step) {
