@@ -620,3 +620,79 @@ Medians of 5 runs (`-benchtime=5x -count=5`, `GOWORK=off`).
 - Added `TestMetalDecomposedTransformerBlockFusion` (`HostFallbackOps == 0`, `ScopeSubmits == 1`, `DeviceOps == 29` across `FP32`/`FP16`/`BF16`) and updated `TestMetalONNX12HybridInterop/decomposed_layernorm_and_gelu_hybrid` in `metal_execution_test.go`.
 - Added `TestCPUTransposeMatMulFusionParityAndSafety` (2D explicit/omitted perm, 3D/4D batch broadcast, intervening-op lifetime extension, dynamic batch + empty-dim fallback, and safety negative cases) in `evaluation_test.go`.
 - All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-13/run1/test-matrix.log`).
+
+## 17. `ONNX-14` Update: `neuralnetwork@v0.19.0` (`NN-34` 0 B/op `Transpose`/`Softmax` & `NN-35` Multi-Core NEON `Conv2D`) + ORT 1.22.2 Comparison
+
+**Task:** `ONNX-14` (`github.com/itsmontoya/onnx`, branch `gpu-onnx-14`)  
+**Upstream pin:** `github.com/itsmontoya/neuralnetwork@v0.19.0` (commit `2fddfdc822c40009c169655bb7252601462fae71`, module `h1:i15hwXDOKkgQVDsGGUtbY5oCNYpxEEPwUtInOqcUbyU=`, `go.mod` `h1:SafbkuDehVErsuJAL5FHFsLhKJbeh/OI3ItvbmwDafw=`, `GOWORK=off go mod verify` passed)  
+**Raw artifacts:** `.benchmarks/gpu-onnx-14/run1/` (gitignored: `before-mnist-1t.txt`, `after-mnist-1t.txt`, `before-mnist-mt.txt`, `after-mnist-mt.txt`, `before-cpu-1t.txt`, `after-cpu-1t.txt`, `before-cpu-mt.txt`, `after-cpu-mt.txt`, `before-metal.txt`, `after-metal.txt`, `after-metal-all-5x.txt`, `after-metal-all-20x.txt`, `ort-1.22.2-live.txt`, `test-matrix.log`)
+
+### Design Summary (`go.mod`, `go.sum`)
+
+- **Pinned `neuralnetwork@v0.19.0`:** Upgrades `github.com/itsmontoya/neuralnetwork` from `v0.18.0` to `v0.19.0` with zero ONNX-layer production code changes.
+  - **`NN-34` (CPU):** Delivers faster CPU `TransposeInto` and contiguous `SoftmaxInto` with `0 B/op` allocations, cutting **20 allocs/op** across all Transformer workloads and boosting `AttentionQKTranspose_B4_S32` by **1.20×** (1T) / **1.27×** (MT).
+  - **`NN-35` (CPU):** Delivers multi-core & `1×1` NEON GEMM CPU `Conv2DInto`, boosting multi-threaded CNN/ResNet workloads by **1.53×–1.89×** (`MNIST_CNN_B32` `1.89×`, `ResNetBottleneck_B16` `1.78×`, `ResNetBottleneck_B1` `1.53×`) and single-threaded `ResNetBottleneck` by **1.08×–1.14×** with zero MNIST allocation regression (`961 B/op`, `18 allocs/op`).
+
+### Paired Apple M3 Benchmarks: Before (`main` `e3add1a`, `v0.18.0`) vs. After (`gpu-onnx-14`, `v0.19.0`)
+
+Medians of 5 runs (`GOWORK=off`; `-benchtime=1s -count=5` for `BenchmarkMNIST`, `-benchtime=5x -count=5` for `BenchmarkMetalVsCPU`).
+
+#### CPU Single-Threaded (`CGO_ENABLED=0 GOMAXPROCS=1`) & Multi-Threaded (`CGO_ENABLED=0`, 8 cores)
+
+| Workload | CPU 1T Before (`v0.18.0`) | CPU 1T After (`v0.19.0`) | 1T Speedup | CPU MT Before (`v0.18.0`) | CPU MT After (`v0.19.0`) | MT Speedup | Host Allocs (`1T` / `MT`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchmarkMNIST` (control) | 45.51 µs | 46.57 µs | 0.98× | 46.81 µs | 46.84 µs | 1.00× | `18 → 18` / `18 → 18` (`961 B/op`) |
+| `ResNetBottleneck_B1` | 1.089 ms | **0.956 ms** | **1.14×** | 1.057 ms | **0.689 ms** | **1.53×** | `89 → 89` / `90 → 105` |
+| `ResNetBottleneck_B16` | 17.483 ms | **16.165 ms** | **1.08×** | 17.545 ms | **9.850 ms** | **1.78×** | `91 → 91` / `92 → 119` |
+| `MNIST_CNN_B32` | 1.576 ms | 1.593 ms | 0.99× | 1.566 ms | **0.829 ms** | **1.89×** | `53 → 53` / `53 → 71` |
+| `AttentionQKTranspose_B4_S32` | 0.843 ms | **0.702 ms** | **1.20×** | 0.827 ms | **0.652 ms** | **1.27×** | `424 → 424` / `424 → 424` |
+| `MatMulAddMLP_M1` (control) | 0.998 ms | 1.011 ms | 0.99× | 0.391 ms | **0.390 ms** | 1.00× | `41 → 41` / `57 → 57` |
+| `MatMulAddMLP_M32` (control) | 11.737 ms | 11.739 ms | 1.00× | 2.456 ms | 2.624 ms | 0.94× | `41 → 41` / `57 → 57` |
+| `TransformerBlock_B1_S16` | 2.972 ms | **2.861 ms** | **1.04×** | 1.527 ms | **1.365 ms** | **1.12×** | `350 → 330` / `388 → 367` (`-20a`) |
+| `TransformerBlock_B4_S32` | 22.221 ms | **21.770 ms** | **1.02×** | 9.530 ms | **8.543 ms** | **1.12×** | `350 → 330` / `398 → 378` (`-20a`) |
+| `GeluTransformerBlock_B1_S16` | 3.191 ms | **3.121 ms** | **1.02×** | 1.768 ms | **1.610 ms** | **1.10×** | `355 → 335` / `391 → 371` (`-20a`) |
+| `GeluTransformerBlock_B4_S32` | 23.972 ms | **23.514 ms** | **1.02×** | 11.336 ms | **10.290 ms** | **1.10×** | `355 → 335` / `403 → 383` (`-20a`) |
+| `PyTorchStyleBlock_B1_S16` | 3.522 ms | **3.418 ms** | **1.03×** | 2.101 ms | **1.986 ms** | **1.06×** | `417 → 397` / `453 → 433` (`-20a`) |
+| `PyTorchStyleBlock_B4_S32` | 26.849 ms | **26.448 ms** | **1.02×** | 14.324 ms | **13.004 ms** | **1.10×** | `388 → 368` / `436 → 416` (`-20a`) |
+| `DecomposedGeluLN_B4_S32` (`ONNX-13`, control) | 15.972 ms | **15.963 ms** | 1.00× | 7.033 ms | 7.197 ms | 0.98× | `120 → 120` / `136 → 136` |
+| `DecomposedTransformerBlock_B4_S32` (`ONNX-13`) | 24.622 ms | **23.713 ms** | **1.04×** | 11.585 ms | **10.480 ms** | **1.11×** | `735 → 715` / `783 → 763` (`-20a`) |
+
+#### Metal Control (`CGO_ENABLED=1 -tags=metal`, `FP32` / `FP16` / `BF16`, `-benchtime=5x -count=5`)
+
+| Workload | Metal FP32 (Before → After) | Metal FP16 (Before → After) | Metal BF16 (Before → After) | `DeviceOps` / `Fallback` / `Submits` | Host `allocs/op` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `ResNetBottleneck_B16` | 1.929 → **1.889 ms** (1.02×) | 1.850 → **1.791 ms** (1.03×) | 1.707 → 1.744 ms (0.98×) | `13 / 0 / 1` (unchanged) | `111 → 111` |
+| `MatMulAddMLP_M1` | 0.864 → **0.838 ms** (1.03×) | 0.577 → 0.639 ms (0.90×) | 0.645 → 0.686 ms (0.94×) | `3 / 0 / 1` (unchanged) | `58 → 58` |
+| `MatMulAddMLP_M32` | 2.535 → **1.523 ms** (1.66×) | 1.848 → 2.401 ms (0.77×)\* | 2.451 → **2.442 ms** (1.00×) | `3 / 0 / 1` (unchanged) | `58 → 58` |
+| `TransformerBlock_B4_S32` | 1.725 → 3.019 ms (0.57×)\* | 1.613 → **1.329 ms** (1.21×) | 1.307 → **1.219 ms** (1.07×) | `29 / 0 / 1` (unchanged) | `216 → 216` |
+| `GeluTransformerBlock_B4_S32` | 1.433 → **1.340 ms** (1.07×) | 1.501 → **1.177 ms** (1.27×) | 1.258 → 1.449 ms (0.87×)\* | `29 / 0 / 1` (unchanged) | `216 → 216` |
+| `PyTorchStyleBlock_B4_S32` | 3.035 → **1.843 ms** (1.65×) | 3.116 → 3.153 ms (0.99×) | 3.022 → **2.101 ms** (1.44×) | `30 / 0 / 1` (unchanged) | `217 → 217` |
+
+*\*Note: Individual `-benchtime=5x` Metal runs exhibit Apple M3 GPU DVFS clock-scaling jitter (`p > 0.05` across 17 of 18 pairs in `benchstat`; `PyTorchStyleBlock_B4_S32/FP32` `-39.3%`, `p=0.032`). Warmed `-benchtime=20x -count=5` verification on `v0.19.0` (`after-metal-all-20x.txt`) confirms steady-state `TransformerBlock_B4_S32` at `1.122–1.172 ms`, `MatMulAddMLP_M32` at `1.329–1.619 ms`, and `GeluTransformerBlock_B4_S32` at `1.126–1.165 ms`, with identical `DeviceOps`, `HostFallbackOps`, `ScopeSubmits`, `ActivationBuffers`, `ActivationBytes`, and `allocs/op` (zero Metal regression).*
+
+### ONNX Runtime 1.22.2 (`CPUExecutionProvider`, `opt=all`) vs. Go `onnx` (`v0.19.0`) on Apple M3
+
+Measured **live** on this Apple M3 host using `/opt/homebrew/opt/onnxruntime/lib/libonnxruntime.1.22.2.dylib` (`ORT_ENABLE_ALL`, `ORT_SEQUENTIAL`, `intra_op=1, inter_op=1` for ORT 1T and `intra_op=0, inter_op=1` for ORT MT; medians of 5 runs in `ort-1.22.2-live.txt`, matching the host's verified ORT 1.22.2 baselines). Go Metal best reports warmed `-benchtime=20x -count=5` medians (`after-metal-all-20x.txt`).
+
+| Workload | ORT 1.22.2 1T | ORT 1.22.2 MT | Go CPU 1T (`v0.19.0`) | Go CPU MT (`v0.19.0`) | Go Metal Best (`v0.19.0`) | Go 1T / ORT 1T | Go MT / ORT MT | Metal vs. ORT MT (vs. ORT 1T) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `MNIST` (`opt=none` `42.20 µs`) | 39.14 µs | 20.08 µs | 46.57 µs | 46.84 µs | — (CPU-only) | 1.19× | 2.33× | — |
+| `AttentionQKTranspose_B4_S32` | 0.108 ms | 0.034 ms | 0.702 ms | 0.652 ms | 0.359 ms (`BF16`) | 6.50× | 19.19× | 0.09× (0.30× vs 1T) |
+| `ResNetBottleneck_B1` | 0.382 ms | 0.126 ms | 0.956 ms | 0.689 ms | **0.358 ms** (`FP16`) | 2.50× | 5.46× | 0.35× (**1.07× faster vs 1T**) |
+| `ResNetBottleneck_B16` | 6.152 ms | 1.800 ms | 16.165 ms | 9.850 ms | **1.727 ms** (`BF16`) | 2.63× | 5.47× | **1.04× faster** (**3.56× vs 1T**) |
+| `MNIST_CNN_B32` | 1.200 ms | 0.489 ms | 1.593 ms | 0.829 ms | **0.585 ms** (`FP16`) | 1.33× | 1.70× | 0.84× (**2.05× faster vs 1T**) |
+| `MatMulAddMLP_M1` | 0.509 ms | 0.402 ms | 1.011 ms | **0.390 ms** | 0.618 ms (`BF16`) | 1.99× | **0.97× (Go faster)** | 0.65× (0.82× vs 1T) |
+| `MatMulAddMLP_M32` | 4.779 ms | 1.366 ms | 11.739 ms | 2.624 ms | **1.329 ms** (`FP32`) | 2.46× | 1.92× | **1.03× faster** (**3.60× vs 1T**) |
+| `TransformerBlock_B1_S16` | 0.965 ms | 0.305 ms | 2.861 ms | 1.365 ms | **0.806 ms** (`FP16`) | 2.97× | 4.48× | 0.38× (**1.20× faster vs 1T**) |
+| `TransformerBlock_B4_S32` | 7.596 ms | 2.292 ms | 21.770 ms | 8.543 ms | **1.122 ms** (`BF16`) | 2.87× | 3.73× | **2.04× faster** (**6.77× vs 1T**) |
+| `GeluTransformerBlock_B1_S16` | 1.006 ms | 0.304 ms | 3.121 ms | 1.610 ms | **0.810 ms** (`BF16`) | 3.10× | 5.30× | 0.38× (**1.24× faster vs 1T**) |
+| `GeluTransformerBlock_B4_S32` | 7.881 ms | 2.410 ms | 23.514 ms | 10.290 ms | **1.126 ms** (`BF16`) | 2.98× | 4.27× | **2.14× faster** (**7.00× vs 1T**) |
+| `PyTorchStyleBlock_B1_S16` | 1.007 ms | 0.308 ms | 3.418 ms | 1.986 ms | 1.184 ms (`BF16`) | 3.39× | 6.45× | 0.26× (0.85× vs 1T) |
+| `PyTorchStyleBlock_B4_S32` | 7.952 ms | 2.379 ms | 26.448 ms | 13.004 ms | **1.678 ms** (`BF16`) | 3.33× | 5.47× | **1.42× faster** (**4.74× vs 1T**) |
+| `DecomposedGeluLN_B4_S32` | 5.249 ms | 1.468 ms | 15.963 ms | 7.197 ms | **0.762 ms** (`FP16`) | 3.04× | 4.90× | **1.93× faster** (**6.89× vs 1T**) |
+| `DecomposedTransformerBlock_B4_S32` | 7.933 ms | 2.377 ms | 23.713 ms | 10.480 ms | **1.117 ms** (`BF16`) | 2.99× | 4.41× | **2.13× faster** (**7.10× vs 1T**) |
+
+### Verification & Test Matrix
+
+- `GOWORK=off go mod verify` passed; `go.sum` matches the immutable `v0.19.0` module (`h1:i15hwXDOKkgQVDsGGUtbY5oCNYpxEEPwUtInOqcUbyU=`) and `go.mod` (`h1:SafbkuDehVErsuJAL5FHFsLhKJbeh/OI3ItvbmwDafw=`) checksums.
+- All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-14/run1/test-matrix.log`).
