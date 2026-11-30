@@ -1213,6 +1213,103 @@
     },
     {
       "domain": "",
+      "operator": "Cast",
+      "schema_version": 13,
+      "min_opset": 13,
+      "max_opset": 13,
+      "status": "implemented",
+      "task": "ONNX-16",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "to": {
+          "type": "INT",
+          "required": true
+        }
+      },
+      "restrictions": [
+        "float32/int64 arbitrary rank including scalar/empty; to restricted to TensorProto.DataType 1 (FLOAT) or 7 (INT64)",
+        "preserves input shape and float32 bit patterns on same-dtype copy; int64->float32 uses IEEE-754 float32(v) and float32->int64 truncates toward zero"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Pad",
+      "schema_version": 13,
+      "min_opset": 13,
+      "max_opset": 13,
+      "status": "implemented",
+      "task": "ONNX-16",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 3,
+        "optional_slots": [
+          2
+        ]
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "mode": {
+          "type": "STRING",
+          "required": false,
+          "default": "constant"
+        }
+      },
+      "restrictions": [
+        "float32/int64 arbitrary rank including scalar/empty; rank-one int64 pads of length 2*rank; optional rank-0 constant_value matching data dtype",
+        "mode restricted to constant (default), reflect, or edge (wrap unsupported); negative pads supported; preserves float32 bit patterns and exact int64 values"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Expand",
+      "schema_version": 13,
+      "min_opset": 13,
+      "max_opset": 13,
+      "status": "implemented",
+      "task": "ONNX-16",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32/int64 arbitrary rank including scalar/empty; rank-one nonnegative int64 shape input",
+        "multidirectional NumPy-style broadcasting with input shape; preserves float32 bit patterns and exact int64 values"
+      ]
+    },
+    {
+      "domain": "",
       "operator": "Identity",
       "schema_version": 16,
       "min_opset": 17,
@@ -2424,6 +2521,103 @@
       "restrictions": [
         "rank-one nonnegative int64 shape input; empty [0] input produces rank-0 scalar output",
         "optional single-element dense float32/int64 value tensor attribute (default float32 [0.0]); enforces rank/dim/byte limits"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Cast",
+      "schema_version": 13,
+      "min_opset": 17,
+      "max_opset": 17,
+      "status": "implemented",
+      "task": "ONNX-16",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "to": {
+          "type": "INT",
+          "required": true
+        }
+      },
+      "restrictions": [
+        "float32/int64 arbitrary rank including scalar/empty; to restricted to TensorProto.DataType 1 (FLOAT) or 7 (INT64)",
+        "preserves input shape and float32 bit patterns on same-dtype copy; int64->float32 uses IEEE-754 float32(v) and float32->int64 truncates toward zero"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Pad",
+      "schema_version": 13,
+      "min_opset": 17,
+      "max_opset": 17,
+      "status": "implemented",
+      "task": "ONNX-16",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 3,
+        "optional_slots": [
+          2
+        ]
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "mode": {
+          "type": "STRING",
+          "required": false,
+          "default": "constant"
+        }
+      },
+      "restrictions": [
+        "float32/int64 arbitrary rank including scalar/empty; rank-one int64 pads of length 2*rank; optional rank-0 constant_value matching data dtype",
+        "mode restricted to constant (default), reflect, or edge (wrap unsupported); negative pads supported; preserves float32 bit patterns and exact int64 values"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Expand",
+      "schema_version": 13,
+      "min_opset": 17,
+      "max_opset": 17,
+      "status": "implemented",
+      "task": "ONNX-16",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32/int64 arbitrary rank including scalar/empty; rank-one nonnegative int64 shape input",
+        "multidirectional NumPy-style broadcasting with input shape; preserves float32 bit patterns and exact int64 values"
       ]
     },
     {
@@ -3681,6 +3875,109 @@
       "restrictions": [
         "rank-one nonnegative int64 shape input; empty [0] input produces rank-0 scalar output",
         "optional single-element dense float32/int64 value tensor attribute (default float32 [0.0]); enforces rank/dim/byte limits"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Cast",
+      "schema_version": 19,
+      "min_opset": 20,
+      "max_opset": 20,
+      "status": "implemented",
+      "task": "ONNX-16",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "saturate": {
+          "type": "INT",
+          "required": false,
+          "default": 1
+        },
+        "to": {
+          "type": "INT",
+          "required": true
+        }
+      },
+      "restrictions": [
+        "float32/int64 arbitrary rank including scalar/empty; to restricted to TensorProto.DataType 1 (FLOAT) or 7 (INT64); saturate restricted to 0/1 (default 1)",
+        "preserves input shape and float32 bit patterns on same-dtype copy; int64->float32 uses IEEE-754 float32(v) and float32->int64 truncates toward zero"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Pad",
+      "schema_version": 18,
+      "min_opset": 20,
+      "max_opset": 20,
+      "status": "implemented",
+      "task": "ONNX-16",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 4,
+        "optional_slots": [
+          2,
+          3
+        ]
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "mode": {
+          "type": "STRING",
+          "required": false,
+          "default": "constant"
+        }
+      },
+      "restrictions": [
+        "float32/int64 arbitrary rank including scalar/empty; rank-one int64 pads of length 2*k; optional rank-0 constant_value matching data dtype; optional rank-one int64 axes",
+        "mode restricted to constant (default), reflect, or edge (wrap unsupported); negative pads supported; preserves float32 bit patterns and exact int64 values"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Expand",
+      "schema_version": 13,
+      "min_opset": 20,
+      "max_opset": 20,
+      "status": "implemented",
+      "task": "ONNX-16",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32/int64 arbitrary rank including scalar/empty; rank-one nonnegative int64 shape input",
+        "multidirectional NumPy-style broadcasting with input shape; preserves float32 bit patterns and exact int64 values"
       ]
     }
   ]

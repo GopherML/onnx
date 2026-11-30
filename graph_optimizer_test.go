@@ -1889,3 +1889,131 @@ func TestGraphOptimizerONNX15ConstantFoldingAndSplitSafety(t *testing.T) {
 		compareOutputsAgainstCPU(t, unoptOut, optOut, 0, 0)
 	})
 }
+
+func TestGraphOptimizerONNX16ConstantFolding(t *testing.T) {
+	t.Run("pad_cast_expand_pipeline_folds_opset20", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(20)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("onnx16_fold_pipeline"),
+				Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{2, 4})},
+				Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{2, 4})},
+				Initializer: []*onnxpb.TensorProto{
+					{Name: proto.String("seed"), DataType: proto.Int32(7), Dims: []int64{1, 2}, Int64Data: []int64{1, 2}},
+					{Name: proto.String("pads"), DataType: proto.Int32(7), Dims: []int64{2}, Int64Data: []int64{1, 1}},
+					{Name: proto.String("axes"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{1}},
+					{Name: proto.String("exp_shape"), DataType: proto.Int32(7), Dims: []int64{2}, Int64Data: []int64{2, 4}},
+				},
+				Node: []*onnxpb.NodeProto{
+					{
+						Name:      proto.String("pad"),
+						OpType:    proto.String("Pad"),
+						Input:     []string{"seed", "pads", "", "axes"},
+						Output:    []string{"padded"},
+						Attribute: []*onnxpb.AttributeProto{{Name: proto.String("mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("reflect")}},
+					},
+					{
+						Name:      proto.String("cast"),
+						OpType:    proto.String("Cast"),
+						Input:     []string{"padded"},
+						Output:    []string{"casted"},
+						Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)}},
+					},
+					{Name: proto.String("expand"), OpType: proto.String("Expand"), Input: []string{"casted", "exp_shape"}, Output: []string{"bias"}},
+					{Name: proto.String("add"), OpType: proto.String("Add"), Input: []string{"x", "bias"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		unoptModel := loadUnoptimizedModel(t, data, Options{})
+		optModel := loadedModel(t, data, Options{})
+		if len(optModel.plan.steps) != 2 || optModel.plan.steps[0].Operator != "Constant" || optModel.plan.steps[1].Operator != "Add" {
+			t.Fatalf("expected Pad->Cast->Expand to fold to Constant + Add, got %+v", optModel.plan.steps)
+		}
+
+		inputs := map[string]*Tensor{"x": floatTensor(t, []int64{2, 4}, deterministicFloats(8, 9601))}
+		unoptOut, err := modelSession(t, unoptModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		optOut, err := modelSession(t, optModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		compareOutputsAgainstCPU(t, unoptOut, optOut, 0, 0)
+	})
+
+	t.Run("fold_cast_float32_to_int64_and_budget_guard", func(t *testing.T) {
+		int64Info := func(name string, dims []int64) *onnxpb.ValueInfoProto {
+			info := makeFixedFloatValueInfo(name, dims)
+			info.Type.GetTensorType().ElemType = proto.Int32(7)
+			return info
+		}
+
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("onnx16_fold_cast_budget"),
+				Input:  []*onnxpb.ValueInfoProto{int64Info("x", []int64{2, 3})},
+				Output: []*onnxpb.ValueInfoProto{int64Info("y", []int64{2, 3})},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("c", []int64{1, 3}, []float32{1.9, -2.7, 3.1}),
+					{Name: proto.String("exp_shape"), DataType: proto.Int32(7), Dims: []int64{2}, Int64Data: []int64{2, 3}},
+				},
+				Node: []*onnxpb.NodeProto{
+					{
+						Name:      proto.String("cast"),
+						OpType:    proto.String("Cast"),
+						Input:     []string{"c"},
+						Output:    []string{"c_i64"},
+						Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(7)}},
+					},
+					{Name: proto.String("expand"), OpType: proto.String("Expand"), Input: []string{"c_i64", "exp_shape"}, Output: []string{"exp"}},
+					{Name: proto.String("cast_back"), OpType: proto.String("Cast"), Input: []string{"exp"}, Output: []string{"exp_f32"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)}}},
+					{Name: proto.String("cast_x"), OpType: proto.String("Cast"), Input: []string{"x"}, Output: []string{"x_f32"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)}}},
+					{Name: proto.String("add"), OpType: proto.String("Add"), Input: []string{"x_f32", "exp_f32"}, Output: []string{"sum"}},
+					{Name: proto.String("cast_out"), OpType: proto.String("Cast"), Input: []string{"sum"}, Output: []string{"y"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(7)}}},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		unoptModel := loadUnoptimizedModel(t, data, Options{})
+		optModel := loadedModel(t, data, Options{})
+		if len(optModel.plan.steps) != 4 || optModel.plan.steps[0].Operator != "Constant" {
+			t.Fatalf("expected constant Cast->Expand->Cast to fold + 3 dynamic steps, got %+v", optModel.plan.steps)
+		}
+
+		inputs := map[string]*Tensor{"x": int64Tensor(t, []int64{2, 3}, []int64{10, 20, 30, 40, 50, 60})}
+		unoptOut, err := modelSession(t, unoptModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		optOut, err := modelSession(t, optModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gotUnopt, err := unoptOut[0].Tensor.Int64Values()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gotOpt, err := optOut[0].Tensor.Int64Values()
+		if err != nil || !slices.Equal(gotOpt, gotUnopt) {
+			t.Fatalf("folded output = %v (%v), want %v", gotOpt, err, gotUnopt)
+		}
+
+		// Tight MaxWorkspaceBytes gracefully skips folding without failing Load.
+		tightModel := loadedModel(t, data, Options{Limits: Limits{MaxWorkspaceBytes: 8}})
+		if len(tightModel.plan.steps) != 6 {
+			t.Fatalf("expected tight workspace to skip folding, got %d steps", len(tightModel.plan.steps))
+		}
+	})
+}

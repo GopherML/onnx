@@ -30,6 +30,8 @@ type shapePlanner struct {
 	values      []int64
 	known       bool
 	sliceInputs [4]sliceControl
+	padPads     sliceControl
+	padAxes     sliceControl
 }
 
 func (p *shapePlanner) infer(node graph.Node) (info graph.ValueInfo, err error) {
@@ -39,6 +41,10 @@ func (p *shapePlanner) infer(node graph.Node) (info graph.ValueInfo, err error) 
 
 	if node.Operator == "ConstantOfShape" {
 		return p.constantOfShape(node)
+	}
+
+	if node.Operator == "Cast" {
+		return p.cast(node)
 	}
 
 	p.step.Axis = 0
@@ -102,6 +108,10 @@ func (p *shapePlanner) infer(node graph.Node) (info graph.ValueInfo, err error) 
 		return p.concat(info)
 	case "Slice":
 		return p.slice(info)
+	case "Pad":
+		return p.pad(node, info)
+	case "Expand":
+		return p.expand(info)
 	}
 	return info, fmt.Errorf("%w: missing shape inference", graph.ErrUnsupported)
 }
@@ -626,6 +636,220 @@ func (p *shapePlanner) slice(info graph.ValueInfo) (out graph.ValueInfo, err err
 
 		outDim, _ := ResolveSliceAxis(inDim.Value, starts.values[i], ends.values[i], stepVal)
 		info.Dimensions[axis] = fixed(outDim)
+	}
+
+	return info, nil
+}
+
+func (p *shapePlanner) cast(node graph.Node) (info graph.ValueInfo, err error) {
+	var (
+		to    int64
+		toSet bool
+	)
+
+	p.step.CastSaturate = true
+	for _, attribute := range node.Attributes {
+		switch attribute.Name {
+		case "to":
+			to, toSet = attribute.Int, true
+		case "saturate":
+			if attribute.Int != 0 && attribute.Int != 1 {
+				return info, fmt.Errorf("%w: Cast saturate must be 0 or 1", graph.ErrInvalidModel)
+			}
+
+			p.step.CastSaturate = attribute.Int == 1
+		}
+	}
+
+	if !toSet {
+		return info, fmt.Errorf("%w: Cast requires to attribute", graph.ErrInvalidModel)
+	}
+
+	switch to {
+	case 1:
+		p.step.CastTo = tensor.Float32
+	case 7:
+		p.step.CastTo = tensor.Int64
+	default:
+		if to <= 0 {
+			return info, fmt.Errorf("%w: Cast to %d must be positive TensorProto.DataType", graph.ErrInvalidModel, to)
+		}
+
+		return info, fmt.Errorf("%w: Cast target type %d unsupported", graph.ErrUnsupported, to)
+	}
+
+	info.DataType = p.step.CastTo
+	info.ShapeKnown = p.inputs[0].ShapeKnown
+	info.Dimensions = slices.Clone(p.inputs[0].Dimensions)
+	return info, nil
+}
+
+func (p *shapePlanner) pad(node graph.Node, info graph.ValueInfo) (out graph.ValueInfo, err error) {
+	p.step.PadMode = "constant"
+	for _, attribute := range node.Attributes {
+		if attribute.Name != "mode" {
+			continue
+		}
+
+		mode := string(attribute.String)
+		switch mode {
+		case "constant", "reflect", "edge":
+			p.step.PadMode = mode
+		case "wrap":
+			return info, fmt.Errorf("%w: Pad mode %q unsupported", graph.ErrUnsupported, mode)
+		default:
+			return info, fmt.Errorf("%w: invalid Pad mode %q", graph.ErrInvalidModel, mode)
+		}
+	}
+
+	if len(p.inputs) > 2 && p.step.Inputs[2] >= 0 {
+		cv := p.inputs[2]
+		if cv.DataType != tensor.Invalid && info.DataType != tensor.Invalid && cv.DataType != info.DataType {
+			return info, fmt.Errorf("%w: Pad constant_value type %v differs from data type %v", graph.ErrInvalidModel, cv.DataType, info.DataType)
+		}
+
+		if cv.ShapeKnown && len(cv.Dimensions) != 0 {
+			return info, fmt.Errorf("%w: Pad constant_value must be rank-0 scalar", graph.ErrInvalidModel)
+		}
+	}
+
+	hasAxes := len(p.inputs) > 3 && p.step.Inputs[3] >= 0
+	if hasAxes {
+		ax := p.inputs[3]
+		if ax.DataType != tensor.Invalid && ax.DataType != tensor.Int64 {
+			return info, fmt.Errorf("%w: Pad axes input must be int64", graph.ErrUnsupported)
+		}
+
+		if ax.ShapeKnown && len(ax.Dimensions) != 1 {
+			return info, fmt.Errorf("%w: Pad axes input must have rank one", graph.ErrInvalidModel)
+		}
+	}
+
+	var (
+		padsLen      int64
+		padsLenKnown bool
+		axesLen      int64
+		axesLenKnown bool
+	)
+
+	if p.inputs[1].ShapeKnown && len(p.inputs[1].Dimensions) == 1 && p.inputs[1].Dimensions[0].Kind == graph.FixedDimension {
+		padsLen, padsLenKnown = p.inputs[1].Dimensions[0].Value, true
+	} else if p.padPads.known {
+		padsLen, padsLenKnown = int64(len(p.padPads.values)), true
+	}
+
+	if padsLenKnown && padsLen%2 != 0 {
+		return info, fmt.Errorf("%w: Pad pads length %d must be even", graph.ErrInvalidModel, padsLen)
+	}
+
+	if hasAxes {
+		if p.inputs[3].ShapeKnown && len(p.inputs[3].Dimensions) == 1 && p.inputs[3].Dimensions[0].Kind == graph.FixedDimension {
+			axesLen, axesLenKnown = p.inputs[3].Dimensions[0].Value, true
+		} else if p.padAxes.known {
+			axesLen, axesLenKnown = int64(len(p.padAxes.values)), true
+		}
+
+		if padsLenKnown && axesLenKnown && padsLen != 2*axesLen {
+			return info, fmt.Errorf("%w: Pad pads length %d differs from 2*len(axes) %d", graph.ErrInvalidModel, padsLen, 2*axesLen)
+		}
+	}
+
+	if !p.inputs[0].ShapeKnown {
+		if hasAxes && p.padAxes.known {
+			if err = validateRawAxes(p.padAxes.values); err != nil {
+				return info, err
+			}
+		}
+
+		return info, nil
+	}
+
+	rank := len(p.inputs[0].Dimensions)
+	info.ShapeKnown = true
+	info.Dimensions = make([]graph.Dimension, rank)
+
+	if !hasAxes && padsLenKnown && padsLen != 2*int64(rank) {
+		return info, fmt.Errorf("%w: Pad pads length %d differs from 2*rank %d", graph.ErrInvalidModel, padsLen, 2*rank)
+	}
+
+	if hasAxes && p.padAxes.known {
+		var normAxes []int
+		if normAxes, err = NormalizeAxes(p.padAxes.values, rank); err != nil {
+			return info, err
+		}
+
+		if !p.padPads.known {
+			padded := make([]bool, rank)
+			for _, axis := range normAxes {
+				padded[axis] = true
+			}
+
+			for axis := 0; axis < rank; axis++ {
+				if !padded[axis] {
+					info.Dimensions[axis] = p.inputs[0].Dimensions[axis]
+				}
+			}
+
+			return info, nil
+		}
+	}
+
+	if !p.padPads.known || (hasAxes && !p.padAxes.known) {
+		return info, nil
+	}
+
+	var (
+		begins []int64
+		ends   []int64
+	)
+
+	if begins, ends, err = ResolvePadAxesAndAmounts(rank, p.padPads.values, p.padAxes.values, hasAxes); err != nil {
+		return info, err
+	}
+
+	for axis := 0; axis < rank; axis++ {
+		inDim := p.inputs[0].Dimensions[axis]
+		if inDim.Kind == graph.FixedDimension {
+			var outDim int64
+			if outDim, err = ResolvePadAxis(inDim.Value, begins[axis], ends[axis], p.step.PadMode); err != nil {
+				return info, err
+			}
+
+			info.Dimensions[axis] = fixed(outDim)
+		} else if begins[axis] == 0 && ends[axis] == 0 {
+			info.Dimensions[axis] = inDim
+		}
+	}
+
+	return info, nil
+}
+
+func (p *shapePlanner) expand(info graph.ValueInfo) (out graph.ValueInfo, err error) {
+	if p.known {
+		for _, value := range p.values {
+			if value < 0 {
+				return info, fmt.Errorf("%w: Expand shape dimension %d must be nonnegative", graph.ErrInvalidModel, value)
+			}
+		}
+
+		if !p.inputs[0].ShapeKnown {
+			return info, nil
+		}
+
+		target := make([]graph.Dimension, len(p.values))
+		for axis, value := range p.values {
+			target[axis] = fixed(value)
+		}
+
+		info.ShapeKnown = true
+		info.Dimensions, err = broadcastDimensions(p.inputs[0].Dimensions, target)
+		return info, err
+	}
+
+	if p.inputs[0].ShapeKnown && p.inputs[1].ShapeKnown && len(p.inputs[1].Dimensions) == 1 && p.inputs[1].Dimensions[0].Kind == graph.FixedDimension {
+		targetRank := int(p.inputs[1].Dimensions[0].Value)
+		info.ShapeKnown = true
+		info.Dimensions = make([]graph.Dimension, max(len(p.inputs[0].Dimensions), targetRank))
 	}
 
 	return info, nil

@@ -563,3 +563,714 @@ func TestConstantOfShapeExecution(t *testing.T) {
 		}
 	})
 }
+
+func TestCastExecution(t *testing.T) {
+	nanVal := float32(math.NaN())
+	negZero := float32(math.Copysign(0, -1))
+	posInf := float32(math.Inf(1))
+	negInf := float32(math.Inf(-1))
+
+	type testcase struct {
+		name      string
+		opset     int64
+		inType    DataType
+		toAttr    int64
+		saturate  *int64
+		shape     []int64
+		inFloats  []float32
+		inInts    []int64
+		wantType  DataType
+		wantFloat []float32
+		wantInt   []int64
+	}
+
+	satZero := int64(0)
+	satOne := int64(1)
+	tests := []testcase{
+		{
+			name:      "opset13_float32_to_float32_bit_exact",
+			opset:     13,
+			inType:    Float32,
+			toAttr:    1,
+			shape:     []int64{2, 3},
+			inFloats:  []float32{nanVal, negZero, posInf, negInf, 1.25, -3.5},
+			wantType:  Float32,
+			wantFloat: []float32{nanVal, negZero, posInf, negInf, 1.25, -3.5},
+		},
+		{
+			name:     "opset17_int64_to_int64_exact",
+			opset:    17,
+			inType:   Int64,
+			toAttr:   7,
+			shape:    []int64{3},
+			inInts:   []int64{math.MinInt64, 0, math.MaxInt64},
+			wantType: Int64,
+			wantInt:  []int64{math.MinInt64, 0, math.MaxInt64},
+		},
+		{
+			name:      "opset13_int64_to_float32_scalar",
+			opset:     13,
+			inType:    Int64,
+			toAttr:    1,
+			shape:     []int64{},
+			inInts:    []int64{-42},
+			wantType:  Float32,
+			wantFloat: []float32{-42},
+		},
+		{
+			name:     "opset17_float32_to_int64_truncate_toward_zero",
+			opset:    17,
+			inType:   Float32,
+			toAttr:   7,
+			shape:    []int64{2, 3},
+			inFloats: []float32{3.9, -3.9, 0.99, -0.99, negZero, 1024.5},
+			wantType: Int64,
+			wantInt:  []int64{3, -3, 0, 0, 0, 1024},
+		},
+		{
+			name:     "opset20_saturate_0_float32_to_int64",
+			opset:    20,
+			inType:   Float32,
+			toAttr:   7,
+			saturate: &satZero,
+			shape:    []int64{2},
+			inFloats: []float32{7.75, -8.25},
+			wantType: Int64,
+			wantInt:  []int64{7, -8},
+		},
+		{
+			name:      "opset20_saturate_1_empty_tensor",
+			opset:     20,
+			inType:    Int64,
+			toAttr:    1,
+			saturate:  &satOne,
+			shape:     []int64{2, 0, 3},
+			wantType:  Float32,
+			wantFloat: nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inElem := int32(1)
+			if tt.inType == Int64 {
+				inElem = 7
+			}
+
+			outElem := int32(1)
+			if tt.wantType == Int64 {
+				outElem = 7
+			}
+
+			attrs := []*onnxpb.AttributeProto{
+				{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(tt.toAttr)},
+			}
+			if tt.saturate != nil {
+				attrs = append(attrs, &onnxpb.AttributeProto{Name: proto.String("saturate"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(*tt.saturate)})
+			}
+
+			wire := &onnxpb.ModelProto{
+				IrVersion:   proto.Int64(8),
+				OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(tt.opset)}},
+				Graph: &onnxpb.GraphProto{
+					Name: proto.String("cast_" + tt.name),
+					Input: []*onnxpb.ValueInfoProto{{
+						Name: proto.String("x"),
+						Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(inElem), Shape: fixedShapeProto(tt.shape)}}},
+					}},
+					Output: []*onnxpb.ValueInfoProto{{
+						Name: proto.String("y"),
+						Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(outElem)}}},
+					}},
+					Node: []*onnxpb.NodeProto{
+						{Name: proto.String("cast"), OpType: proto.String("Cast"), Input: []string{"x"}, Output: []string{"y"}, Attribute: attrs},
+					},
+				},
+			}
+
+			sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+			var xTensor *Tensor
+			if tt.inType == Float32 {
+				xTensor = floatTensor(t, tt.shape, tt.inFloats)
+			} else {
+				xTensor = int64Tensor(t, tt.shape, tt.inInts)
+			}
+
+			got, err := sess.Run(context.Background(), map[string]*Tensor{"x": xTensor}, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got[0].Tensor.DataType() != tt.wantType || !slices.Equal(got[0].Tensor.Shape(), tt.shape) {
+				t.Fatalf("got (%v, %v), want (%v, %v)", got[0].Tensor.DataType(), got[0].Tensor.Shape(), tt.wantType, tt.shape)
+			}
+
+			if tt.wantType == Float32 {
+				vals, valErr := got[0].Tensor.Float32Values()
+				if valErr != nil || len(vals) != len(tt.wantFloat) {
+					t.Fatalf("float32 len = %d (%v), want %d", len(vals), valErr, len(tt.wantFloat))
+				}
+
+				for idx, want := range tt.wantFloat {
+					if math.Float32bits(vals[idx]) != math.Float32bits(want) {
+						t.Fatalf("val[%d] bits = %#x (%v), want %#x (%v)", idx, math.Float32bits(vals[idx]), vals[idx], math.Float32bits(want), want)
+					}
+				}
+			} else {
+				vals, valErr := got[0].Tensor.Int64Values()
+				if valErr != nil || !slices.Equal(vals, tt.wantInt) {
+					t.Fatalf("int64 = %v (%v), want %v", vals, valErr, tt.wantInt)
+				}
+			}
+		})
+	}
+
+	t.Run("runtime_limits", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("cast_limits"),
+				Input: []*onnxpb.ValueInfoProto{{
+					Name: proto.String("x"),
+					Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{
+						ElemType: proto.Int32(1),
+						Shape:    &onnxpb.TensorShapeProto{Dim: []*onnxpb.TensorShapeProto_Dimension{{}, {Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 4}}}},
+					}}},
+				}},
+				Output: []*onnxpb.ValueInfoProto{{
+					Name: proto.String("y"),
+					Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(7)}}},
+				}},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("cast"), OpType: proto.String("Cast"), Input: []string{"x"}, Output: []string{"y"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(7)}}},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		// Input float32 [4,4] = 64B, output int64 [4,4] = 128B.
+		sess := modelSession(t, loadedModel(t, data, Options{
+			Limits: Limits{MaxTensorBytes: 100, MaxLiveBytes: 256},
+		}))
+		if _, err := sess.Run(context.Background(), map[string]*Tensor{"x": floatTensor(t, []int64{4, 4}, deterministicFloats(16, 1))}, RunOptions{}); !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected MaxTensorBytes ErrLimit, got %v", err)
+		}
+
+		sessLive := modelSession(t, loadedModel(t, data, Options{
+			Limits: Limits{MaxTensorBytes: 256, MaxLiveBytes: 200},
+		}))
+		if _, err := sessLive.Run(context.Background(), map[string]*Tensor{"x": floatTensor(t, []int64{4, 4}, deterministicFloats(16, 1))}, RunOptions{}); !errors.Is(err, ErrLimit) {
+			t.Fatalf("expected MaxLiveBytes ErrLimit, got %v", err)
+		}
+	})
+}
+
+func TestPadExecution(t *testing.T) {
+	nanVal := float32(math.NaN())
+	negZero := float32(math.Copysign(0, -1))
+	posInf := float32(math.Inf(1))
+	negInf := float32(math.Inf(-1))
+
+	type testcase struct {
+		name       string
+		opset      int64
+		dataType   DataType
+		mode       string
+		inShape    []int64
+		inFloats   []float32
+		inInts     []int64
+		pads       []int64
+		hasConst   bool
+		constFloat float32
+		constInt   int64
+		hasAxes    bool
+		axes       []int64
+		wantShape  []int64
+		wantFloat  []float32
+		wantInt    []int64
+	}
+
+	tests := []testcase{
+		{
+			name:      "opset13_constant_default_zero_2d_float32_bit_exact",
+			opset:     13,
+			dataType:  Float32,
+			mode:      "constant",
+			inShape:   []int64{2, 2},
+			inFloats:  []float32{nanVal, negZero, posInf, negInf},
+			pads:      []int64{1, 0, 0, 1},
+			wantShape: []int64{3, 3},
+			wantFloat: []float32{
+				0, 0, 0,
+				nanVal, negZero, 0,
+				posInf, negInf, 0,
+			},
+		},
+		{
+			name:       "opset17_constant_custom_val_and_negative_pad",
+			opset:      17,
+			dataType:   Float32,
+			mode:       "constant",
+			inShape:    []int64{2, 4},
+			inFloats:   []float32{1, 2, 3, 4, 5, 6, 7, 8},
+			pads:       []int64{0, -1, 1, 1},
+			hasConst:   true,
+			constFloat: -2.5,
+			wantShape:  []int64{3, 4},
+			wantFloat: []float32{
+				2, 3, 4, -2.5,
+				6, 7, 8, -2.5,
+				-2.5, -2.5, -2.5, -2.5,
+			},
+		},
+		{
+			name:      "opset13_edge_2d_int64",
+			opset:     13,
+			dataType:  Int64,
+			mode:      "edge",
+			inShape:   []int64{2, 2},
+			inInts:    []int64{10, 20, 30, 40},
+			pads:      []int64{1, 1, 1, 1},
+			wantShape: []int64{4, 4},
+			wantInt: []int64{
+				10, 10, 20, 20,
+				10, 10, 20, 20,
+				30, 30, 40, 40,
+				30, 30, 40, 40,
+			},
+		},
+		{
+			name:      "opset17_reflect_multiperiod_1d_int64",
+			opset:     17,
+			dataType:  Int64,
+			mode:      "reflect",
+			inShape:   []int64{3},
+			inInts:    []int64{1, 2, 3},
+			pads:      []int64{5, 4},
+			wantShape: []int64{12},
+			wantInt:   []int64{2, 1, 2, 3, 2, 1, 2, 3, 2, 1, 2, 3},
+		},
+		{
+			name:      "opset20_schema18_axes_negative_and_crop_exceeds_indim",
+			opset:     20,
+			dataType:  Int64,
+			mode:      "edge",
+			inShape:   []int64{2, 4},
+			inInts:    []int64{1, 2, 3, 4, 5, 6, 7, 8},
+			pads:      []int64{-5, 2},
+			hasAxes:   true,
+			axes:      []int64{-1},
+			wantShape: []int64{2, 1},
+			wantInt:   []int64{4, 8},
+		},
+		{
+			name:      "opset20_schema18_reflect_axes_2d",
+			opset:     20,
+			dataType:  Float32,
+			mode:      "reflect",
+			inShape:   []int64{1, 3},
+			inFloats:  []float32{10, 20, 30},
+			pads:      []int64{1, 2},
+			hasAxes:   true,
+			axes:      []int64{1},
+			wantShape: []int64{1, 6},
+			wantFloat: []float32{20, 10, 20, 30, 20, 10},
+		},
+		{
+			name:      "rank0_scalar_empty_pads",
+			opset:     20,
+			dataType:  Float32,
+			mode:      "reflect",
+			inShape:   []int64{},
+			inFloats:  []float32{negZero},
+			pads:      []int64{},
+			wantShape: []int64{},
+			wantFloat: []float32{negZero},
+		},
+		{
+			name:      "empty_dim_padded_constant",
+			opset:     13,
+			dataType:  Int64,
+			mode:      "constant",
+			inShape:   []int64{2, 0},
+			pads:      []int64{0, 1, 0, 2},
+			hasConst:  true,
+			constInt:  math.MinInt64,
+			wantShape: []int64{2, 3},
+			wantInt:   []int64{math.MinInt64, math.MinInt64, math.MinInt64, math.MinInt64, math.MinInt64, math.MinInt64},
+		},
+		{
+			name:      "cropped_to_empty",
+			opset:     17,
+			dataType:  Float32,
+			mode:      "reflect",
+			inShape:   []int64{1, 3},
+			inFloats:  []float32{1, 2, 3},
+			pads:      []int64{0, 0, -1, 0},
+			wantShape: []int64{0, 3},
+			wantFloat: nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			elem := int32(1)
+			if tt.dataType == Int64 {
+				elem = 7
+			}
+
+			nodeIn := []string{"x", "pads"}
+			inputs := map[string]*Tensor{}
+			if tt.dataType == Float32 {
+				inputs["x"] = floatTensor(t, tt.inShape, tt.inFloats)
+			} else {
+				inputs["x"] = int64Tensor(t, tt.inShape, tt.inInts)
+			}
+			inputs["pads"] = int64Tensor(t, []int64{int64(len(tt.pads))}, tt.pads)
+
+			graphIn := []*onnxpb.ValueInfoProto{
+				{Name: proto.String("x"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(elem), Shape: fixedShapeProto(tt.inShape)}}}},
+				{Name: proto.String("pads"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(7), Shape: &onnxpb.TensorShapeProto{Dim: []*onnxpb.TensorShapeProto_Dimension{{}}}}}}},
+			}
+
+			if tt.hasConst {
+				nodeIn = append(nodeIn, "cv")
+				graphIn = append(graphIn, &onnxpb.ValueInfoProto{Name: proto.String("cv"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(elem), Shape: &onnxpb.TensorShapeProto{}}}}})
+				if tt.dataType == Float32 {
+					inputs["cv"] = floatTensor(t, []int64{}, []float32{tt.constFloat})
+				} else {
+					inputs["cv"] = int64Tensor(t, []int64{}, []int64{tt.constInt})
+				}
+			} else if tt.hasAxes {
+				nodeIn = append(nodeIn, "")
+			}
+
+			if tt.hasAxes {
+				nodeIn = append(nodeIn, "axes")
+				graphIn = append(graphIn, &onnxpb.ValueInfoProto{Name: proto.String("axes"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(7), Shape: &onnxpb.TensorShapeProto{Dim: []*onnxpb.TensorShapeProto_Dimension{{}}}}}}})
+				inputs["axes"] = int64Tensor(t, []int64{int64(len(tt.axes))}, tt.axes)
+			}
+
+			var attrs []*onnxpb.AttributeProto
+			if tt.mode != "" {
+				attrs = []*onnxpb.AttributeProto{{Name: proto.String("mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte(tt.mode)}}
+			}
+
+			wire := &onnxpb.ModelProto{
+				IrVersion:   proto.Int64(8),
+				OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(tt.opset)}},
+				Graph: &onnxpb.GraphProto{
+					Name:   proto.String("pad_" + tt.name),
+					Input:  graphIn,
+					Output: []*onnxpb.ValueInfoProto{{Name: proto.String("y"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(elem)}}}}},
+					Node:   []*onnxpb.NodeProto{{Name: proto.String("pad"), OpType: proto.String("Pad"), Input: nodeIn, Output: []string{"y"}, Attribute: attrs}},
+				},
+			}
+
+			sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+			got, err := sess.Run(context.Background(), inputs, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got[0].Tensor.DataType() != tt.dataType || !slices.Equal(got[0].Tensor.Shape(), tt.wantShape) {
+				t.Fatalf("got (%v, %v), want (%v, %v)", got[0].Tensor.DataType(), got[0].Tensor.Shape(), tt.dataType, tt.wantShape)
+			}
+
+			if tt.dataType == Float32 {
+				vals, valErr := got[0].Tensor.Float32Values()
+				if valErr != nil || len(vals) != len(tt.wantFloat) {
+					t.Fatalf("float32 len = %d (%v), want %d", len(vals), valErr, len(tt.wantFloat))
+				}
+
+				for idx, want := range tt.wantFloat {
+					if math.Float32bits(vals[idx]) != math.Float32bits(want) {
+						t.Fatalf("val[%d] bits = %#x (%v), want %#x (%v)", idx, math.Float32bits(vals[idx]), vals[idx], math.Float32bits(want), want)
+					}
+				}
+			} else {
+				vals, valErr := got[0].Tensor.Int64Values()
+				if valErr != nil || !slices.Equal(vals, tt.wantInt) {
+					t.Fatalf("int64 = %v (%v), want %v", vals, valErr, tt.wantInt)
+				}
+			}
+		})
+	}
+
+	t.Run("runtime_errors_and_limits", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(20)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("pad_err"),
+				Input: []*onnxpb.ValueInfoProto{
+					{Name: proto.String("x"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(1), Shape: fixedShapeProto([]int64{2, 4})}}}},
+					{Name: proto.String("pads"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(7), Shape: &onnxpb.TensorShapeProto{Dim: []*onnxpb.TensorShapeProto_Dimension{{}}}}}}},
+					{Name: proto.String("axes"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(7), Shape: &onnxpb.TensorShapeProto{Dim: []*onnxpb.TensorShapeProto_Dimension{{}}}}}}},
+				},
+				Output: []*onnxpb.ValueInfoProto{{Name: proto.String("y"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(1)}}}}},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("pad"), OpType: proto.String("Pad"), Input: []string{"x", "pads", "", "axes"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{
+			Limits: Limits{MaxRank: 4, MaxDimension: 16, MaxTensorBytes: 128, MaxLiveBytes: 256},
+		}))
+		x := floatTensor(t, []int64{2, 4}, deterministicFloats(8, 1))
+		for _, tc := range []struct {
+			name     string
+			pads     *Tensor
+			axes     *Tensor
+			wantKind error
+		}{
+			{"negative_out_dim", int64Tensor(t, []int64{2}, []int64{-3, 0}), int64Tensor(t, []int64{1}, []int64{0}), ErrInvalidModel},
+			{"dup_axes", int64Tensor(t, []int64{4}, []int64{1, 1, 1, 1}), int64Tensor(t, []int64{2}, []int64{0, -2}), ErrInvalidModel},
+			{"pads_axes_mismatch", int64Tensor(t, []int64{4}, []int64{1, 1, 1, 1}), int64Tensor(t, []int64{1}, []int64{0}), ErrInvalidModel},
+			{"exceed_max_dim", int64Tensor(t, []int64{2}, []int64{10, 10}), int64Tensor(t, []int64{1}, []int64{1}), ErrLimit},
+			{"exceed_max_tensor_bytes", int64Tensor(t, []int64{4}, []int64{4, 4, 2, 2}), int64Tensor(t, []int64{2}, []int64{0, 1}), ErrLimit},
+			{"exceed_live_bytes", int64Tensor(t, []int64{4}, []int64{2, 2, 2, 2}), int64Tensor(t, []int64{2}, []int64{0, 1}), ErrLimit},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := sess.Run(context.Background(), map[string]*Tensor{"x": x, "pads": tc.pads, "axes": tc.axes}, RunOptions{})
+				if !errors.Is(err, tc.wantKind) {
+					t.Fatalf("Run error = %v, want %v", err, tc.wantKind)
+				}
+			})
+		}
+
+		// Runtime edge/reflect empty/unit dim checks with dynamic leading dimension.
+		for _, tc := range []struct {
+			name string
+			mode string
+			x    *Tensor
+			pads *Tensor
+		}{
+			{"edge_dim0_pad", "edge", floatTensor(t, []int64{0, 4}, nil), int64Tensor(t, []int64{4}, []int64{0, 0, 1, 0})},
+			{"reflect_dim1_pad", "reflect", floatTensor(t, []int64{1, 4}, []float32{1, 2, 3, 4}), int64Tensor(t, []int64{4}, []int64{1, 0, 1, 0})},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dynWire := &onnxpb.ModelProto{
+					IrVersion:   proto.Int64(8),
+					OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+					Graph: &onnxpb.GraphProto{
+						Name: proto.String("pad_" + tc.name),
+						Input: []*onnxpb.ValueInfoProto{
+							{Name: proto.String("x"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(1), Shape: &onnxpb.TensorShapeProto{Dim: []*onnxpb.TensorShapeProto_Dimension{{}, {Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 4}}}}}}}},
+							{Name: proto.String("pads"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(7), Shape: &onnxpb.TensorShapeProto{Dim: []*onnxpb.TensorShapeProto_Dimension{{}}}}}}},
+						},
+						Output: []*onnxpb.ValueInfoProto{{Name: proto.String("y"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(1)}}}}},
+						Node: []*onnxpb.NodeProto{
+							{Name: proto.String("pad"), OpType: proto.String("Pad"), Input: []string{"x", "pads"}, Output: []string{"y"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte(tc.mode)}}},
+						},
+					},
+				}
+
+				dynSess := modelSession(t, loadedModel(t, modelBytes(t, dynWire), Options{}))
+				if _, err := dynSess.Run(context.Background(), map[string]*Tensor{"x": tc.x, "pads": tc.pads}, RunOptions{}); !errors.Is(err, ErrInvalidModel) {
+					t.Fatalf("Run error = %v, want ErrInvalidModel", err)
+				}
+			})
+		}
+	})
+}
+
+func TestExpandExecution(t *testing.T) {
+	nanVal := float32(math.NaN())
+	negZero := float32(math.Copysign(0, -1))
+	posInf := float32(math.Inf(1))
+
+	type testcase struct {
+		name      string
+		opset     int64
+		dataType  DataType
+		inShape   []int64
+		inFloats  []float32
+		inInts    []int64
+		target    []int64
+		wantShape []int64
+		wantFloat []float32
+		wantInt   []int64
+	}
+
+	tests := []testcase{
+		{
+			name:      "opset13_multidirectional_3_1_to_2_3_6",
+			opset:     13,
+			dataType:  Float32,
+			inShape:   []int64{3, 1},
+			inFloats:  []float32{nanVal, negZero, posInf},
+			target:    []int64{2, 1, 2},
+			wantShape: []int64{2, 3, 2},
+			wantFloat: []float32{
+				nanVal, nanVal, negZero, negZero, posInf, posInf,
+				nanVal, nanVal, negZero, negZero, posInf, posInf,
+			},
+		},
+		{
+			name:      "opset17_same_rank_broadcast_int64",
+			opset:     17,
+			dataType:  Int64,
+			inShape:   []int64{1, 3},
+			inInts:    []int64{10, 20, math.MinInt64},
+			target:    []int64{2, 1},
+			wantShape: []int64{2, 3},
+			wantInt:   []int64{10, 20, math.MinInt64, 10, 20, math.MinInt64},
+		},
+		{
+			name:      "opset20_scalar_to_2d",
+			opset:     20,
+			dataType:  Float32,
+			inShape:   []int64{},
+			inFloats:  []float32{negZero},
+			target:    []int64{2, 2},
+			wantShape: []int64{2, 2},
+			wantFloat: []float32{negZero, negZero, negZero, negZero},
+		},
+		{
+			name:      "scalar_to_empty_target_shape",
+			opset:     13,
+			dataType:  Int64,
+			inShape:   []int64{},
+			inInts:    []int64{77},
+			target:    []int64{},
+			wantShape: []int64{},
+			wantInt:   []int64{77},
+		},
+		{
+			name:      "empty_dim_zero_and_one",
+			opset:     17,
+			dataType:  Float32,
+			inShape:   []int64{0, 1},
+			target:    []int64{2, 1, 4},
+			wantShape: []int64{2, 0, 4},
+			wantFloat: nil,
+		},
+		{
+			name:      "target_zero_broadcasts_unit_dim",
+			opset:     20,
+			dataType:  Int64,
+			inShape:   []int64{2, 1},
+			inInts:    []int64{1, 2},
+			target:    []int64{1, 0},
+			wantShape: []int64{2, 0},
+			wantInt:   nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			elem := int32(1)
+			if tt.dataType == Int64 {
+				elem = 7
+			}
+
+			wire := &onnxpb.ModelProto{
+				IrVersion:   proto.Int64(8),
+				OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(tt.opset)}},
+				Graph: &onnxpb.GraphProto{
+					Name: proto.String("expand_" + tt.name),
+					Input: []*onnxpb.ValueInfoProto{
+						{Name: proto.String("x"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(elem), Shape: fixedShapeProto(tt.inShape)}}}},
+						{Name: proto.String("s"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(7), Shape: &onnxpb.TensorShapeProto{Dim: []*onnxpb.TensorShapeProto_Dimension{{}}}}}}},
+					},
+					Output: []*onnxpb.ValueInfoProto{{Name: proto.String("y"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(elem)}}}}},
+					Node:   []*onnxpb.NodeProto{{Name: proto.String("expand"), OpType: proto.String("Expand"), Input: []string{"x", "s"}, Output: []string{"y"}}},
+				},
+			}
+
+			sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+			var xTensor *Tensor
+			if tt.dataType == Float32 {
+				xTensor = floatTensor(t, tt.inShape, tt.inFloats)
+			} else {
+				xTensor = int64Tensor(t, tt.inShape, tt.inInts)
+			}
+
+			got, err := sess.Run(context.Background(), map[string]*Tensor{
+				"x": xTensor,
+				"s": int64Tensor(t, []int64{int64(len(tt.target))}, tt.target),
+			}, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got[0].Tensor.DataType() != tt.dataType || !slices.Equal(got[0].Tensor.Shape(), tt.wantShape) {
+				t.Fatalf("got (%v, %v), want (%v, %v)", got[0].Tensor.DataType(), got[0].Tensor.Shape(), tt.dataType, tt.wantShape)
+			}
+
+			if tt.dataType == Float32 {
+				vals, valErr := got[0].Tensor.Float32Values()
+				if valErr != nil || len(vals) != len(tt.wantFloat) {
+					t.Fatalf("float32 len = %d (%v), want %d", len(vals), valErr, len(tt.wantFloat))
+				}
+
+				for idx, want := range tt.wantFloat {
+					if math.Float32bits(vals[idx]) != math.Float32bits(want) {
+						t.Fatalf("val[%d] bits = %#x (%v), want %#x (%v)", idx, math.Float32bits(vals[idx]), vals[idx], math.Float32bits(want), want)
+					}
+				}
+			} else {
+				vals, valErr := got[0].Tensor.Int64Values()
+				if valErr != nil || !slices.Equal(vals, tt.wantInt) {
+					t.Fatalf("int64 = %v (%v), want %v", vals, valErr, tt.wantInt)
+				}
+			}
+		})
+	}
+
+	t.Run("runtime_errors_and_limits", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("expand_err"),
+				Input: []*onnxpb.ValueInfoProto{
+					{Name: proto.String("x"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(1), Shape: &onnxpb.TensorShapeProto{Dim: []*onnxpb.TensorShapeProto_Dimension{{}, {Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 3}}}}}}}},
+					{Name: proto.String("s"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(7), Shape: &onnxpb.TensorShapeProto{Dim: []*onnxpb.TensorShapeProto_Dimension{{}}}}}}},
+				},
+				Output: []*onnxpb.ValueInfoProto{{Name: proto.String("y"), Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{ElemType: proto.Int32(1)}}}}},
+				Node:   []*onnxpb.NodeProto{{Name: proto.String("expand"), OpType: proto.String("Expand"), Input: []string{"x", "s"}, Output: []string{"y"}}},
+			},
+		}
+
+		sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{
+			Limits: Limits{MaxRank: 4, MaxDimension: 16, MaxTensorBytes: 128, MaxLiveBytes: 256},
+		}))
+		x := floatTensor(t, []int64{1, 3}, []float32{1, 2, 3})
+		for _, tc := range []struct {
+			name     string
+			x        *Tensor
+			shape    *Tensor
+			wantKind error
+		}{
+			{"negative_dim", x, int64Tensor(t, []int64{2}, []int64{2, -1}), ErrInvalidModel},
+			{"incompatible_2_and_3", x, int64Tensor(t, []int64{2}, []int64{1, 2}), ErrInvalidModel},
+			{"incompatible_0_and_3", floatTensor(t, []int64{0, 3}, nil), int64Tensor(t, []int64{1}, []int64{2}), ErrInvalidModel},
+			{"exceed_max_rank", x, int64Tensor(t, []int64{5}, []int64{1, 1, 1, 1, 1}), ErrLimit},
+			{"exceed_max_dim", x, int64Tensor(t, []int64{2}, []int64{17, 1}), ErrLimit},
+			{"exceed_max_tensor_bytes", x, int64Tensor(t, []int64{2}, []int64{16, 3}), ErrLimit},
+			{"exceed_live_bytes", x, int64Tensor(t, []int64{2}, []int64{10, 3}), ErrLimit},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := sess.Run(context.Background(), map[string]*Tensor{"x": tc.x, "s": tc.shape}, RunOptions{})
+				if !errors.Is(err, tc.wantKind) {
+					t.Fatalf("Run error = %v, want %v", err, tc.wantKind)
+				}
+			})
+		}
+	})
+}
+
+func fixedShapeProto(shape []int64) (out *onnxpb.TensorShapeProto) {
+	dims := make([]*onnxpb.TensorShapeProto_Dimension, len(shape))
+	for index, size := range shape {
+		dims[index] = &onnxpb.TensorShapeProto_Dimension{
+			Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: size},
+		}
+	}
+
+	return &onnxpb.TensorShapeProto{Dim: dims}
+}

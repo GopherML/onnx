@@ -328,6 +328,10 @@ func (c *compiler) inferShape(node graph.Node, step *Step, inputs []graph.ValueI
 		return c.inferConstantOfShape(node, step, inputs)
 	}
 
+	if node.Operator == "Pad" {
+		return c.inferPad(node, step, inputs)
+	}
+
 	for _, attribute := range node.Attributes {
 		if attribute.Name == "perm" {
 			if len(attribute.Ints) > c.limits.MaxRank {
@@ -368,6 +372,10 @@ func (c *compiler) inferShape(node graph.Node, step *Step, inputs []graph.ValueI
 	if len(step.Inputs) > 1 && step.Inputs[1] >= 0 && node.Operator != "Concat" {
 		constantInput := c.constants[step.Inputs[1]]
 		if constantInput != nil && constantInput.DataType() == tensor.Int64 {
+			if node.Operator == "Expand" && constantInput.Rank() != 1 {
+				return info, fmt.Errorf("%w: Expand shape input must have rank one", graph.ErrInvalidModel)
+			}
+
 			if err = c.reserve(constantInput.ByteSize()); err != nil {
 				return info, err
 			}
@@ -381,6 +389,99 @@ func (c *compiler) inferShape(node graph.Node, step *Step, inputs []graph.ValueI
 	}
 
 	planner := newShapePlanner(c.ctx, step, inputs, values, known)
+	return planner.infer(node)
+}
+
+func (c *compiler) inferPad(node graph.Node, step *Step, inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
+	planner := newShapePlanner(c.ctx, step, inputs, nil, false)
+	hasAxes := len(step.Inputs) > 3 && step.Inputs[3] >= 0
+
+	if inputs[1].ShapeKnown && len(inputs[1].Dimensions) == 1 && inputs[1].Dimensions[0].Kind == graph.FixedDimension {
+		count := inputs[1].Dimensions[0].Value
+		if count > c.limits.MaxLoadBytes/128 {
+			return info, fmt.Errorf("%w: Pad pads metadata payload", graph.ErrLimit)
+		}
+
+		if err = c.reserve(count * 128); err != nil {
+			return info, err
+		}
+
+		if count%2 != 0 {
+			return info, fmt.Errorf("%w: Pad pads length %d must be even", graph.ErrInvalidModel, count)
+		}
+
+		if !hasAxes && inputs[0].ShapeKnown && count != 2*int64(len(inputs[0].Dimensions)) {
+			return info, fmt.Errorf("%w: Pad pads length %d differs from 2*rank %d", graph.ErrInvalidModel, count, 2*len(inputs[0].Dimensions))
+		}
+
+		if count/2 > int64(c.limits.MaxRank) {
+			if inputs[0].ShapeKnown && count/2 > int64(len(inputs[0].Dimensions)) {
+				return info, fmt.Errorf("%w: Pad axis count %d exceeds data rank %d", graph.ErrInvalidModel, count/2, len(inputs[0].Dimensions))
+			}
+
+			return info, fmt.Errorf("%w: Pad pads length exceeds rank limit", graph.ErrLimit)
+		}
+	}
+
+	if constantPads := c.constants[step.Inputs[1]]; constantPads != nil && constantPads.DataType() == tensor.Int64 {
+		if constantPads.Rank() != 1 {
+			return info, fmt.Errorf("%w: Pad pads input must have rank one", graph.ErrInvalidModel)
+		}
+
+		if constantPads.Borrow().Len()%2 != 0 {
+			return info, fmt.Errorf("%w: Pad pads length %d must be even", graph.ErrInvalidModel, constantPads.Borrow().Len())
+		}
+
+		if err = c.reserve(constantPads.ByteSize()); err != nil {
+			return info, err
+		}
+
+		var padVals []int64
+		if padVals, err = constantPads.Int64Values(); err != nil {
+			return info, err
+		}
+
+		planner.padPads = sliceControl{values: padVals, known: true}
+	}
+
+	if hasAxes {
+		if inputs[3].ShapeKnown && len(inputs[3].Dimensions) == 1 && inputs[3].Dimensions[0].Kind == graph.FixedDimension {
+			count := inputs[3].Dimensions[0].Value
+			if count > c.limits.MaxLoadBytes/128 {
+				return info, fmt.Errorf("%w: Pad axes metadata payload", graph.ErrLimit)
+			}
+
+			if err = c.reserve(count * 128); err != nil {
+				return info, err
+			}
+
+			if count > int64(c.limits.MaxRank) {
+				if inputs[0].ShapeKnown && count > int64(len(inputs[0].Dimensions)) {
+					return info, fmt.Errorf("%w: Pad axes count %d exceeds data rank %d", graph.ErrInvalidModel, count, len(inputs[0].Dimensions))
+				}
+
+				return info, fmt.Errorf("%w: Pad axes length exceeds rank limit", graph.ErrLimit)
+			}
+		}
+
+		if constantAxes := c.constants[step.Inputs[3]]; constantAxes != nil && constantAxes.DataType() == tensor.Int64 {
+			if constantAxes.Rank() != 1 {
+				return info, fmt.Errorf("%w: Pad axes input must have rank one", graph.ErrInvalidModel)
+			}
+
+			if err = c.reserve(constantAxes.ByteSize()); err != nil {
+				return info, err
+			}
+
+			var axisVals []int64
+			if axisVals, err = constantAxes.Int64Values(); err != nil {
+				return info, err
+			}
+
+			planner.padAxes = sliceControl{values: axisVals, known: true}
+		}
+	}
+
 	return planner.infer(node)
 }
 
@@ -743,6 +844,14 @@ func acceptsInputType(operator string, schemaVersion int64, slot int, names []st
 	}
 
 	if operator == "ConstantOfShape" && slot == 0 {
+		return dataType == tensor.Invalid || dataType == tensor.Int64
+	}
+
+	if operator == "Pad" && (slot == 1 || slot == 3) {
+		return dataType == tensor.Invalid || dataType == tensor.Int64
+	}
+
+	if operator == "Expand" && slot == 1 {
 		return dataType == tensor.Invalid || dataType == tensor.Int64
 	}
 

@@ -12,7 +12,7 @@ import (
 // IsShapeOperator identifies the implemented shape and indexing handlers.
 func IsShapeOperator(operator string) (shape bool) {
 	switch operator {
-	case "Shape", "Flatten", "Transpose", "Reshape", "Squeeze", "Unsqueeze", "Gather", "Concat", "Slice", "ConstantOfShape":
+	case "Shape", "Flatten", "Transpose", "Reshape", "Squeeze", "Unsqueeze", "Gather", "Concat", "Slice", "ConstantOfShape", "Cast", "Pad", "Expand":
 		return true
 	}
 	return false
@@ -245,4 +245,137 @@ func ResolveSplitSizes(dim int64, outputs int, schemaVersion int64, explicit []i
 	}
 
 	return sizes, nil
+}
+
+// ResolvePadAxesAndAmounts validates pads/axes lengths and normalizes per-axis
+// begin and end padding amounts for a tensor of the given rank.
+func ResolvePadAxesAndAmounts(rank int, pads, axes []int64, hasAxes bool) (begins, ends []int64, err error) {
+	if len(pads)%2 != 0 {
+		return nil, nil, fmt.Errorf("%w: Pad pads length %d must be even", graph.ErrInvalidModel, len(pads))
+	}
+
+	begins = make([]int64, rank)
+	ends = make([]int64, rank)
+	if !hasAxes {
+		if len(pads) != 2*rank {
+			return nil, nil, fmt.Errorf("%w: Pad pads length %d differs from 2*rank %d", graph.ErrInvalidModel, len(pads), 2*rank)
+		}
+
+		copy(begins, pads[:rank])
+		copy(ends, pads[rank:])
+		return begins, ends, nil
+	}
+
+	k := len(axes)
+	if len(pads) != 2*k {
+		return nil, nil, fmt.Errorf("%w: Pad pads length %d differs from 2*len(axes) %d", graph.ErrInvalidModel, len(pads), 2*k)
+	}
+
+	var normAxes []int
+	if normAxes, err = NormalizeAxes(axes, rank); err != nil {
+		return nil, nil, err
+	}
+
+	for index, axis := range normAxes {
+		begins[axis] = pads[index]
+		ends[axis] = pads[k+index]
+	}
+
+	return begins, ends, nil
+}
+
+// ResolvePadAxis validates padding mode constraints and computes the output
+// dimension dim + padBegin + padEnd with signed int64 overflow checking.
+func ResolvePadAxis(dim, padBegin, padEnd int64, mode string) (outDim int64, err error) {
+	if padBegin > 0 || padEnd > 0 {
+		if mode == "edge" && dim == 0 {
+			return 0, fmt.Errorf("%w: Pad edge mode requires nonzero dimension when padding", graph.ErrInvalidModel)
+		}
+
+		if mode == "reflect" && dim < 2 {
+			return 0, fmt.Errorf("%w: Pad reflect mode requires dimension >= 2 when padding", graph.ErrInvalidModel)
+		}
+	}
+
+	var (
+		netPad int64
+		ok     bool
+	)
+
+	if (padBegin >= 0 && padEnd < 0) || (padBegin < 0 && padEnd >= 0) {
+		netPad = padBegin + padEnd
+	} else {
+		if netPad, ok = addInt64Checked(padBegin, padEnd); !ok {
+			if padBegin < 0 {
+				return 0, fmt.Errorf("%w: Pad output dimension must be nonnegative", graph.ErrInvalidModel)
+			}
+
+			return 0, fmt.Errorf("%w: Pad output dimension overflows int64", graph.ErrInvalidModel)
+		}
+	}
+
+	if outDim, ok = addInt64Checked(dim, netPad); !ok {
+		if netPad < 0 {
+			return 0, fmt.Errorf("%w: Pad output dimension must be nonnegative", graph.ErrInvalidModel)
+		}
+
+		return 0, fmt.Errorf("%w: Pad output dimension overflows int64", graph.ErrInvalidModel)
+	}
+
+	if outDim < 0 {
+		return 0, fmt.Errorf("%w: Pad output dimension %d must be nonnegative", graph.ErrInvalidModel, outDim)
+	}
+
+	return outDim, nil
+}
+
+// ResolveExpandShape computes NumPy-style multidirectional broadcast shape for Expand.
+func ResolveExpandShape(left, target []int64) (shape []int64, err error) {
+	for _, dim := range target {
+		if dim < 0 {
+			return nil, fmt.Errorf("%w: Expand shape dimension %d must be nonnegative", graph.ErrInvalidModel, dim)
+		}
+	}
+
+	rank := max(len(left), len(target))
+	shape = make([]int64, rank)
+	for offset := 1; offset <= rank; offset++ {
+		var (
+			a int64 = 1
+			b int64 = 1
+		)
+
+		if offset <= len(left) {
+			a = left[len(left)-offset]
+		}
+
+		if offset <= len(target) {
+			b = target[len(target)-offset]
+		}
+
+		switch {
+		case a == b:
+			shape[rank-offset] = a
+		case a == 1:
+			shape[rank-offset] = b
+		case b == 1:
+			shape[rank-offset] = a
+		default:
+			return nil, fmt.Errorf("%w: Expand incompatible broadcast dimensions %d and %d", graph.ErrInvalidModel, a, b)
+		}
+	}
+
+	return shape, nil
+}
+
+func addInt64Checked(a, b int64) (sum int64, ok bool) {
+	if b > 0 && a > math.MaxInt64-b {
+		return 0, false
+	}
+
+	if b < 0 && a < math.MinInt64-b {
+		return 0, false
+	}
+
+	return a + b, true
 }

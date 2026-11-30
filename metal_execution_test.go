@@ -4491,3 +4491,129 @@ func TestMetalONNX15HybridInterop(t *testing.T) {
 		})
 	}
 }
+
+func TestMetalONNX16HybridInterop(t *testing.T) {
+	if !metalAvailable() {
+		t.Skip("Metal device unavailable in this build or host")
+	}
+
+	const (
+		batch  int64 = 2
+		seqLen int64 = 16
+		dim    int64 = 64
+	)
+
+	// Scale w_in small and shift by 2.5 so GPU-produced values stay around ~2.5
+	// (away from integer boundaries) before Cast(float32->int64->float32) across
+	// FP32/FP16/BF16, while Pad and Expand run dynamically on GPU outputs.
+	wInVals := deterministicFloats(int(dim*dim), 8801)
+	for index := range wInVals {
+		wInVals[index] *= 0.02
+	}
+
+	biasShiftVals := make([]float32, dim)
+	for index := range biasShiftVals {
+		biasShiftVals[index] = 2.5
+	}
+
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(20)}},
+		Graph: &onnxpb.GraphProto{
+			Name: proto.String("onnx16_hybrid_interop"),
+			Input: []*onnxpb.ValueInfoProto{
+				{
+					Name: proto.String("x"),
+					Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{
+						ElemType: proto.Int32(1),
+						Shape: &onnxpb.TensorShapeProto{Dim: []*onnxpb.TensorShapeProto_Dimension{
+							{Value: &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "batch"}},
+							{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: seqLen}},
+							{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: dim}},
+						}},
+					}}},
+				},
+			},
+			Output: []*onnxpb.ValueInfoProto{
+				{
+					Name: proto.String("y"),
+					Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{
+						ElemType: proto.Int32(1),
+						Shape: &onnxpb.TensorShapeProto{Dim: []*onnxpb.TensorShapeProto_Dimension{
+							{Value: &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "batch"}},
+							{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: seqLen}},
+							{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: dim}},
+						}},
+					}}},
+				},
+			},
+			Initializer: []*onnxpb.TensorProto{
+				makeFloatInitializer("w_in", []int64{dim, dim}, wInVals),
+				makeFloatInitializer("shift_25", []int64{1, 1, dim}, biasShiftVals),
+				makeFloatInitializer("bias_vec", []int64{1, 1, dim}, deterministicFloats(int(dim), 8802)),
+				makeFloatInitializer("w_out", []int64{dim, dim}, deterministicFloats(int(dim*dim), 8803)),
+				{Name: proto.String("pads_reflect"), DataType: proto.Int32(7), Dims: []int64{2}, Int64Data: []int64{1, 1}},
+				{Name: proto.String("pads_crop"), DataType: proto.Int32(7), Dims: []int64{2}, Int64Data: []int64{-1, -1}},
+				{Name: proto.String("ax1"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{1}},
+			},
+			Node: []*onnxpb.NodeProto{
+				{Name: proto.String("mm_in"), OpType: proto.String("MatMul"), Input: []string{"x", "w_in"}, Output: []string{"h_raw"}},
+				{Name: proto.String("h_shift"), OpType: proto.String("Add"), Input: []string{"h_raw", "shift_25"}, Output: []string{"h_in"}},
+				{Name: proto.String("h_shape"), OpType: proto.String("Shape"), Input: []string{"h_in"}, Output: []string{"h_dims"}},
+				{Name: proto.String("expand_bias"), OpType: proto.String("Expand"), Input: []string{"bias_vec", "h_dims"}, Output: []string{"bias_exp"}},
+				{Name: proto.String("cast_i64"), OpType: proto.String("Cast"), Input: []string{"h_in"}, Output: []string{"h_i64"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(7)}}},
+				{Name: proto.String("cast_f32"), OpType: proto.String("Cast"), Input: []string{"h_i64"}, Output: []string{"h_f32"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)}}},
+				{Name: proto.String("pad_reflect"), OpType: proto.String("Pad"), Input: []string{"h_in", "pads_reflect", "", "ax1"}, Output: []string{"h_pad"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("reflect")}}},
+				{Name: proto.String("pad_crop"), OpType: proto.String("Pad"), Input: []string{"h_pad", "pads_crop", "", "ax1"}, Output: []string{"h_crop"}},
+				{Name: proto.String("add_cast"), OpType: proto.String("Add"), Input: []string{"h_crop", "h_f32"}, Output: []string{"h_sum"}},
+				{Name: proto.String("add_bias"), OpType: proto.String("Add"), Input: []string{"h_sum", "bias_exp"}, Output: []string{"h_biased"}},
+				{Name: proto.String("mm_out"), OpType: proto.String("MatMul"), Input: []string{"h_biased", "w_out"}, Output: []string{"proj"}},
+				{Name: proto.String("act"), OpType: proto.String("Relu"), Input: []string{"proj"}, Output: []string{"y"}},
+			},
+		},
+	}
+
+	data := modelBytes(t, wire)
+	inputs := map[string]*Tensor{
+		"x": floatTensor(t, []int64{batch, seqLen, dim}, deterministicFloats(int(batch*seqLen*dim), 8804)),
+	}
+
+	cpuOut, err := modelSession(t, loadedModel(t, data, Options{Limits: largeModelLimits()})).Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, prec := range []struct {
+		name string
+		wp   WeightPrecision
+		tol  float64
+	}{
+		{"FP32", WeightFloat32, 1e-4},
+		{"FP16", WeightFloat16, 2e-2},
+		{"BF16", WeightBFloat16, 1e-1},
+	} {
+		t.Run(prec.name, func(t *testing.T) {
+			gpuModel := loadedModel(t, data, Options{
+				Limits:    largeModelLimits(),
+				Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: prec.wp},
+			})
+			gpuSess := modelSession(t, gpuModel)
+			for repeat := 0; repeat < 2; repeat++ {
+				gpuOut, runErr := gpuSess.Run(context.Background(), inputs, RunOptions{})
+				if runErr != nil {
+					t.Fatal(runErr)
+				}
+
+				compareOutputsAgainstCPU(t, cpuOut, gpuOut, prec.tol, prec.tol)
+			}
+
+			stats, statsErr := gpuSess.GPUStats()
+			// DeviceOps: mm_in, h_shift, add_cast, add_bias, mm_out, act = 6.
+			// HostFallbackOps: h_shape, expand_bias, cast_i64, cast_f32, pad_reflect, pad_crop = 6.
+			// ScopeSubmits: mm_in..h_shift (1) -> host fallback -> add_cast..act (2).
+			if statsErr != nil || stats.DeviceOps != 6 || stats.HostFallbackOps != 6 || stats.ScopeSubmits != 2 {
+				t.Fatalf("unexpected Metal ONNX-16 hybrid stats (%s): %+v err=%v", prec.name, stats, statsErr)
+			}
+		})
+	}
+}
