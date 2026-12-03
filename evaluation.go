@@ -290,7 +290,8 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 			}
 
 			var destination *tensor.Tensor
-			if shape.step.Operator == "Shape" || shape.step.Operator == "Slice" || shape.step.Operator == "ConstantOfShape" {
+			if shape.step.Operator == "Shape" || shape.step.Operator == "Slice" || shape.step.Operator == "ConstantOfShape" ||
+				shape.step.Operator == "Cast" || shape.step.Operator == "Pad" || shape.step.Operator == "Expand" {
 				err = e.storage.reserve(shape.bytes, 0)
 			} else {
 				destination, err = e.storage.destination(shape.dataType, shape.shape, shape.bytes, 0)

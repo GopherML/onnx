@@ -45,6 +45,9 @@ type Step struct {
 	FillType          tensor.DataType
 	FillFloat32       float32
 	FillInt64         int64
+	CastTo            tensor.DataType
+	CastSaturate      bool
+	PadMode           string
 }
 
 func (s Step) clone() (out Step) {

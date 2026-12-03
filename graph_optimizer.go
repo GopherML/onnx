@@ -1580,7 +1580,7 @@ func isFoldableOperator(operator string) (ok bool) {
 		"Clip", "LeakyRelu", "Erf", "Sqrt", "ReduceMean",
 		"Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze",
 		"Gather", "Concat", "MatMul", "Gemm", "Shape",
-		"Slice", "ConstantOfShape":
+		"Slice", "ConstantOfShape", "Cast", "Pad", "Expand":
 		return true
 	}
 

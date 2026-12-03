@@ -423,6 +423,108 @@ func BenchmarkMetalVsCPU(b *testing.B) {
 			})
 		}
 	})
+
+	b.Run("ONNX16CastPadExpandHybrid_B4_S32", func(group *testing.B) {
+		const (
+			batch  int64 = 4
+			seqLen int64 = 32
+			dim    int64 = 512
+		)
+
+		graph := buildONNX16CastPadExpandHybridGraph(group, seqLen, dim)
+		x, err := NewFloat32([]int64{batch, seqLen, dim}, deterministicFloats(int(batch*seqLen*dim), 1921))
+		if err != nil {
+			group.Fatal(err)
+		}
+
+		inputs := map[string]*Tensor{"x": x}
+		for _, mode := range modes {
+			group.Run(mode.name, func(sub *testing.B) {
+				if mode.execution.Device == DeviceMetal && !metalAvailable() {
+					sub.Skip("Metal device unavailable in this build or host")
+				}
+
+				benchmarkModelMode(sub, graph, inputs, mode.execution)
+			})
+		}
+	})
+}
+
+func buildONNX16CastPadExpandHybridGraph(tb testing.TB, seqLen, dim int64) (data []byte) {
+	tb.Helper()
+	wInVals := deterministicFloats(int(dim*dim), 1922)
+	for index := range wInVals {
+		wInVals[index] *= 0.02
+	}
+
+	shiftVals := make([]float32, dim)
+	for index := range shiftVals {
+		shiftVals[index] = 2.5
+	}
+
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(20)}},
+		Graph: &onnxpb.GraphProto{
+			Name: proto.String("onnx16_cast_pad_expand_hybrid"),
+			Input: []*onnxpb.ValueInfoProto{
+				{
+					Name: proto.String("x"),
+					Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{
+						ElemType: proto.Int32(1),
+						Shape: &onnxpb.TensorShapeProto{Dim: []*onnxpb.TensorShapeProto_Dimension{
+							{Value: &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "batch"}},
+							{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: seqLen}},
+							{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: dim}},
+						}},
+					}}},
+				},
+			},
+			Output: []*onnxpb.ValueInfoProto{
+				{
+					Name: proto.String("y"),
+					Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{
+						ElemType: proto.Int32(1),
+						Shape: &onnxpb.TensorShapeProto{Dim: []*onnxpb.TensorShapeProto_Dimension{
+							{Value: &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "batch"}},
+							{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: seqLen}},
+							{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: dim}},
+						}},
+					}}},
+				},
+			},
+			Initializer: []*onnxpb.TensorProto{
+				makeFloatInitializer("w_in", []int64{dim, dim}, wInVals),
+				makeFloatInitializer("shift_25", []int64{1, 1, dim}, shiftVals),
+				makeFloatInitializer("bias_vec", []int64{1, 1, dim}, deterministicFloats(int(dim), 1923)),
+				makeFloatInitializer("w_out", []int64{dim, dim}, deterministicFloats(int(dim*dim), 1924)),
+				{Name: proto.String("pads_reflect"), DataType: proto.Int32(7), Dims: []int64{2}, Int64Data: []int64{1, 1}},
+				{Name: proto.String("pads_crop"), DataType: proto.Int32(7), Dims: []int64{2}, Int64Data: []int64{-1, -1}},
+				{Name: proto.String("ax1"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{1}},
+			},
+			Node: []*onnxpb.NodeProto{
+				{Name: proto.String("mm_in"), OpType: proto.String("MatMul"), Input: []string{"x", "w_in"}, Output: []string{"h_raw"}},
+				{Name: proto.String("h_shift"), OpType: proto.String("Add"), Input: []string{"h_raw", "shift_25"}, Output: []string{"h_in"}},
+				{Name: proto.String("h_shape"), OpType: proto.String("Shape"), Input: []string{"h_in"}, Output: []string{"h_dims"}},
+				{Name: proto.String("expand_bias"), OpType: proto.String("Expand"), Input: []string{"bias_vec", "h_dims"}, Output: []string{"bias_exp"}},
+				{Name: proto.String("cast_i64"), OpType: proto.String("Cast"), Input: []string{"h_in"}, Output: []string{"h_i64"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(7)}}},
+				{Name: proto.String("cast_f32"), OpType: proto.String("Cast"), Input: []string{"h_i64"}, Output: []string{"h_f32"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)}}},
+				{Name: proto.String("pad_reflect"), OpType: proto.String("Pad"), Input: []string{"h_in", "pads_reflect", "", "ax1"}, Output: []string{"h_pad"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("reflect")}}},
+				{Name: proto.String("pad_crop"), OpType: proto.String("Pad"), Input: []string{"h_pad", "pads_crop", "", "ax1"}, Output: []string{"h_crop"}},
+				{Name: proto.String("add_cast"), OpType: proto.String("Add"), Input: []string{"h_crop", "h_f32"}, Output: []string{"h_sum"}},
+				{Name: proto.String("add_bias"), OpType: proto.String("Add"), Input: []string{"h_sum", "bias_exp"}, Output: []string{"h_biased"}},
+				{Name: proto.String("mm_out"), OpType: proto.String("MatMul"), Input: []string{"h_biased", "w_out"}, Output: []string{"proj"}},
+				{Name: proto.String("act"), OpType: proto.String("Relu"), Input: []string{"proj"}, Output: []string{"y"}},
+			},
+		},
+	}
+
+	var err error
+	if data, err = proto.Marshal(wire); err != nil {
+		tb.Fatal(err)
+	}
+
+	return data
 }
 
 func buildONNX15SliceSplitHybridGraph(tb testing.TB, seqLen, dim int64) (data []byte) {

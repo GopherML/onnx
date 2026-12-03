@@ -721,3 +721,28 @@ Measured **live** on this Apple M3 host using `/opt/homebrew/opt/onnxruntime/lib
 ### Verification & Test Matrix
 
 - All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-15/run1/test-matrix.log`).
+
+## 19. `ONNX-16` Update: `Cast`, `Pad`, and `Expand` Across Opsets 13/17/20
+
+**Task:** `ONNX-16` (`github.com/itsmontoya/onnx`, branch `gpu-onnx-16`)  
+**Raw artifacts:** `.benchmarks/gpu-onnx-16/run1/` (gitignored: `cpu-1t.txt`, `cpu-mt.txt`, `metal.txt`, `test-matrix.log`)
+
+### Design Summary (`capabilities.json`, `CAPABILITIES.md`, `internal/operators/`, `shape_call.go`, `evaluation.go`, `graph_optimizer.go`)
+
+- **Manifest & Registry (`105 → 114` implemented records across opsets 13, 17, 20):**
+  - **`Cast` (schema 13 for opsets 13/17; schema 19 for opset 20):** Converts `float32` and `int64` tensors of arbitrary rank (including rank-0 scalars and empty tensors) preserving input shape. Restricts `to` to `TensorProto.DataType` `1` (`FLOAT`) and `7` (`INT64`) (rejecting `<= 0` with `ErrInvalidModel` and other types with `ErrUnsupported`); schema 19 adds `saturate:INT=1` (`0`/`1`). Preserves bit-exact `float32` (`NaN`/`±Inf`/`-0`) and exact `int64` on same-dtype copies, IEEE-754 `float32(v)` for `int64 → float32`, and truncation toward zero `int64(v)` for `float32 → int64`, with static shape/type inference and load-time constant folding.
+  - **`Pad` (schema 13 for opsets 13/17; schema 18 for opset 20):** Supports `float32`/`int64` data across arbitrary ranks (including rank-0 scalars and empty dimensions), rank-1 `int64` `pads`, optional rank-0 `constant_value` matching `data` dtype, and schema-18 optional rank-1 `int64` `axes` (negative-normalized and unique). Implements `"constant"` (default), `"edge"`, and O(1) multi-period `"reflect"` modes (rejecting `"wrap"` with `ErrUnsupported` and unknown strings with `ErrInvalidModel`), negative pads (cropping) with overflow-safe `outDim = dim + padBegin + padEnd`, limit/budget enforcement, static shape inference, and load-time constant folding.
+  - **`Expand` (schema 13 for opsets 13/17/20):** Multidirectional NumPy-style broadcasting of `float32`/`int64` tensors against nonnegative rank-1 `int64` `shape` (including rank-0 scalars, empty `shape` `[]`, and empty `0` dimensions), preserving `float32` bits and exact `int64` values, enforcing limits/budget, with static shape inference and load-time constant folding.
+- **Metal Hybrid Interoperability (`TestMetalONNX16HybridInterop`):** Verified `Cast`, `Pad`, and `Expand` interoperate cleanly with `DeviceMetal` (`FP32`/`FP16`/`BF16`), with `6` `DeviceOps`, `6` `HostFallbackOps`, `2` `ScopeSubmits`, zero buffer/budget leaks, and exact parity against CPU.
+
+### Paired Apple M3 Benchmarks (`GOWORK=off`, `-benchtime=5x -count=5`, medians of 5 runs)
+
+| Workload | CPU 1T | CPU MT (8c) | Metal `FP32` | Metal `FP16` | Metal `BF16` | `DeviceOps` / `Fallback` / `Submits` | Host `allocs/op` (`1T` / `MT` / `Metal`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ONNX16CastPadExpandHybrid_B4_S32` | 3.734 ms | 1.379 ms | 1.413 ms | **1.004 ms** | 1.431 ms | `6 / 6 / 2` | `133 / 149 / 155` |
+| `TransformerBlock_B4_S32` (control) | 23.676 ms | 9.381 ms | **2.157 ms** | 2.373 ms | 2.237 ms | `29 / 0 / 1` | `330 / 393 / 216` |
+| `ResNetBottleneck_B16` (control) | 18.287 ms | 11.017 ms | 3.127 ms | 3.143 ms | **2.986 ms** | `13 / 0 / 1` | `92 / 120 / 111` |
+
+### Verification & Test Matrix
+
+- All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-16/run1/test-matrix.log`).
