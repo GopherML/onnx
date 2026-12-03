@@ -50,6 +50,14 @@ func TestExecutionOptionsValidation(t *testing.T) {
 		t.Fatal("WeightPrecision.String mismatch")
 	}
 
+	if !ActivationFloat32.Valid() || !ActivationFloat16.Valid() || ActivationPrecision(99).Valid() {
+		t.Fatal("ActivationPrecision.Valid mismatch")
+	}
+
+	if ActivationFloat32.String() != "float32" || ActivationFloat16.String() != "float16" || ActivationPrecision(99).String() != "invalid" {
+		t.Fatal("ActivationPrecision.String mismatch")
+	}
+
 	data := modelFixture(t, "inference/models/mlp")
 	invalidOptions := []struct {
 		name    string
@@ -57,8 +65,12 @@ func TestExecutionOptionsValidation(t *testing.T) {
 	}{
 		{"invalid device", ExecutionOptions{Device: Device(42)}},
 		{"invalid precision", ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightPrecision(42)}},
+		{"invalid activation precision", ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat16, ActivationPrecision: ActivationPrecision(42)}},
 		{"cpu with fp16 weights", ExecutionOptions{Device: DeviceCPU, WeightPrecision: WeightFloat16}},
 		{"cpu with bf16 weights", ExecutionOptions{Device: DeviceCPU, WeightPrecision: WeightBFloat16}},
+		{"cpu with fp16 activations", ExecutionOptions{Device: DeviceCPU, WeightPrecision: WeightFloat16, ActivationPrecision: ActivationFloat16}},
+		{"fp32 weights with fp16 activations", ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat32, ActivationPrecision: ActivationFloat16}},
+		{"bf16 weights with fp16 activations", ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightBFloat16, ActivationPrecision: ActivationFloat16}},
 	}
 
 	for _, tt := range invalidOptions {
@@ -68,6 +80,15 @@ func TestExecutionOptionsValidation(t *testing.T) {
 				t.Fatalf("expected ErrInvalidArgument, got model=%v err=%v", model, err)
 			}
 		})
+	}
+
+	validFP16Act := ExecutionOptions{
+		Device:              DeviceMetal,
+		WeightPrecision:     WeightFloat16,
+		ActivationPrecision: ActivationFloat16,
+	}
+	if _, err := validFP16Act.normalized(); err != nil {
+		t.Fatalf("expected validFP16Act to normalize cleanly, got %v", err)
 	}
 }
 
@@ -4050,8 +4071,8 @@ func TestMetalONNX12HybridInterop(t *testing.T) {
 				}
 
 				stats, statsErr := gpuSess.GPUStats()
-				if statsErr != nil || stats.DeviceOps != 2 || stats.HostFallbackOps != 2 || stats.ScopeSubmits != 2 {
-					t.Fatalf("unexpected hybrid stats: %+v err=%v", stats, statsErr)
+				if statsErr != nil || stats.DeviceOps != 4 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
+					t.Fatalf("unexpected Clip+LeakyRelu stats: %+v err=%v", stats, statsErr)
 				}
 
 				compareOutputsAgainstCPU(t, cpuOut, gpuOut, prec.tol, prec.tol)
@@ -4616,4 +4637,408 @@ func TestMetalONNX16HybridInterop(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMetalClipLeakyReluAndIdentityCast(t *testing.T) {
+	requireMetal(t)
+
+	t.Run("clip_variants_no_weight_upload", func(t *testing.T) {
+		type testcase struct {
+			name       string
+			init       []*onnxpb.TensorProto
+			nodeInputs []string
+		}
+
+		tests := []testcase{
+			{
+				name: "relu6_0_to_6",
+				init: []*onnxpb.TensorProto{
+					makeFloatInitializer("cmin", nil, []float32{0}),
+					makeFloatInitializer("cmax", nil, []float32{6}),
+				},
+				nodeInputs: []string{"x", "cmin", "cmax"},
+			},
+			{
+				name: "unbounded_min_omitted",
+				init: []*onnxpb.TensorProto{
+					makeFloatInitializer("cmax", nil, []float32{3.5}),
+				},
+				nodeInputs: []string{"x", "", "cmax"},
+			},
+			{
+				name: "unbounded_max_omitted",
+				init: []*onnxpb.TensorProto{
+					makeFloatInitializer("cmin", nil, []float32{-2.5}),
+				},
+				nodeInputs: []string{"x", "cmin"},
+			},
+			{
+				name:       "unbounded_both_omitted",
+				nodeInputs: []string{"x"},
+			},
+			{
+				name: "equal_bounds",
+				init: []*onnxpb.TensorProto{
+					makeFloatInitializer("cmin", nil, []float32{1.25}),
+					makeFloatInitializer("cmax", nil, []float32{1.25}),
+				},
+				nodeInputs: []string{"x", "cmin", "cmax"},
+			},
+		}
+
+		x := floatTensor(t, []int64{4, 16}, deterministicFloats(64, 9101))
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				wire := &onnxpb.ModelProto{
+					IrVersion:   proto.Int64(8),
+					OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+					Graph: &onnxpb.GraphProto{
+						Name:        proto.String("clip_" + tt.name),
+						Input:       []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{4, 16})},
+						Output:      []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{4, 16})},
+						Initializer: tt.init,
+						Node: []*onnxpb.NodeProto{
+							{Name: proto.String("clip"), OpType: proto.String("Clip"), Input: tt.nodeInputs, Output: []string{"y"}},
+						},
+					},
+				}
+
+				data := modelBytes(t, wire)
+				cpuOut, err := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), map[string]*Tensor{"x": x}, RunOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				gpuModel := loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}})
+				if modelStats := gpuModel.GPUStats(); modelStats.WeightTensors != 0 || modelStats.WeightBytes != 0 {
+					t.Fatalf("expected scalar Clip bounds not to upload to GPU, got %+v", modelStats)
+				}
+
+				gpuSess := modelSession(t, gpuModel)
+				gpuOut, err := gpuSess.Run(context.Background(), map[string]*Tensor{"x": x}, RunOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				stats, err := gpuSess.GPUStats()
+				if err != nil || stats.DeviceOps != 1 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
+					t.Fatalf("unexpected Clip stats (%s): %+v err=%v", tt.name, stats, err)
+				}
+
+				compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-6, 1e-6)
+			})
+		}
+	})
+
+	t.Run("clip_dynamic_and_invalid_bounds_fallback", func(t *testing.T) {
+		x := floatTensor(t, []int64{2, 8}, deterministicFloats(16, 9102))
+		dynMin := floatTensor(t, nil, []float32{-1})
+
+		dynWire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("clip_dynamic_bound"),
+				Input: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("x", []int64{2, 8}),
+					makeFixedFloatValueInfo("cmin", nil),
+				},
+				Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{2, 8})},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("clip"), OpType: proto.String("Clip"), Input: []string{"x", "cmin"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		dynData := modelBytes(t, dynWire)
+		cpuOut, err := modelSession(t, loadedModel(t, dynData, Options{})).Run(context.Background(), map[string]*Tensor{"x": x, "cmin": dynMin}, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuSess := modelSession(t, loadedModel(t, dynData, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+		gpuOut, err := gpuSess.Run(context.Background(), map[string]*Tensor{"x": x, "cmin": dynMin}, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		stats, err := gpuSess.GPUStats()
+		if err != nil || stats.DeviceOps != 0 || stats.HostFallbackOps != 1 {
+			t.Fatalf("expected dynamic Clip to fall back cleanly to CPU, got %+v err=%v", stats, err)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-6, 1e-6)
+
+		invertedWire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("clip_min_gt_max"),
+				Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{2, 8})},
+				Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{2, 8})},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("cmin", nil, []float32{5}),
+					makeFloatInitializer("cmax", nil, []float32{1}),
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("clip"), OpType: proto.String("Clip"), Input: []string{"x", "cmin", "cmax"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		invData := modelBytes(t, invertedWire)
+		invCPU, err := modelSession(t, loadedModel(t, invData, Options{})).Run(context.Background(), map[string]*Tensor{"x": x}, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		invSess := modelSession(t, loadedModel(t, invData, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+		invGPU, err := invSess.Run(context.Background(), map[string]*Tensor{"x": x}, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		invStats, err := invSess.GPUStats()
+		if err != nil || invStats.DeviceOps != 0 || invStats.HostFallbackOps != 1 {
+			t.Fatalf("expected invalid Clip bounds to fall back cleanly to CPU, got %+v err=%v", invStats, err)
+		}
+
+		compareOutputsAgainstCPU(t, invCPU, invGPU, 1e-6, 1e-6)
+	})
+
+	t.Run("leaky_relu_and_identity_cast", func(t *testing.T) {
+		x := floatTensor(t, []int64{4, 16}, deterministicFloats(64, 9103))
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("lrelu_identity_cast"),
+				Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{4, 16})},
+				Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{4, 16})},
+				Node: []*onnxpb.NodeProto{
+					{
+						Name:      proto.String("cast_f32"),
+						OpType:    proto.String("Cast"),
+						Input:     []string{"x"},
+						Output:    []string{"x_cast"},
+						Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)}},
+					},
+					{
+						Name:      proto.String("lrelu"),
+						OpType:    proto.String("LeakyRelu"),
+						Input:     []string{"x_cast"},
+						Output:    []string{"y"},
+						Attribute: []*onnxpb.AttributeProto{{Name: proto.String("alpha"), Type: onnxpb.AttributeProto_FLOAT.Enum(), F: proto.Float32(0.2)}},
+					},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		cpuOut, err := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), map[string]*Tensor{"x": x}, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuSess := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+		gpuOut, err := gpuSess.Run(context.Background(), map[string]*Tensor{"x": x}, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		stats, err := gpuSess.GPUStats()
+		if err != nil || stats.DeviceOps != 2 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
+			t.Fatalf("unexpected identity Cast + LeakyRelu stats: %+v err=%v", stats, err)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-6, 1e-6)
+	})
+}
+
+func TestMetalResNetBottleneckB16ActivationFloat16(t *testing.T) {
+	requireMetal(t)
+
+	graph := buildResNetBottleneckConcatGraph(t, 16, 64, 32, 32)
+	x, err := NewFloat32([]int64{16, 64, 32, 32}, deterministicFloats(16*64*32*32, 1501))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inputs := map[string]*Tensor{"x": x}
+	cpuModel := loadedModel(t, graph, Options{Limits: largeModelLimits()})
+	cpuOut, err := modelSession(t, cpuModel).Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fp32Model := loadedModel(t, graph, Options{
+		Limits:    largeModelLimits(),
+		Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat32, ActivationPrecision: ActivationFloat32},
+	})
+	fp32Sess := modelSession(t, fp32Model)
+	fp32Out, err := fp32Sess.Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fp32Stats, err := fp32Sess.GPUStats()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fp16Model := loadedModel(t, graph, Options{
+		Limits:    largeModelLimits(),
+		Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat16, ActivationPrecision: ActivationFloat16},
+	})
+	if modelStats := fp16Model.GPUStats(); modelStats.ActivationPrecision != ActivationFloat16 || modelStats.WeightPrecision != WeightFloat16 {
+		t.Fatalf("unexpected model GPUStats: %+v", modelStats)
+	}
+
+	fp16Sess := modelSession(t, fp16Model)
+	var fp16Out []NamedTensor
+	for repeat := 0; repeat < 2; repeat++ {
+		if fp16Out, err = fp16Sess.Run(context.Background(), inputs, RunOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fp16Stats, err := fp16Sess.GPUStats()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if fp16Stats.DeviceOps != 13 || fp16Stats.HostFallbackOps != 0 || fp16Stats.ScopeSubmits != 1 {
+		t.Fatalf("unexpected ResNetBottleneck_B16 FP16 activation stats: %+v", fp16Stats)
+	}
+
+	if fp16Stats.ActivationBytes > fp32Stats.ActivationBytes*55/100 {
+		t.Fatalf("expected ~50%% lower ActivationBytes in ActivationFloat16: fp16=%d fp32=%d", fp16Stats.ActivationBytes, fp32Stats.ActivationBytes)
+	}
+
+	t.Logf("ResNetBottleneck_B16 FP32=%+v", fp32Stats)
+	t.Logf("ResNetBottleneck_B16 FP16_ActFP16=%+v", fp16Stats)
+
+	compareOutputsAgainstCPU(t, cpuOut, fp16Out, 8e-2, 8e-2)
+	compareOutputsAgainstCPU(t, fp32Out, fp16Out, 8e-2, 8e-2)
+}
+
+func TestMetalActivationFloat16MixedOpResidency(t *testing.T) {
+	requireMetal(t)
+
+	// Exercises unfolded BatchNormalization, Clip, LeakyRelu, MaxPool, AveragePool,
+	// Concat, Transpose, Reshape, Flatten, Identity Cast(float32->float32), and
+	// fallback transition to Gemm (float32) under ActivationFloat16.
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+		Graph: &onnxpb.GraphProto{
+			Name:   proto.String("act_fp16_mixed_ops"),
+			Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{2, 8, 8, 8})},
+			Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{2, 4})},
+			Initializer: []*onnxpb.TensorProto{
+				makeFloatInitializer("c_w", []int64{8, 8, 3, 3}, scaledDeterministicFloats(8*8*9, 9201, 0.15)),
+				makeFloatInitializer("c_b", []int64{8}, scaledDeterministicFloats(8, 9202, 0.05)),
+				makeFloatInitializer("bn_s", []int64{8}, positiveFloats(8, 9203)),
+				makeFloatInitializer("bn_b", []int64{8}, scaledDeterministicFloats(8, 9204, 0.05)),
+				makeFloatInitializer("bn_m", []int64{8}, scaledDeterministicFloats(8, 9205, 0.05)),
+				makeFloatInitializer("bn_v", []int64{8}, positiveFloats(8, 9206)),
+				makeFloatInitializer("cmin", nil, []float32{-1.0}),
+				makeFloatInitializer("cmax", nil, []float32{6.0}),
+				makeInt64Initializer("rs_4d", []int64{4}, []int64{2, 8, 8, 4}),
+				makeFloatInitializer("fc_w", []int64{256, 4}, scaledDeterministicFloats(256*4, 9207, 0.1)),
+				makeFloatInitializer("fc_b", []int64{4}, scaledDeterministicFloats(4, 9208, 0.05)),
+			},
+			Node: []*onnxpb.NodeProto{
+				{
+					Name:   proto.String("conv"),
+					OpType: proto.String("Conv"),
+					Input:  []string{"x", "c_w", "c_b"},
+					Output: []string{"c_out"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("pads"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1, 1, 1, 1}},
+					},
+				},
+				{Name: proto.String("clip"), OpType: proto.String("Clip"), Input: []string{"c_out", "cmin", "cmax"}, Output: []string{"clip_out"}},
+				{Name: proto.String("bn"), OpType: proto.String("BatchNormalization"), Input: []string{"clip_out", "bn_s", "bn_b", "bn_m", "bn_v"}, Output: []string{"bn_out"}},
+				{
+					Name:      proto.String("lrelu"),
+					OpType:    proto.String("LeakyRelu"),
+					Input:     []string{"bn_out"},
+					Output:    []string{"lr_out"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("alpha"), Type: onnxpb.AttributeProto_FLOAT.Enum(), F: proto.Float32(0.1)}},
+				},
+				{Name: proto.String("res"), OpType: proto.String("Add"), Input: []string{"x", "lr_out"}, Output: []string{"res_out"}},
+				{
+					Name:      proto.String("cast_id"),
+					OpType:    proto.String("Cast"),
+					Input:     []string{"res_out"},
+					Output:    []string{"cast_out"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)}},
+				},
+				{
+					Name:   proto.String("mp"),
+					OpType: proto.String("MaxPool"),
+					Input:  []string{"cast_out"},
+					Output: []string{"mp_out"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("kernel_shape"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{2, 2}},
+						{Name: proto.String("strides"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{2, 2}},
+					},
+				},
+				{
+					Name:   proto.String("ap"),
+					OpType: proto.String("AveragePool"),
+					Input:  []string{"cast_out"},
+					Output: []string{"ap_out"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("kernel_shape"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{2, 2}},
+						{Name: proto.String("strides"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{2, 2}},
+					},
+				},
+				{
+					Name:      proto.String("cat"),
+					OpType:    proto.String("Concat"),
+					Input:     []string{"mp_out", "ap_out"},
+					Output:    []string{"cat_out"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)}},
+				},
+				{Name: proto.String("rs"), OpType: proto.String("Reshape"), Input: []string{"cat_out", "rs_4d"}, Output: []string{"rs_out"}},
+				{
+					Name:      proto.String("tr"),
+					OpType:    proto.String("Transpose"),
+					Input:     []string{"rs_out"},
+					Output:    []string{"tr_out"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{0, 2, 3, 1}}},
+				},
+				{Name: proto.String("flat"), OpType: proto.String("Flatten"), Input: []string{"tr_out"}, Output: []string{"flat_out"}},
+				{Name: proto.String("fc"), OpType: proto.String("Gemm"), Input: []string{"flat_out", "fc_w", "fc_b"}, Output: []string{"y"}},
+			},
+		},
+	}
+
+	data := modelBytes(t, wire)
+	x := floatTensor(t, []int64{2, 8, 8, 8}, deterministicFloats(2*8*8*8, 9209))
+	inputs := map[string]*Tensor{"x": x}
+
+	cpuOut, err := modelSession(t, loadedModel(t, data, Options{Limits: largeModelLimits()})).Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gpuModel := loadedModel(t, data, Options{
+		Limits:    largeModelLimits(),
+		Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat16, ActivationPrecision: ActivationFloat16},
+	})
+	gpuSess := modelSession(t, gpuModel)
+	gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stats, err := gpuSess.GPUStats()
+	if err != nil || stats.DeviceOps != 13 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
+		t.Fatalf("unexpected mixed FP16 activation stats: %+v err=%v", stats, err)
+	}
+
+	compareOutputsAgainstCPU(t, cpuOut, gpuOut, 3e-2, 3e-2)
 }

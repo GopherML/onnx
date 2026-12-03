@@ -35,6 +35,17 @@ func BenchmarkMetalVsCPU(b *testing.B) {
 		{"Metal_BF16", ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightBFloat16}},
 	}
 
+	cnnModes := []struct {
+		name      string
+		execution ExecutionOptions
+	}{
+		{"CPU", ExecutionOptions{Device: DeviceCPU}},
+		{"Metal_FP32", ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat32}},
+		{"Metal_FP16", ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat16}},
+		{"Metal_FP16_ActFP16", ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat16, ActivationPrecision: ActivationFloat16}},
+		{"Metal_BF16", ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightBFloat16}},
+	}
+
 	for _, fixture := range inferenceFixtures(b) {
 		if fixture.Model.Path != "inference/models/mlp.onnx" {
 			continue
@@ -255,7 +266,7 @@ func BenchmarkMetalVsCPU(b *testing.B) {
 			}
 
 			inputs := map[string]*Tensor{"x": x}
-			for _, mode := range modes {
+			for _, mode := range cnnModes {
 				group.Run(mode.name, func(sub *testing.B) {
 					if mode.execution.Device == DeviceMetal && !metalAvailable() {
 						sub.Skip("Metal device unavailable in this build or host")
@@ -453,7 +464,7 @@ func BenchmarkMetalVsCPU(b *testing.B) {
 	for _, batch := range []int64{1, 16} {
 		b.Run(fmt.Sprintf("MobileNetV2Stage_B%d", batch), func(group *testing.B) {
 			inputs := makeMobileNetV2StageInputs(group, batch)
-			for _, mode := range modes {
+			for _, mode := range cnnModes {
 				group.Run(mode.name, func(sub *testing.B) {
 					if mode.execution.Device == DeviceMetal && !metalAvailable() {
 						sub.Skip("Metal device unavailable in this build or host")
