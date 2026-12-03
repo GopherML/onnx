@@ -892,3 +892,56 @@ Medians of 5 runs (`GOWORK=off`; Go CPU `-benchtime=5x -count=5`; Go Metal warme
 
 - Added `TestGraphOptimizerPadConvFusion` and `TestGraphOptimizerPadConvSafety` (`graph_optimizer_test.go`), `TestMetalPadConvBatchNormFusionParity` (`metal_execution_test.go`), and updated `TestProductionMobileNetV2StageMetal` (`production_models_test.go`) to assert `HostFallbackOps == 0`, `ScopeSubmits == 1`, and reduced `ActivationFloat16` `ActivationBytes`.
 - All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-19/run1/test-matrix.log`).
+
+## 23. `ONNX-20` Update: Single-Scope `MiniLMEncoder` Residency via Metal `Expand`, `Split`, `ReduceMean`, and `Slice`
+
+**Task:** `ONNX-20` (`github.com/itsmontoya/onnx`, branch `gpu-onnx-20`)  
+**Raw artifacts:** `.benchmarks/gpu-onnx-20/run1/` (gitignored: `cpu-1t.txt`, `cpu-mt.txt`, `metal-20x.txt`, `ort-1.22.2-live.txt`, `ort_models/`, `test-matrix.log`)
+
+### Newly Wired Metal Operators (`metal_plan.go`, `metal_evaluation.go`)
+
+- **Metal `Expand` (`Float32`, rank 1–6, non-empty):** Resolves exact NumPy/ONNX broadcast `outShape` via `operators.ResolveExpandShape`; if rank 1–6 and `0 < elements <= math.MaxUint32`, uses `Scope.Copy` when `slices.Equal(data.Shape(), outShape)` and otherwise fills a pooled `gpu.Float32` scratch tensor with `1.0` (`Scope.Fill`) + `Scope.MulBroadcast` (releasing scratch via `releaseBuffer` into `scopeLeased` until scope completion). Falls back cleanly to CPU for `int64`, rank 0, rank > 6, or empty tensors.
+- **Metal `Split` (`Float32`, non-empty outputs):** Supports `outer == 1` (even or uneven splits) via zero-copy `[axisLen, inner]`/`[n, inner]` views + `Scope.GatherRows` (and `Scope.Copy` for single-output splits), and `outer > 1` equal splits (`len(splits) == K >= 1`) via `Scope.Copy` (`K == 1`) or `Scope.Transpose` (`[outer, K, chunk*inner] -> [K, outer, chunk*inner]`, `perm=[1,0,2]`) + `Scope.GatherRows` per output (`K > 1`), releasing scratch cleanly via `releaseBuffer`. Falls back cleanly to CPU for `int64`, empty outputs, or `outer > 1` uneven splits.
+- **Metal `ReduceMean` (`Float32`, single-axis reduction, non-empty):** Supports opset 13 (`axes` attribute) and opset 18/20 (`axes` input) when exactly one axis is reduced; reshapes via zero-copy views `[outer, 1, axisLen, inner]` → `[outer, 1, 1, inner]` and encodes `Scope.AvgPool2D` (`Kernel: [axisLen, 1]`, `Strides: [1, 1]`, `Dilations: [1, 1]`), honoring `keepdims=0`/`1` (including rank-0 scalar outputs backed by `[1]` storage). Falls back cleanly for multi-axis reductions, empty tensors, or `AvgPool2D` int32 geometry limits.
+- **Metal `Slice` (`Float32`, single-axis `outer == 1`, non-empty):** Resolves `Slice-13` bounds/steps via `operators.ResolveSliceAxis`; handles identity no-op slices via `Scope.Copy` and single-axis slices with `outer == 1` via zero-copy `[axisLen, inner]`/`[outAxis, inner]` views + `Scope.GatherRows` (including negative starts/ends and negative steps). Falls back cleanly for `int64`, multi-axis slices, `outer > 1`, or empty outputs.
+- **Constant Pre-Upload (`metal_plan.go`):** Marks `step.Inputs[0]` for `Expand`, `Split`, `ReduceMean`, and `Slice` in `classifyStepInputs` as `Float32`-required weights so constant tables (such as `pos_emb_table [1, 512, 384]` in `MiniLMEncoder`) pre-upload once at model load time instead of per `Session.Run`.
+
+### Metal Residency Impact (`ONNX-19` → `ONNX-20`)
+
+| Workload | Mode | `DeviceOps` | `HostFallbackOps` | `ScopeSubmits` | `ActivationBytes` (`bufs`) | Host `B/op` / `allocs/op` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `MiniLMEncoder_B1_S32` | Metal `FP32` / `FP16` / `BF16` | `35 → 40` | `12 → 7` | `4 → 1` | `994,696 B` (`20`) | `132,928 B/op` / `402` |
+| `MiniLMEncoder_B4_S32` | Metal `FP32` / `FP16` / `BF16` | `35 → 40` | `12 → 7` | `4 → 1` | `4,027,936 B` (`21`) | `4,913,944 → 444,784 B/op` (**-90.9%**) / `480 → 403` |
+
+*(Remaining `7` fallbacks in `MiniLMEncoder` are at graph entry/mask prep before GPU scope encoding: 2D `tok_gather` + `seq_shape`, `batch_shape`, `mask_cast`, `mask_shape`, `ones_like_mask`, `mask_target_shape`; `0` fallbacks among `Expand`/`Split`/`ReduceMean`/`Slice`, yielding `ScopeSubmits = 1`.)*
+
+### Live ORT 1.22.2 (`CPUExecutionProvider`, `ORT_ENABLE_ALL`) Numerical Parity
+
+Measured live against `/opt/homebrew/opt/onnxruntime/lib/libonnxruntime.1.22.2.dylib` (`ort-1.22.2-live.txt`):
+
+| Workload | Outputs | vs. Go CPU (`p50` / `p99` / `max_abs`) | vs. Go Metal FP32 (`p50` / `p99` / `max_abs`) |
+| --- | ---: | --- | --- |
+| `MiniLMEncoder_B1_S32` | 384 | `2.980e-08` / `1.788e-07` / **`1.863e-07`** | `2.980e-08` / `2.086e-07` / **`2.682e-07`** |
+| `MiniLMEncoder_B4_S32` | 1,536 | `2.980e-08` / `1.788e-07` / **`2.980e-07`** | `3.353e-08` / `1.863e-07` / **`2.980e-07`** |
+| `MobileNetV2Stage_B16` (control) | 16,000 | `9.313e-10` / `2.794e-09` / **`5.588e-09`** | `9.313e-10` / `2.794e-09` / **`5.588e-09`** |
+| `ResNetBottleneck_B16` (control) | 128 | `5.960e-08` / `1.788e-07` / **`2.384e-07`** | `5.960e-08` / `1.788e-07` / **`2.384e-07`** |
+| `TransformerBlock_B4_S32` (control) | 65,536 | `1.669e-06` / `7.629e-06` / **`2.098e-05`** | `1.669e-06` / `7.153e-06` / **`1.621e-05`** |
+
+### Paired Apple M3 + Live ORT 1.22.2 (`ORT_ENABLE_ALL`) Benchmarks
+
+Medians of 5 runs (`GOWORK=off`; Go CPU `-benchtime=5x -count=5`; Go Metal warmed `-benchtime=20x -count=5`; ORT 1.22.2 `ORT_ENABLE_ALL`, `ORT_SEQUENTIAL`, `intra_op=1` for 1T and `intra_op=0` for MT):
+
+| Workload | ORT 1.22.2 1T | ORT 1.22.2 MT | Go CPU 1T | Go CPU MT (8c) | Metal `FP32` | Metal `FP16` | Metal `BF16` | Best Metal vs. CPU MT | Best Metal vs. ORT 1T (vs. ORT MT) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `MiniLMEncoder_B1_S32` | 1.212 ms | 0.372 ms | 4.278 ms | 2.426 ms | **1.224 ms** | 1.751 ms | 1.664 ms | **1.98×** | 0.99× (0.30× vs MT) |
+| `MiniLMEncoder_B4_S32` | 4.744 ms | 1.425 ms | 16.784 ms | 9.304 ms | 1.465 ms | 1.759 ms | **1.434 ms** | **6.49×** | **3.31× faster** (0.99× vs MT) |
+| `MobileNetV2Stage_B16` (control) | 3.851 ms | 2.809 ms | 22.482 ms | 15.738 ms | 2.696 ms | **1.930 ms** (`ActFP16`: 2.502 ms) | 1.972 ms | **8.15×** | **2.00× faster** (**1.46× faster** vs MT) |
+| `ResNetBottleneck_B16` (control) | 6.135 ms | 1.781 ms | 16.604 ms | 10.210 ms | **1.834 ms** | 3.010 ms (`ActFP16`: 5.391 ms) | 2.562 ms | **5.57×** | **3.35× faster** (0.97× vs MT) |
+| `TransformerBlock_B4_S32` (control) | 7.589 ms | 2.333 ms | 21.407 ms | 8.694 ms | 1.903 ms | **1.870 ms** | 1.992 ms | **4.65×** | **4.06× faster** (**1.25× faster** vs MT) |
+
+*Key takeaway:* Wiring `Expand`, `Split`, `ReduceMean`, and `Slice` on Metal eliminates all 5 float32 host fallbacks in `MiniLMEncoder`, collapsing `ScopeSubmits` from `4 → 1` and cutting host allocations **-90.9%** (`4,913,944 → 444,784 B/op` at `B=4`). `MiniLMEncoder_B4_S32` improves from `1.776 ms → 1.434 ms` (`BF16`, **11.70×** faster than Go CPU 1T, **6.49×** faster than Go CPU MT, **3.31×** faster than ORT 1.22.2 1T, and matching ORT 1.22.2 MT at `1.425 ms`).
+
+### Verification & Test Matrix
+
+- Added `TestMetalExpandParity`, `TestMetalSplitParity`, `TestMetalReduceMeanParity`, `TestMetalSliceParity`, and `TestMetalONNX20SingleScopeChain` (`metal_execution_test.go`), and updated `TestProductionMiniLMEncoderMetal` (`production_models_test.go`) plus `TestMetalONNX12HybridInterop`, `TestMetalONNX15HybridInterop`, and `TestMetalONNX16HybridInterop` (`metal_execution_test.go`).
+- All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-20/run1/test-matrix.log`).

@@ -232,8 +232,10 @@ func TestProductionMiniLMEncoderMetal(t *testing.T) {
 
 			// After ONNX-08 constant folding (3 nodes) and ONNX-09 Transpose+MatMul
 			// fusion (1 node), the 51-node graph compiles to 47 ops:
-			// 35 DeviceOps (including pool_den_clip), 12 HostFallbackOps, 4 ScopeSubmits.
-			if stats.DeviceOps != 35 || stats.HostFallbackOps != 12 || stats.ScopeSubmits != 4 || stats.ActivationBuffers == 0 {
+			// 40 DeviceOps (including Slice, Expand, Split, and both ReduceMean ops)
+			// and 7 HostFallbackOps (2D tok_gather + 6 pure-integer/metadata ops),
+			// executing in a single Metal ScopeSubmit.
+			if stats.DeviceOps != 40 || stats.HostFallbackOps != 7 || stats.ScopeSubmits != 1 || stats.ActivationBuffers == 0 {
 				t.Fatalf("unexpected MiniLMEncoder Metal stats (%s): %+v", prec.name, stats)
 			}
 		})
