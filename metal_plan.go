@@ -730,6 +730,11 @@ func (p *metalPlan) classifyStepInputs(
 				needsFloat32[data] = true
 			}
 		}
+	case "Expand", "Split", "ReduceMean", "Slice":
+		if len(step.Inputs) > 0 && step.Inputs[0] >= 0 {
+			usedGeneral[step.Inputs[0]] = true
+			needsFloat32[step.Inputs[0]] = true
+		}
 	}
 }
 

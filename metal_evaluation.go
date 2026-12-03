@@ -88,6 +88,14 @@ func (m *metalEvaluation) tryStep(e *evaluation, step operators.Step) (handled b
 		return m.tryPool2D(e, step)
 	case "Concat":
 		return m.tryConcat(e, step)
+	case "Expand":
+		return m.tryExpand(e, step)
+	case "Split":
+		return m.trySplit(e, step)
+	case "ReduceMean":
+		return m.tryReduceMean(e, step)
+	case "Slice":
+		return m.trySlice(e, step)
 	default:
 		return false, nil
 	}
@@ -1760,6 +1768,814 @@ func (m *metalEvaluation) tryConcat(e *evaluation, step operators.Step) (handled
 	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
 }
 
+func (m *metalEvaluation) tryExpand(e *evaluation, step operators.Step) (handled bool, err error) {
+	if len(step.Inputs) < 2 || step.Inputs[0] < 0 || step.Inputs[1] < 0 || len(step.Outputs) == 0 || step.Outputs[0] < 0 {
+		return false, nil
+	}
+
+	var (
+		dataIdx   = step.Inputs[0]
+		shapeIdx  = step.Inputs[1]
+		dataType  DataType
+		dataShape []int64
+	)
+
+	dataType, dataShape = m.valueMeta(e, dataIdx)
+	if dataType != Float32 || len(dataShape) == 0 || len(dataShape) > 6 || !validGPUShape(dataShape) {
+		return false, nil
+	}
+
+	shapeTensor := e.storage.values[shapeIdx]
+	if shapeTensor == nil || shapeTensor.DataType() != Int64 || shapeTensor.Rank() != 1 || shapeTensor.Len() > 6 {
+		return false, nil
+	}
+
+	var (
+		targetShape []int64
+		outShape    []int64
+	)
+
+	if targetShape, err = shapeTensor.Int64Values(); err != nil {
+		return false, nil
+	}
+
+	if outShape, err = operators.ResolveExpandShape(dataShape, targetShape); err != nil {
+		return false, nil
+	}
+
+	if len(outShape) == 0 || len(outShape) > 6 || !validGPUShape(outShape) {
+		return false, nil
+	}
+
+	if err = m.validateAndReserve(e, outShape); err != nil {
+		return true, err
+	}
+
+	var (
+		data        *gpu.Tensor
+		dataTmpRoot *gpu.Tensor
+		dst         *gpu.Tensor
+		dstRoot     *gpu.Tensor
+	)
+
+	if data, err = m.ensureDeviceInput(e, dataIdx); err != nil {
+		return true, err
+	}
+
+	if data, dataTmpRoot, err = m.ensureDType(data, gpu.Float32); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(dataTmpRoot)
+	if dst, dstRoot, err = m.acquireBuffer(outShape); err != nil {
+		return true, fmt.Errorf("allocate Metal Expand destination: %w", err)
+	}
+
+	if err = m.ensureScope(); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, err
+	}
+
+	if slices.Equal(data.Shape(), outShape) {
+		if err = m.scope.Copy(data, dst); err != nil {
+			m.releaseBuffer(dstRoot)
+			return true, fmt.Errorf("encode Metal Expand copy: %w", err)
+		}
+
+		return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
+	}
+
+	var (
+		onesBuf  *gpu.Tensor
+		onesRoot *gpu.Tensor
+	)
+
+	if onesBuf, onesRoot, err = m.acquireBuffer(outShape); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, fmt.Errorf("allocate Metal Expand ones buffer: %w", err)
+	}
+
+	defer m.releaseBuffer(onesRoot)
+	if err = m.scope.Fill(onesBuf, 1.0); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, fmt.Errorf("encode Metal Expand fill: %w", err)
+	}
+
+	if err = m.scope.MulBroadcast(onesBuf, data, dst); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, fmt.Errorf("encode Metal Expand mul broadcast: %w", err)
+	}
+
+	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
+}
+
+func (m *metalEvaluation) trySplit(e *evaluation, step operators.Step) (handled bool, err error) {
+	if len(step.Inputs) == 0 || step.Inputs[0] < 0 || len(step.Outputs) == 0 {
+		return false, nil
+	}
+
+	var (
+		inIdx   = step.Inputs[0]
+		inType  DataType
+		inShape []int64
+	)
+
+	inType, inShape = m.valueMeta(e, inIdx)
+	if inType != Float32 || len(inShape) == 0 || !validGPUShape(inShape) {
+		return false, nil
+	}
+
+	axis, splits, outShapes, ok := resolveMetalSplitMeta(e, step, inShape)
+	if !ok {
+		return false, nil
+	}
+
+	outer := metalShapeElements(inShape[:axis])
+	axisLen := inShape[axis]
+	inner := metalShapeElements(inShape[axis+1:])
+	if outer > 1 && !allInt64Equal(splits) {
+		return false, nil
+	}
+
+	for slot, outShape := range outShapes {
+		if err = m.validateAndReserve(e, outShape); err != nil {
+			return true, err
+		}
+
+		if outIdx := step.Outputs[slot]; outIdx >= 0 {
+			if err = e.checkValueShape(e.plan.values[outIdx], Float32, outShape, ErrInvalidModel); err != nil {
+				return true, operationError("run", err, e.plan.values[outIdx].Name)
+			}
+		}
+	}
+
+	var (
+		input        *gpu.Tensor
+		inputTmpRoot *gpu.Tensor
+	)
+
+	if input, err = m.ensureDeviceInput(e, inIdx); err != nil {
+		return true, err
+	}
+
+	if input, inputTmpRoot, err = m.ensureDType(input, gpu.Float32); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(inputTmpRoot)
+	if err = m.ensureScope(); err != nil {
+		return true, err
+	}
+
+	if outer == 1 {
+		if err = m.encodeSplitOuterOne(e, step, input, axisLen, inner, splits, outShapes); err != nil {
+			return true, err
+		}
+	} else {
+		if err = m.encodeSplitEqualOuterMany(e, step, input, outer, inner, splits, outShapes); err != nil {
+			return true, err
+		}
+	}
+
+	m.stats.DeviceOps++
+	return true, nil
+}
+
+func resolveMetalSplitMeta(e *evaluation, step operators.Step, inShape []int64) (axis int, splits []int64, outShapes [][]int64, ok bool) {
+	var err error
+	if axis, err = tensor.NormalizeAxis(step.Axis, len(inShape)); err != nil {
+		return 0, nil, nil, false
+	}
+
+	var (
+		numOutputs = len(step.Outputs)
+		hasSplit   bool
+		explicit   []int64
+	)
+
+	if len(step.Inputs) > 1 && step.Inputs[1] >= 0 {
+		hasSplit = true
+		if step.SchemaVersion == 18 && step.NumOutputsSet {
+			return 0, nil, nil, false
+		}
+
+		splitTensor := e.storage.values[step.Inputs[1]]
+		if splitTensor == nil || splitTensor.DataType() != Int64 || splitTensor.Rank() != 1 || splitTensor.Len() != int64(numOutputs) {
+			return 0, nil, nil, false
+		}
+
+		if explicit, err = splitTensor.Int64Values(); err != nil {
+			return 0, nil, nil, false
+		}
+	} else if step.SchemaVersion == 18 && step.NumOutputsSet {
+		if step.NumOutputs <= 0 || step.NumOutputs != int64(numOutputs) {
+			return 0, nil, nil, false
+		}
+	}
+
+	if splits, err = operators.ResolveSplitSizes(inShape[axis], numOutputs, step.SchemaVersion, explicit, hasSplit); err != nil {
+		return 0, nil, nil, false
+	}
+
+	outShapes = make([][]int64, numOutputs)
+	for slot, size := range splits {
+		if size <= 0 {
+			return 0, nil, nil, false
+		}
+
+		outShape := slices.Clone(inShape)
+		outShape[axis] = size
+		if !validGPUShape(outShape) {
+			return 0, nil, nil, false
+		}
+
+		outShapes[slot] = outShape
+	}
+
+	return axis, splits, outShapes, true
+}
+
+func allInt64Equal(values []int64) (equal bool) {
+	if len(values) <= 1 {
+		return true
+	}
+
+	first := values[0]
+	for _, value := range values[1:] {
+		if value != first {
+			return false
+		}
+	}
+
+	return true
+}
+
+func (m *metalEvaluation) encodeSplitOuterOne(
+	e *evaluation,
+	step operators.Step,
+	input *gpu.Tensor,
+	axisLen int64,
+	inner int64,
+	splits []int64,
+	outShapes [][]int64,
+) (err error) {
+	if len(splits) == 1 {
+		outIdx := step.Outputs[0]
+		if outIdx < 0 {
+			return nil
+		}
+
+		var (
+			dst     *gpu.Tensor
+			dstRoot *gpu.Tensor
+		)
+
+		if dst, dstRoot, err = m.acquireBuffer(outShapes[0]); err != nil {
+			return fmt.Errorf("allocate Metal Split destination: %w", err)
+		}
+
+		if err = m.scope.Copy(input, dst); err != nil {
+			m.releaseBuffer(dstRoot)
+			return fmt.Errorf("encode Metal Split copy: %w", err)
+		}
+
+		return m.publishGPUValueRecord(e, outIdx, dst, dstRoot, outShapes[0])
+	}
+
+	var inView *gpu.Tensor
+	if inView, err = input.View([]int64{axisLen, inner}); err != nil {
+		return fmt.Errorf("create Metal Split input view: %w", err)
+	}
+
+	defer func() {
+		_ = inView.Close()
+	}()
+
+	offset := int64(0)
+	for slot, size := range splits {
+		outIdx := step.Outputs[slot]
+		if outIdx < 0 {
+			offset += size
+			continue
+		}
+
+		rows := make([]int64, size)
+		for j := range rows {
+			rows[j] = offset + int64(j)
+		}
+
+		var (
+			dst     *gpu.Tensor
+			dstRoot *gpu.Tensor
+			outView *gpu.Tensor
+		)
+
+		if dst, dstRoot, err = m.acquireBuffer(outShapes[slot]); err != nil {
+			return fmt.Errorf("allocate Metal Split destination %d: %w", slot, err)
+		}
+
+		if outView, err = dst.View([]int64{size, inner}); err != nil {
+			m.releaseBuffer(dstRoot)
+			return fmt.Errorf("create Metal Split output view %d: %w", slot, err)
+		}
+
+		err = m.scope.GatherRows(inView, rows, outView)
+		_ = outView.Close()
+		if err != nil {
+			m.releaseBuffer(dstRoot)
+			return fmt.Errorf("encode Metal Split GatherRows %d: %w", slot, err)
+		}
+
+		if err = m.publishGPUValueRecord(e, outIdx, dst, dstRoot, outShapes[slot]); err != nil {
+			m.releaseBuffer(dstRoot)
+			return err
+		}
+
+		offset += size
+	}
+
+	return nil
+}
+
+func (m *metalEvaluation) encodeSplitEqualOuterMany(
+	e *evaluation,
+	step operators.Step,
+	input *gpu.Tensor,
+	outer int64,
+	inner int64,
+	splits []int64,
+	outShapes [][]int64,
+) (err error) {
+	numOutputs := len(splits)
+	if numOutputs == 1 {
+		outIdx := step.Outputs[0]
+		if outIdx < 0 {
+			return nil
+		}
+
+		var (
+			dst     *gpu.Tensor
+			dstRoot *gpu.Tensor
+		)
+
+		if dst, dstRoot, err = m.acquireBuffer(outShapes[0]); err != nil {
+			return fmt.Errorf("allocate Metal Split destination: %w", err)
+		}
+
+		if err = m.scope.Copy(input, dst); err != nil {
+			m.releaseBuffer(dstRoot)
+			return fmt.Errorf("encode Metal Split copy: %w", err)
+		}
+
+		return m.publishGPUValueRecord(e, outIdx, dst, dstRoot, outShapes[0])
+	}
+
+	chunk := splits[0]
+	chunkInner := chunk * inner
+	totalOutElems := outer * chunkInner
+
+	var (
+		inView  *gpu.Tensor
+		tmp     *gpu.Tensor
+		tmpRoot *gpu.Tensor
+		tmpView *gpu.Tensor
+	)
+
+	if inView, err = input.View([]int64{outer, int64(numOutputs), chunkInner}); err != nil {
+		return fmt.Errorf("create Metal Split input view: %w", err)
+	}
+
+	if tmp, tmpRoot, err = m.acquireBuffer([]int64{int64(numOutputs), outer, chunkInner}); err != nil {
+		_ = inView.Close()
+		return fmt.Errorf("allocate Metal Split transpose scratch: %w", err)
+	}
+
+	defer m.releaseBuffer(tmpRoot)
+	err = m.scope.Transpose(inView, tmp, []int{1, 0, 2})
+	_ = inView.Close()
+	if err != nil {
+		return fmt.Errorf("encode Metal Split Transpose: %w", err)
+	}
+
+	if tmpView, err = tmp.View([]int64{int64(numOutputs), totalOutElems}); err != nil {
+		return fmt.Errorf("create Metal Split transpose view: %w", err)
+	}
+
+	defer func() {
+		_ = tmpView.Close()
+	}()
+
+	var row [1]int64
+	for slot := range numOutputs {
+		outIdx := step.Outputs[slot]
+		if outIdx < 0 {
+			continue
+		}
+
+		var (
+			dst     *gpu.Tensor
+			dstRoot *gpu.Tensor
+			outView *gpu.Tensor
+		)
+
+		if dst, dstRoot, err = m.acquireBuffer(outShapes[slot]); err != nil {
+			return fmt.Errorf("allocate Metal Split destination %d: %w", slot, err)
+		}
+
+		if outView, err = dst.View([]int64{1, totalOutElems}); err != nil {
+			m.releaseBuffer(dstRoot)
+			return fmt.Errorf("create Metal Split output view %d: %w", slot, err)
+		}
+
+		row[0] = int64(slot)
+		err = m.scope.GatherRows(tmpView, row[:], outView)
+		_ = outView.Close()
+		if err != nil {
+			m.releaseBuffer(dstRoot)
+			return fmt.Errorf("encode Metal Split GatherRows %d: %w", slot, err)
+		}
+
+		if err = m.publishGPUValueRecord(e, outIdx, dst, dstRoot, outShapes[slot]); err != nil {
+			m.releaseBuffer(dstRoot)
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (m *metalEvaluation) tryReduceMean(e *evaluation, step operators.Step) (handled bool, err error) {
+	if len(step.Inputs) == 0 || step.Inputs[0] < 0 || len(step.Outputs) == 0 || step.Outputs[0] < 0 {
+		return false, nil
+	}
+
+	var (
+		inIdx   = step.Inputs[0]
+		inType  DataType
+		inShape []int64
+	)
+
+	inType, inShape = m.valueMeta(e, inIdx)
+	if inType != Float32 || len(inShape) == 0 || !validGPUShape(inShape) {
+		return false, nil
+	}
+
+	ax, ok := resolveSingleReduceMeanAxis(e, step, len(inShape))
+	if !ok {
+		return false, nil
+	}
+
+	var (
+		outer        = metalShapeElements(inShape[:ax])
+		axisLen      = inShape[ax]
+		inner        = metalShapeElements(inShape[ax+1:])
+		inPoolShape  = []int64{outer, 1, axisLen, inner}
+		outPoolShape = []int64{outer, 1, 1, inner}
+		gpuCfg       = gpu.Pool2DConfig{
+			Kernel:    [2]int64{axisLen, 1},
+			Strides:   [2]int64{1, 1},
+			Dilations: [2]int64{1, 1},
+		}
+	)
+
+	if _, err = gpu.Pool2DShape(inPoolShape, gpuCfg); err != nil {
+		return false, nil
+	}
+
+	if !pool2DGeometryFitsInt32(inPoolShape, outPoolShape, gpuCfg) {
+		return false, nil
+	}
+
+	outShape := make([]int64, 0, len(inShape))
+	for axis, size := range inShape {
+		if axis == ax {
+			if step.KeepDims {
+				outShape = append(outShape, 1)
+			}
+		} else {
+			outShape = append(outShape, size)
+		}
+	}
+
+	if err = m.validateAndReserve(e, outShape); err != nil {
+		return true, err
+	}
+
+	bufShape := outShape
+	if len(bufShape) == 0 {
+		bufShape = []int64{1}
+	}
+
+	var (
+		input        *gpu.Tensor
+		inputTmpRoot *gpu.Tensor
+		inView       *gpu.Tensor
+		dst          *gpu.Tensor
+		dstRoot      *gpu.Tensor
+		outView      *gpu.Tensor
+	)
+
+	if input, err = m.ensureDeviceInput(e, inIdx); err != nil {
+		return true, err
+	}
+
+	if input, inputTmpRoot, err = m.ensureDType(input, gpu.Float32); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(inputTmpRoot)
+	if inView, err = input.View(inPoolShape); err != nil {
+		return true, fmt.Errorf("create Metal ReduceMean input view: %w", err)
+	}
+
+	defer func() {
+		_ = inView.Close()
+	}()
+
+	if dst, dstRoot, err = m.acquireBuffer(bufShape); err != nil {
+		return true, fmt.Errorf("allocate Metal ReduceMean destination: %w", err)
+	}
+
+	if outView, err = dst.View(outPoolShape); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, fmt.Errorf("create Metal ReduceMean output view: %w", err)
+	}
+
+	defer func() {
+		_ = outView.Close()
+	}()
+
+	if err = m.ensureScope(); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, err
+	}
+
+	if err = m.scope.AvgPool2D(inView, outView, gpuCfg); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, fmt.Errorf("encode Metal ReduceMean: %w", err)
+	}
+
+	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
+}
+
+func resolveSingleReduceMeanAxis(e *evaluation, step operators.Step, rank int) (axis int, ok bool) {
+	var (
+		axes []int64
+		err  error
+	)
+
+	if step.SchemaVersion == 18 && len(step.Inputs) > 1 && step.Inputs[1] >= 0 {
+		axesTensor := e.storage.values[step.Inputs[1]]
+		if axesTensor == nil || axesTensor.DataType() != Int64 || axesTensor.Rank() != 1 {
+			return 0, false
+		}
+
+		if axes, err = axesTensor.Int64Values(); err != nil {
+			return 0, false
+		}
+	} else {
+		axes = step.Axes
+	}
+
+	var reduced []bool
+	if reduced, err = operators.ResolveReduceAxes(rank, axes, step.NoopWithEmptyAxes); err != nil {
+		return 0, false
+	}
+
+	count := 0
+	for candidate, isReduced := range reduced {
+		if isReduced {
+			axis = candidate
+			count++
+		}
+	}
+
+	return axis, count == 1
+}
+
+func (m *metalEvaluation) trySlice(e *evaluation, step operators.Step) (handled bool, err error) {
+	if len(step.Inputs) < 3 || step.Inputs[0] < 0 || step.Inputs[1] < 0 || step.Inputs[2] < 0 ||
+		len(step.Outputs) == 0 || step.Outputs[0] < 0 {
+		return false, nil
+	}
+
+	var (
+		dataIdx  = step.Inputs[0]
+		dataType DataType
+		inShape  []int64
+	)
+
+	dataType, inShape = m.valueMeta(e, dataIdx)
+	if dataType != Float32 || len(inShape) == 0 || !validGPUShape(inShape) {
+		return false, nil
+	}
+
+	outShape, ax, start, stepVal, isIdentity, ok := resolveSingleAxisSlicePlan(e, step, inShape)
+	if !ok {
+		return false, nil
+	}
+
+	if err = m.validateAndReserve(e, outShape); err != nil {
+		return true, err
+	}
+
+	var (
+		input        *gpu.Tensor
+		inputTmpRoot *gpu.Tensor
+		dst          *gpu.Tensor
+		dstRoot      *gpu.Tensor
+	)
+
+	if input, err = m.ensureDeviceInput(e, dataIdx); err != nil {
+		return true, err
+	}
+
+	if input, inputTmpRoot, err = m.ensureDType(input, gpu.Float32); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(inputTmpRoot)
+	if dst, dstRoot, err = m.acquireBuffer(outShape); err != nil {
+		return true, fmt.Errorf("allocate Metal Slice destination: %w", err)
+	}
+
+	if err = m.ensureScope(); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, err
+	}
+
+	if isIdentity {
+		if err = m.scope.Copy(input, dst); err != nil {
+			m.releaseBuffer(dstRoot)
+			return true, fmt.Errorf("encode Metal Slice copy: %w", err)
+		}
+
+		return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
+	}
+
+	var (
+		axisLen = inShape[ax]
+		inner   = metalShapeElements(inShape[ax+1:])
+		inView  *gpu.Tensor
+		outView *gpu.Tensor
+	)
+
+	if inView, err = input.View([]int64{axisLen, inner}); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, fmt.Errorf("create Metal Slice input view: %w", err)
+	}
+
+	defer func() {
+		_ = inView.Close()
+	}()
+
+	if outView, err = dst.View([]int64{outShape[ax], inner}); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, fmt.Errorf("create Metal Slice output view: %w", err)
+	}
+
+	defer func() {
+		_ = outView.Close()
+	}()
+
+	rows := make([]int64, outShape[ax])
+	for j := range rows {
+		rows[j] = start + int64(j)*stepVal
+	}
+
+	if err = m.scope.GatherRows(inView, rows, outView); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, fmt.Errorf("encode Metal Slice GatherRows: %w", err)
+	}
+
+	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
+}
+
+func resolveSingleAxisSlicePlan(
+	e *evaluation,
+	step operators.Step,
+	inShape []int64,
+) (outShape []int64, slicedAxis int, start, stepVal int64, isIdentity, ok bool) {
+	rank := len(inShape)
+	startsTensor := e.storage.values[step.Inputs[1]]
+	endsTensor := e.storage.values[step.Inputs[2]]
+	if startsTensor == nil || endsTensor == nil ||
+		startsTensor.DataType() != Int64 || endsTensor.DataType() != Int64 ||
+		startsTensor.Rank() != 1 || endsTensor.Rank() != 1 {
+		return nil, 0, 0, 0, false, false
+	}
+
+	k := startsTensor.Len()
+	if endsTensor.Len() != k || k > int64(rank) {
+		return nil, 0, 0, 0, false, false
+	}
+
+	var (
+		hasAxes  = len(step.Inputs) > 3 && step.Inputs[3] >= 0
+		hasSteps = len(step.Inputs) > 4 && step.Inputs[4] >= 0
+		axesT    *tensor.Tensor
+		stepsT   *tensor.Tensor
+	)
+
+	if hasAxes {
+		axesT = e.storage.values[step.Inputs[3]]
+		if axesT == nil || axesT.DataType() != Int64 || axesT.Rank() != 1 || axesT.Len() != k {
+			return nil, 0, 0, 0, false, false
+		}
+	}
+
+	if hasSteps {
+		stepsT = e.storage.values[step.Inputs[4]]
+		if stepsT == nil || stepsT.DataType() != Int64 || stepsT.Rank() != 1 || stepsT.Len() != k {
+			return nil, 0, 0, 0, false, false
+		}
+	}
+
+	var (
+		starts []int64
+		ends   []int64
+		axes   []int64
+		steps  []int64
+		err    error
+	)
+
+	if starts, err = startsTensor.Int64Values(); err != nil {
+		return nil, 0, 0, 0, false, false
+	}
+
+	if ends, err = endsTensor.Int64Values(); err != nil {
+		return nil, 0, 0, 0, false, false
+	}
+
+	if hasAxes {
+		if axes, err = axesT.Int64Values(); err != nil {
+			return nil, 0, 0, 0, false, false
+		}
+	}
+
+	if hasSteps {
+		if steps, err = stepsT.Int64Values(); err != nil {
+			return nil, 0, 0, 0, false, false
+		}
+	}
+
+	var normAxes []int
+	if hasAxes {
+		if normAxes, err = operators.NormalizeAxes(axes, rank); err != nil {
+			return nil, 0, 0, 0, false, false
+		}
+	} else {
+		normAxes = make([]int, k)
+		for index := range normAxes {
+			normAxes[index] = index
+		}
+	}
+
+	outShape = slices.Clone(inShape)
+	axisStart := make([]int64, rank)
+	axisStep := make([]int64, rank)
+	for axis := range axisStep {
+		axisStep[axis] = 1
+	}
+
+	for index, axis := range normAxes {
+		sVal := int64(1)
+		if hasSteps {
+			sVal = steps[index]
+			if sVal == 0 {
+				return nil, 0, 0, 0, false, false
+			}
+		}
+
+		outDim, clampedStart := operators.ResolveSliceAxis(inShape[axis], starts[index], ends[index], sVal)
+		outShape[axis] = outDim
+		axisStart[axis] = clampedStart
+		axisStep[axis] = sVal
+	}
+
+	if !validGPUShape(outShape) {
+		return nil, 0, 0, 0, false, false
+	}
+
+	slicedCount := 0
+	for axis := range inShape {
+		if outShape[axis] != inShape[axis] || axisStart[axis] != 0 || axisStep[axis] != 1 {
+			slicedAxis = axis
+			slicedCount++
+		}
+	}
+
+	if slicedCount == 0 {
+		return outShape, 0, 0, 1, true, true
+	}
+
+	if slicedCount != 1 || metalShapeElements(inShape[:slicedAxis]) != 1 {
+		return nil, 0, 0, 0, false, false
+	}
+
+	return outShape, slicedAxis, axisStart[slicedAxis], axisStep[slicedAxis], false, true
+}
+
 func conv2DGeometryFitsInt32(xShape, wShape, outShape []int64, cfg gpu.Conv2DConfig) (ok bool) {
 	return spatialGeometryFitsInt32(
 		xShape[2], xShape[3],
@@ -1797,6 +2613,15 @@ func spatialGeometryFitsInt32(
 }
 
 func (m *metalEvaluation) publishGPUValue(e *evaluation, outIdx int, dst, root *gpu.Tensor, shape []int64) (err error) {
+	if err = m.publishGPUValueRecord(e, outIdx, dst, root, shape); err != nil {
+		return err
+	}
+
+	m.stats.DeviceOps++
+	return nil
+}
+
+func (m *metalEvaluation) publishGPUValueRecord(e *evaluation, outIdx int, dst, root *gpu.Tensor, shape []int64) (err error) {
 	if err = e.checkValueShape(e.plan.values[outIdx], Float32, shape, ErrInvalidModel); err != nil {
 		return operationError("run", err, e.plan.values[outIdx].Name)
 	}
@@ -1805,7 +2630,6 @@ func (m *metalEvaluation) publishGPUValue(e *evaluation, outIdx int, dst, root *
 	m.roots[outIdx] = root
 	m.shapes[outIdx] = shape
 	e.storage.values[outIdx] = nil
-	m.stats.DeviceOps++
 	return nil
 }
 
