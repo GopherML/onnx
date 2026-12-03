@@ -836,3 +836,59 @@ Medians of 5 runs (`GOWORK=off`; Go CPU `-benchtime=5x -count=5`; Go Metal warme
 
 - Added `activation_precision_test.go`, `Test_metalCache_MultiDTypePooling` (`metal_cache_test.go`), `ActivationPrecision` validation in `TestExecutionOptionsValidation`, `TestMetalClipLeakyReluAndIdentityCast`, `TestMetalResNetBottleneckB16ActivationFloat16`, `TestMetalActivationFloat16MixedOpResidency`, `TestMetalActivationFloat16DeferredTransposeFallback` (`metal_execution_test.go`), and `ActivationFloat16` checks in `TestProductionMobileNetV2StageMetal` (`production_models_test.go`).
 - All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-18/run2/test-matrix.log`).
+
+## 22. `ONNX-19` Update: ORT Level 2 `Pad + Conv` Fusion
+
+**Task:** `ONNX-19` (`github.com/itsmontoya/onnx`, branch `gpu-onnx-19`)  
+**Raw artifacts:** `.benchmarks/gpu-onnx-19/run1/` (gitignored: `cpu-1t.txt`, `cpu-mt.txt`, `metal-20x.txt`, `ort-1.22.2-live.txt`, `ort_models/`, `test-matrix.log`)
+
+### Design Summary (`graph_optimizer.go`)
+
+- **Load-time `fusePadConv` pass:** Runs alongside the existing ORT Level 2 fusion passes (`fuseLayerNorm`, `fuseGelu`, `fuseMatMulAdd`) after `runPass()` constant folding / `Identity` bypassing and before `pruneDeadSteps()` and `compact()`, preserving compatibility with `Conv + BatchNormalization` folding (`Pad → Conv → BatchNormalization` collapses into a single folded `Conv` on Metal).
+- **Exact safety & semantic preconditions:**
+  - `Pad` output has exactly `1` consumer (`Conv` input 0), is not a graph output/input/alias, and its `ValueInfo` `Declarations` are compatible with the padded shape.
+  - `Pad` `mode` is omitted or `"constant"`, and optional `constant_value` (input 2) is omitted/empty or a compile-time constant rank-0 scalar `float32` equal to `+0.0` (`v == 0 && !math.Signbit(float64(v))`).
+  - `Pad` `data` input has static `Float32` rank-4 shape; `pads` (input 1) and optional `axes` (input 3, opset 18+) are compile-time constant rank-1 `int64` tensors, resolved via `operators.ResolvePadAxesAndAmounts(4, ...)`.
+  - Batch pads (`b0, b1`) and channel pads (`c0, c1`) must be `0`, and spatial pads (`h0, w0, h1, w1`) must all be `>= 0` (no negative cropping).
+  - `Conv` `auto_pad` is omitted or `"NOTSET"`, weight input has static rank 4, and `newPads = [t + h0, l + w0, b + h1, r + w1]` is checked for `int64` overflow (both per-edge and `top+bottom`/`left+right` sum).
+  - Rewrites `Conv` input 0 to `Pad` input 0 (`data`), updates `Conv.CNN.Conv.Pads` (and `Pool.Pads`) to `newPads`, marks `Pad` eliminated, and lets `pruneDeadSteps()` reclaim dead `pads`/`constant_value`/`axes` constants/initializers.
+
+### Metal Residency Impact (`ONNX-18` → `ONNX-19`)
+
+| Workload | Mode | `DeviceOps` | `HostFallbackOps` | `ScopeSubmits` | `ActivationBytes` |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `MobileNetV2Stage_B1` | Metal `FP32` / `FP16 (FP32 act)` / `BF16` | `9` | `1 → 0` | `2 → 1` | `911,296 B` (`8` buffers) |
+| `MobileNetV2Stage_B1` | Metal `FP16 (FP16 act)` | `9` | `1 → 0` | `2 → 1` | **`560,128 B`** (**-38.5%** vs FP32, `10` buffers) |
+| `MobileNetV2Stage_B16` | Metal `FP32` / `FP16 (FP32 act)` / `BF16` | `9` | `1 → 0` | `2 → 1` | `20,110,336 B → 14,580,736 B` (**-27.5%**, `8` buffers) |
+| `MobileNetV2Stage_B16` | Metal `FP16 (FP16 act)` | `9` | `1 → 0` | `2 → 1` | `22,073,344 B →` **`8,962,048 B`** (**-59.4%** vs ONNX-18, **-38.5%** vs FP32, `10` buffers) |
+
+### Live ORT 1.22.2 (`CPUExecutionProvider`, `ORT_ENABLE_ALL`) Numerical Parity
+
+Measured live against `/opt/homebrew/opt/onnxruntime/lib/libonnxruntime.1.22.2.dylib` (`ort-1.22.2-live.txt`):
+
+| Workload | Outputs | vs. Go CPU (`p50` / `p99` / `max_abs`) | vs. Go Metal FP32 (`p50` / `p99` / `max_abs`) |
+| --- | ---: | --- | --- |
+| `MobileNetV2Stage_B1` | 1,000 | `9.313e-10` / `3.260e-09` / **`4.191e-09`** | `9.313e-10` / `3.260e-09` / **`4.657e-09`** |
+| `MobileNetV2Stage_B16` | 16,000 | `9.313e-10` / `2.794e-09` / **`5.588e-09`** | `9.313e-10` / `2.794e-09` / **`5.588e-09`** |
+| `ResNetBottleneck_B16` (control) | 128 | `5.960e-08` / `1.788e-07` / **`2.384e-07`** | `5.960e-08` / `1.788e-07` / **`2.384e-07`** |
+| `MiniLMEncoder_B4_S32` (control) | 1,536 | `2.980e-08` / `1.788e-07` / **`2.980e-07`** | `2.980e-08` / `1.788e-07` / **`3.576e-07`** |
+| `TransformerBlock_B4_S32` (control) | 65,536 | `1.669e-06` / `7.629e-06` / **`2.098e-05`** | `1.669e-06` / `7.153e-06` / **`1.621e-05`** |
+
+### Paired Apple M3 + Live ORT 1.22.2 (`ORT_ENABLE_ALL`) Benchmarks
+
+Medians of 5 runs (`GOWORK=off`; Go CPU `-benchtime=5x -count=5`; Go Metal warmed `-benchtime=20x -count=5`; ORT 1.22.2 `ORT_ENABLE_ALL`, `ORT_SEQUENTIAL`, `intra_op=1` for 1T and `intra_op=0` for MT):
+
+| Workload | ORT 1.22.2 1T | ORT 1.22.2 MT | Go CPU 1T | Go CPU MT (8c) | Metal `FP32` | Metal `FP16 (FP32 act)` | Metal `FP16 (FP16 act)` | Best Metal vs. CPU MT | Best Metal vs. ORT 1T (vs. ORT MT) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `MobileNetV2Stage_B1` | 0.248 ms | 0.184 ms | 1.458 ms | 1.430 ms | 0.353 ms | 0.346 ms | **0.343 ms** (`BF16`: 0.344 ms) | **4.17×** | 0.72× (0.54× vs MT) |
+| `MobileNetV2Stage_B16` | 3.892 ms | 2.716 ms | 22.467 ms | 15.324 ms | 1.368 ms | 1.365 ms | **1.196 ms** (`BF16`: 1.368 ms) | **12.81×** | **3.25× faster** (**2.27× faster** vs MT) |
+| `ResNetBottleneck_B16` (control) | 6.145 ms | 1.662 ms | 16.269 ms | 9.884 ms | 1.792 ms | 1.807 ms | **1.541 ms** (`BF16`: 1.785 ms) | **6.41×** | **3.99× faster** (**1.08× faster** vs MT) |
+| `MiniLMEncoder_B4_S32` (control) | 4.666 ms | 1.335 ms | 16.702 ms | 9.112 ms | 1.827 ms | **1.776 ms** (`BF16`: 1.779 ms) | — | **5.13×** | **2.63× faster** (0.75× vs MT) |
+| `TransformerBlock_B4_S32` (control) | 7.560 ms | 2.176 ms | 22.136 ms | 8.534 ms | 1.953 ms | 1.296 ms | — (`BF16`: **1.158 ms**) | **7.37×** | **6.53× faster** (**1.88× faster** vs MT) |
+
+*Key takeaway:* Fusing `dw_pad` into `dw_conv` makes `MobileNetV2Stage` **100% GPU-resident** (`DeviceOps=9`, `HostFallbackOps=0`, `ScopeSubmits=1`), cutting `MobileNetV2Stage_B1` latency **2.28×** (`0.781 ms → 0.343 ms`) and `MobileNetV2Stage_B16` latency **3.20×** (`3.828 ms → 1.196 ms` in `FP16 (FP16 act)`, now **3.25× faster than ORT 1.22.2 1T**, **2.27× faster than ORT 1.22.2 MT**, and **12.81× faster than Go CPU MT**), while reducing `FP16 (FP16 act)` `ActivationBytes` **-59.4%** (`22,073,344 B → 8,962,048 B`).
+
+### Verification & Test Matrix
+
+- Added `TestGraphOptimizerPadConvFusion` and `TestGraphOptimizerPadConvSafety` (`graph_optimizer_test.go`), `TestMetalPadConvBatchNormFusionParity` (`metal_execution_test.go`), and updated `TestProductionMobileNetV2StageMetal` (`production_models_test.go`) to assert `HostFallbackOps == 0`, `ScopeSubmits == 1`, and reduced `ActivationFloat16` `ActivationBytes`.
+- All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-19/run1/test-matrix.log`).
