@@ -2017,3 +2017,473 @@ func TestGraphOptimizerONNX16ConstantFolding(t *testing.T) {
 		}
 	})
 }
+
+func TestGraphOptimizerPadConvFusion(t *testing.T) {
+	t.Run("pad_zero_into_conv_no_pads", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("pad_conv_zero"),
+				Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{1, 2, 5, 6})},
+				Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{1, 3, 5, 6})},
+				Initializer: []*onnxpb.TensorProto{
+					makeInt64Initializer("pads", []int64{8}, []int64{0, 0, 1, 1, 0, 0, 1, 1}),
+					makeFloatInitializer("zero", nil, []float32{0}),
+					makeFloatInitializer("w", []int64{3, 2, 3, 3}, deterministicFloats(3*2*3*3, 9701)),
+					makeFloatInitializer("b", []int64{3}, deterministicFloats(3, 9702)),
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("pad"), OpType: proto.String("Pad"), Input: []string{"x", "pads", "zero"}, Output: []string{"padded"}},
+					{Name: proto.String("conv"), OpType: proto.String("Conv"), Input: []string{"padded", "w", "b"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		unoptModel := loadUnoptimizedModel(t, data, Options{})
+		optModel := loadedModel(t, data, Options{})
+		if len(optModel.plan.steps) != 1 || optModel.plan.steps[0].Operator != "Conv" {
+			t.Fatalf("expected Pad+Conv to fuse to [Conv], got %+v", optModel.plan.steps)
+		}
+
+		wantPads := [4]int64{1, 1, 1, 1}
+		if optModel.plan.steps[0].CNN.Conv.Pads != wantPads {
+			t.Fatalf("fused Conv pads = %v, want %v", optModel.plan.steps[0].CNN.Conv.Pads, wantPads)
+		}
+
+		inputs := map[string]*Tensor{"x": floatTensor(t, []int64{1, 2, 5, 6}, deterministicFloats(1*2*5*6, 9703))}
+		unoptOut, err := modelSession(t, unoptModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		optOut, err := modelSession(t, optModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		compareOutputsAgainstCPU(t, unoptOut, optOut, 0, 0)
+	})
+
+	t.Run("pad_omitted_constant_additive_conv_pads", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("pad_conv_additive"),
+				Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{2, 4, 6, 7})},
+				Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{2, 4, 4, 6})},
+				Initializer: []*onnxpb.TensorProto{
+					makeInt64Initializer("pads", []int64{8}, []int64{0, 0, 1, 2, 0, 0, 3, 4}),
+					makeFloatInitializer("w", []int64{4, 2, 3, 3}, deterministicFloats(4*2*3*3, 9711)),
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("pad"), OpType: proto.String("Pad"), Input: []string{"x", "pads"}, Output: []string{"padded"}},
+					{
+						Name:   proto.String("conv"),
+						OpType: proto.String("Conv"),
+						Input:  []string{"padded", "w"},
+						Output: []string{"y"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("pads"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1, 1, 1, 1}},
+							{Name: proto.String("strides"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{2, 2}},
+							{Name: proto.String("dilations"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{2, 2}},
+							{Name: proto.String("group"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(2)},
+						},
+					},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		unoptModel := loadUnoptimizedModel(t, data, Options{})
+		optModel := loadedModel(t, data, Options{})
+		if len(optModel.plan.steps) != 1 || optModel.plan.steps[0].Operator != "Conv" {
+			t.Fatalf("expected Pad+Conv to fuse to [Conv], got %+v", optModel.plan.steps)
+		}
+
+		wantPads := [4]int64{2, 3, 4, 5}
+		if optModel.plan.steps[0].CNN.Conv.Pads != wantPads {
+			t.Fatalf("fused Conv pads = %v, want %v", optModel.plan.steps[0].CNN.Conv.Pads, wantPads)
+		}
+
+		inputs := map[string]*Tensor{"x": floatTensor(t, []int64{2, 4, 6, 7}, deterministicFloats(2*4*6*7, 9712))}
+		unoptOut, err := modelSession(t, unoptModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		optOut, err := modelSession(t, optModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		compareOutputsAgainstCPU(t, unoptOut, optOut, 0, 0)
+	})
+
+	t.Run("opset20_pad_with_axes_2_3", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(20)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("pad_conv_opset20_axes"),
+				Input:  []*onnxpb.ValueInfoProto{makeDynamic4DFloatValueInfo("x", "batch", 3, 8, 9)},
+				Output: []*onnxpb.ValueInfoProto{makeDynamic4DFloatValueInfo("y", "batch", 5, 9, 10)},
+				Initializer: []*onnxpb.TensorProto{
+					makeInt64Initializer("pads", []int64{4}, []int64{1, 2, 2, 1}),
+					makeInt64Initializer("axes", []int64{2}, []int64{2, 3}),
+					makeFloatInitializer("zero", nil, []float32{0}),
+					makeFloatInitializer("w", []int64{5, 3, 3, 3}, deterministicFloats(5*3*3*3, 9721)),
+					makeFloatInitializer("b", []int64{5}, deterministicFloats(5, 9722)),
+				},
+				Node: []*onnxpb.NodeProto{
+					{
+						Name:      proto.String("pad"),
+						OpType:    proto.String("Pad"),
+						Input:     []string{"x", "pads", "zero", "axes"},
+						Output:    []string{"padded"},
+						Attribute: []*onnxpb.AttributeProto{{Name: proto.String("mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("constant")}},
+					},
+					{Name: proto.String("conv"), OpType: proto.String("Conv"), Input: []string{"padded", "w", "b"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		unoptModel := loadUnoptimizedModel(t, data, Options{})
+		optModel := loadedModel(t, data, Options{})
+		if len(optModel.plan.steps) != 1 || optModel.plan.steps[0].Operator != "Conv" {
+			t.Fatalf("expected opset20 Pad(axes=[2,3])+Conv to fuse to [Conv], got %+v", optModel.plan.steps)
+		}
+
+		wantPads := [4]int64{1, 2, 2, 1}
+		if optModel.plan.steps[0].CNN.Conv.Pads != wantPads {
+			t.Fatalf("fused Conv pads = %v, want %v", optModel.plan.steps[0].CNN.Conv.Pads, wantPads)
+		}
+
+		inputs := map[string]*Tensor{"x": floatTensor(t, []int64{2, 3, 8, 9}, deterministicFloats(2*3*8*9, 9723))}
+		unoptOut, err := modelSession(t, unoptModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		optOut, err := modelSession(t, optModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		compareOutputsAgainstCPU(t, unoptOut, optOut, 0, 0)
+	})
+
+	t.Run("pad_conv_batchnorm_end_to_end", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("pad_conv_bn"),
+				Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{2, 4, 6, 6})},
+				Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{2, 6, 6, 6})},
+				Initializer: []*onnxpb.TensorProto{
+					makeInt64Initializer("pads", []int64{8}, []int64{0, 0, 1, 1, 0, 0, 1, 1}),
+					makeFloatInitializer("zero", nil, []float32{0}),
+					makeFloatInitializer("w", []int64{6, 2, 3, 3}, deterministicFloats(6*2*3*3, 9731)),
+					makeFloatInitializer("b", []int64{6}, deterministicFloats(6, 9732)),
+					makeFloatInitializer("bn_scale", []int64{6}, positiveFloats(6, 9733)),
+					makeFloatInitializer("bn_bias", []int64{6}, deterministicFloats(6, 9734)),
+					makeFloatInitializer("bn_mean", []int64{6}, deterministicFloats(6, 9735)),
+					makeFloatInitializer("bn_var", []int64{6}, positiveFloats(6, 9736)),
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("pad"), OpType: proto.String("Pad"), Input: []string{"x", "pads", "zero"}, Output: []string{"padded"}},
+					{
+						Name:      proto.String("conv"),
+						OpType:    proto.String("Conv"),
+						Input:     []string{"padded", "w", "b"},
+						Output:    []string{"conv_out"},
+						Attribute: []*onnxpb.AttributeProto{{Name: proto.String("group"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(2)}},
+					},
+					{
+						Name:      proto.String("bn"),
+						OpType:    proto.String("BatchNormalization"),
+						Input:     []string{"conv_out", "bn_scale", "bn_bias", "bn_mean", "bn_var"},
+						Output:    []string{"y"},
+						Attribute: []*onnxpb.AttributeProto{{Name: proto.String("epsilon"), Type: onnxpb.AttributeProto_FLOAT.Enum(), F: proto.Float32(1e-5)}},
+					},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		unoptModel := loadUnoptimizedModel(t, data, Options{})
+		optModel := loadedModel(t, data, Options{})
+		if len(optModel.plan.steps) != 2 || optModel.plan.steps[0].Operator != "Conv" || optModel.plan.steps[1].Operator != "BatchNormalization" {
+			t.Fatalf("expected Pad+Conv+BN to fuse to [Conv, BatchNormalization], got %+v", optModel.plan.steps)
+		}
+
+		inputs := map[string]*Tensor{"x": floatTensor(t, []int64{2, 4, 6, 6}, deterministicFloats(2*4*6*6, 9737))}
+		unoptOut, err := modelSession(t, unoptModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		optOut, err := modelSession(t, optModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		compareOutputsAgainstCPU(t, unoptOut, optOut, 0, 0)
+	})
+}
+
+func TestGraphOptimizerPadConvSafety(t *testing.T) {
+	makeCase := func(
+		name string,
+		opset int64,
+		padAttrs []*onnxpb.AttributeProto,
+		convAttrs []*onnxpb.AttributeProto,
+		padInputs []string,
+		extraInputs []*onnxpb.ValueInfoProto,
+		extraInits []*onnxpb.TensorProto,
+		extraNodes []*onnxpb.NodeProto,
+		outputs []*onnxpb.ValueInfoProto,
+		runInputs map[string]*Tensor,
+	) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			hasW := false
+			for _, init := range extraInits {
+				if init.GetName() == "w" {
+					hasW = true
+					break
+				}
+			}
+
+			var inits []*onnxpb.TensorProto
+			if !hasW {
+				inits = append(inits, makeFloatInitializer("w", []int64{2, 2, 3, 3}, deterministicFloats(2*2*3*3, 9801)))
+			}
+
+			inits = append(inits, extraInits...)
+
+			nodes := []*onnxpb.NodeProto{
+				{Name: proto.String("pad"), OpType: proto.String("Pad"), Input: padInputs, Output: []string{"padded"}, Attribute: padAttrs},
+				{Name: proto.String("conv"), OpType: proto.String("Conv"), Input: []string{"padded", "w"}, Output: []string{"y"}, Attribute: convAttrs},
+			}
+			nodes = append(nodes, extraNodes...)
+
+			graphInputs := []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{1, 2, 4, 4})}
+			graphInputs = append(graphInputs, extraInputs...)
+
+			wire := &onnxpb.ModelProto{
+				IrVersion:   proto.Int64(8),
+				OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(opset)}},
+				Graph: &onnxpb.GraphProto{
+					Name:        proto.String("pad_conv_safety_" + name),
+					Input:       graphInputs,
+					Output:      outputs,
+					Initializer: inits,
+					Node:        nodes,
+				},
+			}
+
+			data := modelBytes(t, wire)
+			unoptModel := loadUnoptimizedModel(t, data, Options{})
+			optModel := loadedModel(t, data, Options{})
+			if len(optModel.plan.steps) != len(unoptModel.plan.steps) || optModel.plan.steps[0].Operator != "Pad" {
+				t.Fatalf("expected Pad+Conv NOT to fuse for %s, got %+v", name, optModel.plan.steps)
+			}
+
+			unoptOut, err := modelSession(t, unoptModel).Run(context.Background(), runInputs, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			optOut, err := modelSession(t, optModel).Run(context.Background(), runInputs, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			compareOutputsAgainstCPU(t, unoptOut, optOut, 0, 0)
+		})
+	}
+
+	xInput := floatTensor(t, []int64{1, 2, 4, 4}, deterministicFloats(1*2*4*4, 9802))
+
+	makeCase(
+		"nonzero_constant_value",
+		17,
+		nil,
+		nil,
+		[]string{"x", "pads", "cv"},
+		nil,
+		[]*onnxpb.TensorProto{
+			makeInt64Initializer("pads", []int64{8}, []int64{0, 0, 1, 1, 0, 0, 1, 1}),
+			makeFloatInitializer("cv", nil, []float32{1.5}),
+		},
+		nil,
+		[]*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{1, 2, 4, 4})},
+		map[string]*Tensor{"x": xInput},
+	)
+
+	makeCase(
+		"reflect_mode",
+		17,
+		[]*onnxpb.AttributeProto{{Name: proto.String("mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("reflect")}},
+		nil,
+		[]string{"x", "pads"},
+		nil,
+		[]*onnxpb.TensorProto{
+			makeInt64Initializer("pads", []int64{8}, []int64{0, 0, 1, 1, 0, 0, 1, 1}),
+		},
+		nil,
+		[]*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{1, 2, 4, 4})},
+		map[string]*Tensor{"x": xInput},
+	)
+
+	makeCase(
+		"edge_mode",
+		17,
+		[]*onnxpb.AttributeProto{{Name: proto.String("mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("edge")}},
+		nil,
+		[]string{"x", "pads"},
+		nil,
+		[]*onnxpb.TensorProto{
+			makeInt64Initializer("pads", []int64{8}, []int64{0, 0, 1, 1, 0, 0, 1, 1}),
+		},
+		nil,
+		[]*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{1, 2, 4, 4})},
+		map[string]*Tensor{"x": xInput},
+	)
+
+	makeCase(
+		"negative_spatial_crop",
+		17,
+		nil,
+		nil,
+		[]string{"x", "pads"},
+		nil,
+		[]*onnxpb.TensorProto{
+			makeInt64Initializer("pads", []int64{8}, []int64{0, 0, -1, 0, 0, 0, 0, 0}),
+		},
+		nil,
+		[]*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{1, 2, 1, 2})},
+		map[string]*Tensor{"x": xInput},
+	)
+
+	makeCase(
+		"nonzero_batch_pad",
+		17,
+		nil,
+		nil,
+		[]string{"x", "pads"},
+		nil,
+		[]*onnxpb.TensorProto{
+			makeInt64Initializer("pads", []int64{8}, []int64{1, 0, 1, 1, 0, 0, 1, 1}),
+		},
+		nil,
+		[]*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{2, 2, 4, 4})},
+		map[string]*Tensor{"x": xInput},
+	)
+
+	makeCase(
+		"nonzero_channel_pad",
+		17,
+		nil,
+		nil,
+		[]string{"x", "pads"},
+		nil,
+		[]*onnxpb.TensorProto{
+			makeInt64Initializer("pads", []int64{8}, []int64{0, 1, 1, 1, 0, 0, 1, 1}),
+			makeFloatInitializer("w", []int64{2, 3, 3, 3}, deterministicFloats(2*3*3*3, 9803)),
+		},
+		nil,
+		[]*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{1, 2, 4, 4})},
+		map[string]*Tensor{"x": xInput},
+	)
+
+	makeCase(
+		"conv_auto_pad_same_upper",
+		17,
+		nil,
+		[]*onnxpb.AttributeProto{{Name: proto.String("auto_pad"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("SAME_UPPER")}},
+		[]string{"x", "pads"},
+		nil,
+		[]*onnxpb.TensorProto{
+			makeInt64Initializer("pads", []int64{8}, []int64{0, 0, 1, 1, 0, 0, 1, 1}),
+		},
+		nil,
+		[]*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{1, 2, 6, 6})},
+		map[string]*Tensor{"x": xInput},
+	)
+
+	makeCase(
+		"multi_consumer_pad_output",
+		17,
+		nil,
+		nil,
+		[]string{"x", "pads"},
+		nil,
+		[]*onnxpb.TensorProto{
+			makeInt64Initializer("pads", []int64{8}, []int64{0, 0, 1, 1, 0, 0, 1, 1}),
+		},
+		[]*onnxpb.NodeProto{
+			{Name: proto.String("relu"), OpType: proto.String("Relu"), Input: []string{"padded"}, Output: []string{"z"}},
+		},
+		[]*onnxpb.ValueInfoProto{
+			makeFixedFloatValueInfo("y", []int64{1, 2, 4, 4}),
+			makeFixedFloatValueInfo("z", []int64{1, 2, 6, 6}),
+		},
+		map[string]*Tensor{"x": xInput},
+	)
+
+	makeCase(
+		"pad_output_is_graph_output",
+		17,
+		nil,
+		nil,
+		[]string{"x", "pads"},
+		nil,
+		[]*onnxpb.TensorProto{
+			makeInt64Initializer("pads", []int64{8}, []int64{0, 0, 1, 1, 0, 0, 1, 1}),
+		},
+		nil,
+		[]*onnxpb.ValueInfoProto{
+			makeFixedFloatValueInfo("y", []int64{1, 2, 4, 4}),
+			makeFixedFloatValueInfo("padded", []int64{1, 2, 6, 6}),
+		},
+		map[string]*Tensor{"x": xInput},
+	)
+
+	padsInfo := &onnxpb.ValueInfoProto{
+		Name: proto.String("pads_dyn"),
+		Type: &onnxpb.TypeProto{
+			Value: &onnxpb.TypeProto_TensorType{
+				TensorType: &onnxpb.TypeProto_Tensor{
+					ElemType: proto.Int32(int32(onnxpb.TensorProto_INT64)),
+					Shape: &onnxpb.TensorShapeProto{
+						Dim: []*onnxpb.TensorShapeProto_Dimension{
+							{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 8}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	makeCase(
+		"dynamic_pads",
+		17,
+		nil,
+		nil,
+		[]string{"x", "pads_dyn"},
+		[]*onnxpb.ValueInfoProto{padsInfo},
+		nil,
+		nil,
+		[]*onnxpb.ValueInfoProto{makeDynamic4DFloatValueInfo("y", "b", 2, 4, 4)},
+		map[string]*Tensor{
+			"x":        xInput,
+			"pads_dyn": int64Tensor(t, []int64{8}, []int64{0, 0, 1, 1, 0, 0, 1, 1}),
+		},
+	)
+}
