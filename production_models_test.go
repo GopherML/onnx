@@ -89,21 +89,18 @@ func TestProductionMobileNetV2StageMetal(t *testing.T) {
 				t.Fatalf("GPUStats failed: %v", statsErr)
 			}
 
-			// After Conv+BN folding (13 -> 10 ops), remaining nodes are:
-			// expand_conv, expand_relu6 (device, submit 1) -> dw_pad (host) ->
-			// dw_conv, dw_relu6, proj_conv, res_add, gap, flat, classifier (device, submit 2).
-			// Total: 9 DeviceOps, 1 HostFallbackOps, 2 ScopeSubmits.
-			if stats.DeviceOps != 9 || stats.HostFallbackOps != 1 || stats.ScopeSubmits != 2 || stats.ActivationBuffers == 0 {
+			// After Pad+Conv fusion (ONNX-19: dw_pad folded into dw_conv) and
+			// Conv+BN folding (ONNX-05: 3 BN nodes), remaining nodes are:
+			// expand_conv, expand_relu6, dw_conv, dw_relu6, proj_conv, res_add, gap, flat, classifier.
+			// Total: 9 DeviceOps, 0 HostFallbackOps, 1 ScopeSubmits (100% GPU-resident).
+			if stats.DeviceOps != 9 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 || stats.HostUploads != 1 || stats.HostDownloads != 1 || stats.ActivationBuffers == 0 {
 				t.Fatalf("unexpected MobileNetV2Stage Metal stats (%s): %+v", prec.name, stats)
 			}
 
 			if prec.name == "FP32" {
 				fp32ActBytes = stats.ActivationBytes
-			} else if prec.ap == ActivationFloat16 && stats.ActivationBytes > fp32ActBytes*115/100 {
-				// MobileNetV2Stage's mid-graph Pad fallback splits the graph across 3
-				// distinct host<->device boundary shapes, so pooled Float32 staging
-				// buffers sit alongside the Float16 activation pool.
-				t.Fatalf("expected bounded ActivationBytes in ActivationFloat16 (%d) vs FP32 (%d)", stats.ActivationBytes, fp32ActBytes)
+			} else if prec.ap == ActivationFloat16 && stats.ActivationBytes > fp32ActBytes*75/100 {
+				t.Fatalf("expected significantly reduced ActivationBytes in ActivationFloat16 (%d) vs FP32 (%d)", stats.ActivationBytes, fp32ActBytes)
 			}
 		})
 	}

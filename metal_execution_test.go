@@ -5126,3 +5126,114 @@ func TestMetalActivationFloat16DeferredTransposeFallback(t *testing.T) {
 		t.Fatalf("unexpected deferred transpose fallback stats: %+v err=%v", stats, err)
 	}
 }
+
+func TestMetalPadConvBatchNormFusionParity(t *testing.T) {
+	requireMetal(t)
+
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(20)}},
+		Graph: &onnxpb.GraphProto{
+			Name:   proto.String("metal_pad_conv_bn"),
+			Input:  []*onnxpb.ValueInfoProto{makeDynamic4DFloatValueInfo("x", "batch", 4, 7, 9)},
+			Output: []*onnxpb.ValueInfoProto{makeDynamic4DFloatValueInfo("y", "batch", 6, 9, 11)},
+			Initializer: []*onnxpb.TensorProto{
+				makeInt64Initializer("pads", []int64{4}, []int64{1, 2, 2, 1}),
+				makeInt64Initializer("axes", []int64{2}, []int64{2, 3}),
+				makeFloatInitializer("zero", nil, []float32{0}),
+				makeFloatInitializer("w", []int64{6, 2, 3, 3}, scaledDeterministicFloats(6*2*3*3, 9401, 0.25)),
+				makeFloatInitializer("b", []int64{6}, scaledDeterministicFloats(6, 9402, 0.05)),
+				makeFloatInitializer("bn_s", []int64{6}, positiveFloats(6, 9403)),
+				makeFloatInitializer("bn_b", []int64{6}, scaledDeterministicFloats(6, 9404, 0.05)),
+				makeFloatInitializer("bn_m", []int64{6}, scaledDeterministicFloats(6, 9405, 0.05)),
+				makeFloatInitializer("bn_v", []int64{6}, positiveFloats(6, 9406)),
+			},
+			Node: []*onnxpb.NodeProto{
+				{Name: proto.String("pad"), OpType: proto.String("Pad"), Input: []string{"x", "pads", "zero", "axes"}, Output: []string{"padded"}},
+				{
+					Name:   proto.String("conv"),
+					OpType: proto.String("Conv"),
+					Input:  []string{"padded", "w", "b"},
+					Output: []string{"conv_out"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("pads"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1, 0, 0, 1}},
+						{Name: proto.String("group"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(2)},
+					},
+				},
+				{
+					Name:      proto.String("bn"),
+					OpType:    proto.String("BatchNormalization"),
+					Input:     []string{"conv_out", "bn_s", "bn_b", "bn_m", "bn_v"},
+					Output:    []string{"y"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("epsilon"), Type: onnxpb.AttributeProto_FLOAT.Enum(), F: proto.Float32(1e-5)}},
+				},
+			},
+		},
+	}
+
+	data := modelBytes(t, wire)
+	cpuModel := loadedModel(t, data, Options{Limits: largeModelLimits()})
+	cpuSess := modelSession(t, cpuModel)
+
+	cases := []struct {
+		name string
+		wp   WeightPrecision
+		ap   ActivationPrecision
+		atol float64
+		rtol float64
+	}{
+		{"FP32", WeightFloat32, ActivationFloat32, 1e-4, 1e-4},
+		{"FP16", WeightFloat16, ActivationFloat32, 2e-2, 2e-2},
+		{"FP16_ActFP16", WeightFloat16, ActivationFloat16, 3e-2, 3e-2},
+		{"BF16", WeightBFloat16, ActivationFloat32, 1e-1, 1e-1},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gpuModel := loadedModel(t, data, Options{
+				Limits:    largeModelLimits(),
+				Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: tc.wp, ActivationPrecision: tc.ap},
+			})
+			gpuSess := modelSession(t, gpuModel)
+
+			for _, batch := range []int64{1, 3} {
+				inputs := map[string]*Tensor{
+					"x": floatTensor(t, []int64{batch, 4, 7, 9}, deterministicFloats(int(batch*4*7*9), 9407+int(batch))),
+				}
+
+				cpuOut, err := cpuSess.Run(context.Background(), inputs, RunOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				compareOutputsAgainstCPU(t, cpuOut, gpuOut, tc.atol, tc.rtol)
+			}
+
+			stats, err := gpuSess.GPUStats()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// When the graph output itself stays Float16, publish() flushes the compute
+			// scope and downloadFloat32() submits a GPU Float16->Float32 cast scope.
+			wantSubmits := 1
+			if tc.ap == ActivationFloat16 {
+				wantSubmits = 2
+			}
+
+			if stats.DeviceOps != 1 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != wantSubmits {
+				t.Fatalf("unexpected Pad+Conv+BN Metal stats (%s): %+v", tc.name, stats)
+			}
+
+			modelStats := gpuModel.GPUStats()
+			if modelStats.WeightTensors != 2 {
+				t.Fatalf("expected 2 folded weight tensors (%s), got %+v", tc.name, modelStats)
+			}
+		})
+	}
+}
