@@ -10,20 +10,25 @@ import (
 func newMetalCache(device *gpu.Device) (out *metalCache) {
 	var c metalCache
 	c.device = device
-	c.free = make(map[int64][]*gpu.Tensor)
-	c.all = make(map[*gpu.Tensor]int64)
+	c.free = make(map[metalCacheKey][]*gpu.Tensor)
+	c.all = make(map[*gpu.Tensor]metalCacheKey)
 	c.used = make(map[*gpu.Tensor]bool)
 	return &c
 }
 
-// metalCache retains session-private FP32 Metal activation buffers pooled by
-// element count across runs and reused within a run via lifetime retirement.
-// Exact-shape matches are preferred; same-element-count buffers may be
-// reshaped via zero-copy Tensor.View.
+type metalCacheKey struct {
+	dtype gpu.DType
+	elems int64
+}
+
+// metalCache retains session-private Metal activation buffers pooled by
+// (DType, element count) across runs and reused within a run via lifetime
+// retirement. Exact-shape matches are preferred; same-element-count buffers
+// of the same dtype may be reshaped via zero-copy Tensor.View.
 type metalCache struct {
 	device *gpu.Device
-	free   map[int64][]*gpu.Tensor
-	all    map[*gpu.Tensor]int64
+	free   map[metalCacheKey][]*gpu.Tensor
+	all    map[*gpu.Tensor]metalCacheKey
 	used   map[*gpu.Tensor]bool
 	bytes  uint64
 }
@@ -37,16 +42,28 @@ func (c *metalCache) beginRun() {
 }
 
 func (c *metalCache) acquire(shape []int64) (out *gpu.Tensor, err error) {
-	return c.acquireFiltered(shape, nil)
+	return c.acquireDType(gpu.Float32, shape)
+}
+
+func (c *metalCache) acquireDType(dtype gpu.DType, shape []int64) (out *gpu.Tensor, err error) {
+	return c.acquireFiltered(dtype, shape, nil)
 }
 
 func (c *metalCache) acquireForUpload(shape []int64, skip map[*gpu.Tensor]bool) (out *gpu.Tensor, err error) {
-	return c.acquireFiltered(shape, skip)
+	return c.acquireFiltered(gpu.Float32, shape, skip)
 }
 
-func (c *metalCache) acquireFiltered(shape []int64, skip map[*gpu.Tensor]bool) (out *gpu.Tensor, err error) {
-	elems := metalShapeElements(shape)
-	if list := c.free[elems]; len(list) > 0 {
+func (c *metalCache) acquireDTypeForUpload(dtype gpu.DType, shape []int64, skip map[*gpu.Tensor]bool) (out *gpu.Tensor, err error) {
+	return c.acquireFiltered(dtype, shape, skip)
+}
+
+func (c *metalCache) acquireFiltered(dtype gpu.DType, shape []int64, skip map[*gpu.Tensor]bool) (out *gpu.Tensor, err error) {
+	key := metalCacheKey{
+		dtype: dtype,
+		elems: metalShapeElements(shape),
+	}
+
+	if list := c.free[key]; len(list) > 0 {
 		match := -1
 		for i := len(list) - 1; i >= 0; i-- {
 			candidate := list[i]
@@ -69,17 +86,23 @@ func (c *metalCache) acquireFiltered(shape []int64, skip map[*gpu.Tensor]bool) (
 			last := len(list) - 1
 			list[match] = list[last]
 			list[last] = nil
-			c.free[elems] = list[:last]
+			c.free[key] = list[:last]
 			c.used[out] = true
 			return out, nil
 		}
 	}
 
-	if out, err = c.device.NewFloat32(shape); err != nil {
+	if dtype == gpu.Float32 {
+		out, err = c.device.NewFloat32(shape)
+	} else {
+		out, err = c.device.NewTensorWithDType(shape, dtype)
+	}
+
+	if err != nil {
 		return nil, err
 	}
 
-	c.all[out] = elems
+	c.all[out] = key
 	c.used[out] = true
 	c.bytes += out.Bytes()
 	return out, nil
@@ -90,12 +113,12 @@ func (c *metalCache) release(buf *gpu.Tensor) {
 		return
 	}
 
-	elems, ok := c.all[buf]
+	key, ok := c.all[buf]
 	if !ok {
 		return
 	}
 
-	c.free[elems] = append(c.free[elems], buf)
+	c.free[key] = append(c.free[key], buf)
 }
 
 func (c *metalCache) trimUnused() (err error) {
@@ -103,7 +126,7 @@ func (c *metalCache) trimUnused() (err error) {
 		return nil
 	}
 
-	for elems, list := range c.free {
+	for key, list := range c.free {
 		kept := list[:0]
 		for _, buf := range list {
 			if c.used[buf] {
@@ -117,10 +140,10 @@ func (c *metalCache) trimUnused() (err error) {
 		}
 
 		if len(kept) == 0 {
-			delete(c.free, elems)
+			delete(c.free, key)
 		} else {
 			clear(list[len(kept):])
-			c.free[elems] = kept
+			c.free[key] = kept
 		}
 	}
 
