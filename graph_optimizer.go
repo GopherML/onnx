@@ -82,6 +82,10 @@ func (o *graphOptimizer) optimize() (err error) {
 		return err
 	}
 
+	if err = o.fusePadConv(); err != nil {
+		return err
+	}
+
 	if err = o.pruneDeadSteps(); err != nil {
 		return err
 	}
@@ -1438,6 +1442,215 @@ func matMulDeclarationsSafe(decls []graph.ValueInfo, mDim, nDim graph.Dimension)
 	}
 
 	return true
+}
+
+func (o *graphOptimizer) fusePadConv() (err error) {
+	var (
+		consumers   []int
+		producerPos []int
+	)
+
+	if consumers, producerPos, _, err = o.buildStepGraphIndex(); err != nil {
+		return err
+	}
+
+	for convPos := range o.plan.steps {
+		if err = o.ctx.Err(); err != nil {
+			return err
+		}
+
+		if o.eliminated[convPos] {
+			continue
+		}
+
+		for o.tryFusePadConv(convPos, consumers, producerPos) {
+		}
+	}
+
+	return nil
+}
+
+func (o *graphOptimizer) tryFusePadConv(convPos int, consumers, producerPos []int) (fused bool) {
+	convStep := o.plan.steps[convPos]
+	if convStep.Operator != "Conv" || len(convStep.Inputs) < 2 || convStep.Inputs[0] < 0 || convStep.Inputs[1] < 0 || len(convStep.Outputs) != 1 || convStep.Outputs[0] < 0 {
+		return false
+	}
+
+	if convStep.CNN.AutoPad != "" && convStep.CNN.AutoPad != "NOTSET" {
+		return false
+	}
+
+	wIdx := convStep.Inputs[1]
+	if wIdx >= len(o.plan.values) {
+		return false
+	}
+
+	wInfo := o.plan.values[wIdx].Info
+	if !wInfo.ShapeKnown || len(wInfo.Dimensions) != 4 {
+		return false
+	}
+
+	paddedIdx := convStep.Inputs[0]
+	padPos, ok := o.canEliminateIntermediate(paddedIdx, 1, consumers, producerPos)
+	if !ok {
+		return false
+	}
+
+	padStep := o.plan.steps[padPos]
+	if padStep.Operator != "Pad" || len(padStep.Inputs) < 2 || padStep.Inputs[0] < 0 || padStep.Inputs[1] < 0 || len(padStep.Outputs) != 1 || padStep.Outputs[0] != paddedIdx {
+		return false
+	}
+
+	if padStep.PadMode != "" && padStep.PadMode != "constant" {
+		return false
+	}
+
+	if len(padStep.Inputs) > 2 && padStep.Inputs[2] >= 0 && !o.isScalarZeroFloat32(padStep.Inputs[2]) {
+		return false
+	}
+
+	dataIdx := padStep.Inputs[0]
+	if dataIdx >= len(o.plan.values) {
+		return false
+	}
+
+	dataInfo := o.plan.values[dataIdx].Info
+	if dataInfo.DataType != Float32 || !dataInfo.ShapeKnown || len(dataInfo.Dimensions) != 4 {
+		return false
+	}
+
+	begins, ends, ok := o.resolveConstPad4D(padStep)
+	if !ok {
+		return false
+	}
+
+	if begins[0] != 0 || ends[0] != 0 || begins[1] != 0 || ends[1] != 0 {
+		return false
+	}
+
+	h0, w0, h1, w1 := begins[2], begins[3], ends[2], ends[3]
+	if h0 < 0 || w0 < 0 || h1 < 0 || w1 < 0 {
+		return false
+	}
+
+	paddedInfo, ok := padOutputInfo4D(dataInfo, begins, ends)
+	if !ok || !o.intermediateDeclarationsSafe(paddedIdx, Float32, paddedInfo) {
+		return false
+	}
+
+	newPads, ok := addConvPadsChecked(convStep.CNN.Conv.Pads, [4]int64{h0, w0, h1, w1})
+	if !ok {
+		return false
+	}
+
+	o.eliminated[padPos] = true
+	o.plan.steps[convPos].Inputs[0] = dataIdx
+	o.plan.steps[convPos].CNN.Conv.Pads = newPads
+	o.plan.steps[convPos].CNN.Pool.Pads = newPads
+	return true
+}
+
+func (o *graphOptimizer) isScalarZeroFloat32(valueIdx int) (ok bool) {
+	if valueIdx < 0 || valueIdx >= len(o.constants) {
+		return false
+	}
+
+	constant := o.constants[valueIdx]
+	if constant == nil || constant.DataType() != Float32 || constant.Rank() != 0 {
+		return false
+	}
+
+	var (
+		values []float32
+		err    error
+	)
+
+	if values, err = constant.Float32Values(); err != nil || len(values) != 1 {
+		return false
+	}
+
+	return values[0] == 0 && !math.Signbit(float64(values[0]))
+}
+
+func (o *graphOptimizer) resolveConstPad4D(padStep operators.Step) (begins, ends []int64, ok bool) {
+	padsIdx := padStep.Inputs[1]
+	if padsIdx < 0 || padsIdx >= len(o.constants) {
+		return nil, nil, false
+	}
+
+	padsConst := o.constants[padsIdx]
+	if padsConst == nil || padsConst.DataType() != Int64 || padsConst.Rank() != 1 {
+		return nil, nil, false
+	}
+
+	var (
+		padVals  []int64
+		axisVals []int64
+		err      error
+	)
+
+	if padVals, err = padsConst.Int64Values(); err != nil {
+		return nil, nil, false
+	}
+
+	hasAxes := len(padStep.Inputs) > 3 && padStep.Inputs[3] >= 0
+	if hasAxes {
+		axesIdx := padStep.Inputs[3]
+		if axesIdx >= len(o.constants) {
+			return nil, nil, false
+		}
+
+		axesConst := o.constants[axesIdx]
+		if axesConst == nil || axesConst.DataType() != Int64 || axesConst.Rank() != 1 {
+			return nil, nil, false
+		}
+
+		if axisVals, err = axesConst.Int64Values(); err != nil {
+			return nil, nil, false
+		}
+	}
+
+	if begins, ends, err = operators.ResolvePadAxesAndAmounts(4, padVals, axisVals, hasAxes); err != nil {
+		return nil, nil, false
+	}
+
+	return begins, ends, true
+}
+
+func padOutputInfo4D(dataInfo graph.ValueInfo, begins, ends []int64) (out graph.ValueInfo, ok bool) {
+	out = dataInfo
+	out.Dimensions = slices.Clone(dataInfo.Dimensions)
+	for axis := 2; axis < 4; axis++ {
+		inDim := dataInfo.Dimensions[axis]
+		if inDim.Kind == graph.FixedDimension {
+			outDim, err := operators.ResolvePadAxis(inDim.Value, begins[axis], ends[axis], "constant")
+			if err != nil {
+				return graph.ValueInfo{}, false
+			}
+
+			out.Dimensions[axis] = graph.Dimension{Kind: graph.FixedDimension, Value: outDim}
+		} else if begins[axis] != 0 || ends[axis] != 0 {
+			out.Dimensions[axis] = graph.Dimension{}
+		}
+	}
+
+	return out, true
+}
+
+func addConvPadsChecked(convPads, extraPads [4]int64) (out [4]int64, ok bool) {
+	for axis := range out {
+		if convPads[axis] < 0 || extraPads[axis] < 0 || convPads[axis] > math.MaxInt64-extraPads[axis] {
+			return out, false
+		}
+
+		out[axis] = convPads[axis] + extraPads[axis]
+	}
+
+	if out[0] > math.MaxInt64-out[2] || out[1] > math.MaxInt64-out[3] {
+		return out, false
+	}
+
+	return out, true
 }
 
 func (o *graphOptimizer) pruneDeadSteps() (err error) {
