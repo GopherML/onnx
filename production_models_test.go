@@ -48,19 +48,22 @@ func TestProductionMobileNetV2StageMetal(t *testing.T) {
 	precisions := []struct {
 		name string
 		wp   WeightPrecision
+		ap   ActivationPrecision
 		atol float64
 		rtol float64
 	}{
-		{"FP32", WeightFloat32, 1e-4, 1e-4},
-		{"FP16", WeightFloat16, 2e-2, 2e-2},
-		{"BF16", WeightBFloat16, 1e-1, 1e-1},
+		{"FP32", WeightFloat32, ActivationFloat32, 1e-4, 1e-4},
+		{"FP16", WeightFloat16, ActivationFloat32, 2e-2, 2e-2},
+		{"FP16_ActFP16", WeightFloat16, ActivationFloat16, 4e-2, 4e-2},
+		{"BF16", WeightBFloat16, ActivationFloat32, 1e-1, 1e-1},
 	}
 
+	var fp32ActBytes uint64
 	for _, prec := range precisions {
 		t.Run(prec.name, func(t *testing.T) {
 			gpuModel := loadedModel(t, data, Options{
 				Limits:    largeModelLimits(),
-				Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: prec.wp},
+				Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: prec.wp, ActivationPrecision: prec.ap},
 			})
 			gpuSession := modelSession(t, gpuModel)
 
@@ -87,12 +90,20 @@ func TestProductionMobileNetV2StageMetal(t *testing.T) {
 			}
 
 			// After Conv+BN folding (13 -> 10 ops), remaining nodes are:
-			// expand_conv (device, submit 1) -> expand_relu6, dw_pad (host) ->
-			// dw_conv (device, submit 2) -> dw_relu6 (host) ->
-			// proj_conv, res_add, gap, flat, classifier (device, submit 3).
-			// Total: 7 DeviceOps, 3 HostFallbackOps, 3 ScopeSubmits.
-			if stats.DeviceOps != 7 || stats.HostFallbackOps != 3 || stats.ScopeSubmits != 3 || stats.ActivationBuffers == 0 {
+			// expand_conv, expand_relu6 (device, submit 1) -> dw_pad (host) ->
+			// dw_conv, dw_relu6, proj_conv, res_add, gap, flat, classifier (device, submit 2).
+			// Total: 9 DeviceOps, 1 HostFallbackOps, 2 ScopeSubmits.
+			if stats.DeviceOps != 9 || stats.HostFallbackOps != 1 || stats.ScopeSubmits != 2 || stats.ActivationBuffers == 0 {
 				t.Fatalf("unexpected MobileNetV2Stage Metal stats (%s): %+v", prec.name, stats)
+			}
+
+			if prec.name == "FP32" {
+				fp32ActBytes = stats.ActivationBytes
+			} else if prec.ap == ActivationFloat16 && stats.ActivationBytes > fp32ActBytes*115/100 {
+				// MobileNetV2Stage's mid-graph Pad fallback splits the graph across 3
+				// distinct host<->device boundary shapes, so pooled Float32 staging
+				// buffers sit alongside the Float16 activation pool.
+				t.Fatalf("expected bounded ActivationBytes in ActivationFloat16 (%d) vs FP32 (%d)", stats.ActivationBytes, fp32ActBytes)
 			}
 		})
 	}
@@ -224,8 +235,8 @@ func TestProductionMiniLMEncoderMetal(t *testing.T) {
 
 			// After ONNX-08 constant folding (3 nodes) and ONNX-09 Transpose+MatMul
 			// fusion (1 node), the 51-node graph compiles to 47 ops:
-			// 34 DeviceOps, 13 HostFallbackOps, 4 ScopeSubmits.
-			if stats.DeviceOps != 34 || stats.HostFallbackOps != 13 || stats.ScopeSubmits != 4 || stats.ActivationBuffers == 0 {
+			// 35 DeviceOps (including pool_den_clip), 12 HostFallbackOps, 4 ScopeSubmits.
+			if stats.DeviceOps != 35 || stats.HostFallbackOps != 12 || stats.ScopeSubmits != 4 || stats.ActivationBuffers == 0 {
 				t.Fatalf("unexpected MiniLMEncoder Metal stats (%s): %+v", prec.name, stats)
 			}
 		})

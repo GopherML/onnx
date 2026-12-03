@@ -791,3 +791,48 @@ Medians of 5 runs (`GOWORK=off`; Go CPU `-benchtime=5x -count=5`; Go Metal warme
 
 - Added `TestProductionMobileNetV2StageCPU`, `TestProductionMobileNetV2StageMetal`, `TestProductionMiniLMEncoderCPU`, and `TestProductionMiniLMEncoderMetal` (`production_models_test.go`).
 - All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-17/run1/test-matrix.log`).
+
+## 21. `ONNX-18` Update: `neuralnetwork@v0.20.0` (`Clip`, `LeakyReLU`, Identity `Cast`, and Opt-In `ActivationFloat16`)
+
+**Task:** `ONNX-18` (`github.com/itsmontoya/onnx`, branch `gpu-onnx-18`)  
+**Upstream dependency:** `github.com/itsmontoya/neuralnetwork@v0.20.0`  
+**Module checksum:** `h1:+iDGZylSprbA1anMe2GpEaHLXx2rDk6QRlOU0pn7eDk=` (`go.mod`: `h1:SafbkuDehVErsuJAL5FHFsLhKJbeh/OI3ItvbmwDafw=`)  
+**Raw artifacts:** `.benchmarks/gpu-onnx-18/run2/` (gitignored: `cpu-1t.txt`, `cpu-mt.txt`, `metal-20x.txt`, `test-matrix.log`) and `.benchmarks/gpu-onnx-18/run1/` (`ort-1.22.2-live.txt`, `ort_models/`)
+
+### Newly Wired Operators & Opt-In `ActivationFloat16` Residency
+
+- **GPU `Clip` (`metal_plan.go`, `metal_evaluation.go`):** Executes via `Scope.Clip(in, out, minVal, maxVal)` when `input` is float, non-empty (`count <= math.MaxUint32`), and optional `min`/`max` inputs are omitted/empty (`-Inf`/`+Inf`) or host-known scalar float32 constants (`min <= max`, non-NaN). Scalar bounds used only by `Clip` are never uploaded to GPU. Dynamic/NaN/inverted bounds fall back cleanly to CPU.
+- **GPU `LeakyRelu` (`metal_evaluation.go`):** Executes via `Scope.LeakyReLU(in, out, alpha)` when `input` is float, non-empty (`count <= math.MaxUint32`), and `alpha` is finite.
+- **GPU Identity `Cast` (`metal_evaluation.go`):** Executes `float32 -> float32` (`to == FLOAT`) on device via `Scope.Cast(in, out)`; `int64 <-> float32` casts continue to fall back cleanly to CPU.
+- **Opt-In `ActivationPrecision` (`activation_precision.go`, `execution_options.go`, `gpu_stats.go`, `metal_cache.go`):**
+  - `ActivationFloat32` (zero value, default) keeps existing FP32 activation residency unchanged.
+  - `ActivationFloat16` (valid only with `DeviceMetal` and `WeightFloat16`) pools activation buffers by `(gpu.DType, elems)` in `metalCache`, runs `Conv` (with `Float16` weights and `nil`/`Float16`/`Float32` bias), `BatchNormalization` (with `Float32` params), `Relu`, `Clip`, `LeakyRelu`, same-shape `Add`, `MaxPool`, `AveragePool`, and `GlobalAveragePool` in `Float16`, preserves dtype across `Concat`, `Transpose`, and view ops (`Reshape`/`Flatten`/`Squeeze`/`Unsqueeze`), converts via `ensureDType` inside the same `gpu.Scope` for `Float32`-only ops (`Gemm`, `MatMul`, `LayerNormalization`, `Softmax`, `Gelu`, broadcast ops), uploads host `[]float32` into a pooled `gpu.Float32` staging buffer via `Upload` and casts `Float32 -> Float16` via `Scope.Cast` (retained in `scopeLeased` until `Wait()`), and casts `Float16 -> Float32` on GPU inside the same `gpu.Scope` before `flush()` + `DownloadInto` on host materialization (`materialize` and `materializeDeferredTranspose`).
+
+### Metal Residency Impact (`ONNX-17` → `ONNX-18`)
+
+| Workload | Mode | `DeviceOps` | `HostFallbackOps` | `ScopeSubmits` | `ActivationBytes` |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `MobileNetV2Stage_B16` | Metal `FP32` / `FP16 (FP32 act)` | `7 → 9` | `3 → 1` (`Pad` only) | `3 → 2` | `20,110,336 B` |
+| `MobileNetV2Stage_B16` | Metal `FP16 (FP16 act)` | `9` | `1` (`Pad` only) | `2` | `22,073,344 B` (`+9.8%`; 3 boundary FP32 staging buffers around `dw_pad`) |
+| `ResNetBottleneck_B16` | Metal `FP32` / `FP16 (FP32 act)` | `13` | `0` | `1` | `18,883,584 B` |
+| `ResNetBottleneck_B16` | Metal `FP16 (FP16 act)` | `13` | `0` | `1` | `13,644,800 B` (**-27.7%**; includes 1 shared 4.19 MB boundary FP32 staging buffer) |
+| `MiniLMEncoder_B4_S32` | Metal `FP32` / `FP16` / `BF16` | `34 → 35` | `13 → 12` | `4` | `4,011,552 B` |
+
+### Paired Apple M3 + Live ORT 1.22.2 (`ORT_ENABLE_ALL`) Benchmarks
+
+Medians of 5 runs (`GOWORK=off`; Go CPU `-benchtime=5x -count=5`; Go Metal warmed `-benchtime=20x -count=5`; ORT 1.22.2 `ORT_ENABLE_ALL`, `ORT_SEQUENTIAL`, `intra_op=1` for 1T and `intra_op=0` for MT):
+
+| Workload | ORT 1.22.2 1T | ORT 1.22.2 MT | Go CPU 1T | Go CPU MT (8c) | Metal `FP32` | Metal `FP16 (FP32 act)` | Metal `FP16 (FP16 act)` | Best Metal vs. CPU MT | Best Metal vs. ORT 1T (vs. ORT MT) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ResNetBottleneck_B16` | 6.043 ms | 1.667 ms | 16.466 ms | 9.931 ms | 1.787 ms | 1.813 ms | **1.573 ms** | **6.31×** | **3.84× faster** (**1.06× faster** vs MT) |
+| `MobileNetV2Stage_B1` | 0.247 ms | 0.184 ms | 1.624 ms | 1.529 ms | **0.781 ms** | 0.802 ms | 0.787 ms | **1.96×** | 0.32× (0.24× vs MT) |
+| `MobileNetV2Stage_B16` | 3.874 ms | 2.713 ms | 23.476 ms | 16.249 ms | 3.888 ms | 3.841 ms | **3.828 ms** | **4.24×** | **1.01× faster** (0.71× vs MT) |
+| `MiniLMEncoder_B4_S32` | 4.661 ms | 1.335 ms | 16.834 ms | 9.171 ms | 1.834 ms | **1.785 ms** | — | **5.14×** | **2.61× faster** (0.75× vs MT) |
+| `TransformerBlock_B4_S32` | 7.542 ms | 2.171 ms | 22.183 ms | 8.800 ms | 1.898 ms | **1.154 ms** (`BF16`: 1.163 ms) | — | **7.63×** | **6.54× faster** (**1.88× faster** vs MT) |
+
+*Key takeaway:* Wiring `Clip` on Metal cuts `MobileNetV2Stage` host fallbacks `3 → 1` and submits `3 → 2`, yielding a **3.95× speedup** on `MobileNetV2Stage_B16` (`15.190 ms → 3.841 ms`). Moving host↔`Float16` boundary conversion onto GPU via `Scope.Cast` + `Upload`/`DownloadInto` eliminates the scalar CPU loop regression (`ResNetBottleneck_B16` `3.096 ms → 1.573 ms` (**1.97× faster**, beating `Metal_FP32`, `Metal_FP16`, and ORT 1.22.2 MT while cutting `ActivationBytes` **-27.7%** to `13,644,800 B`); `MobileNetV2Stage_B16` `14.166 ms → 3.828 ms` (**3.70× faster**, fastest Metal mode and **1.01×** vs ORT 1T)). On `MobileNetV2Stage`, the remaining `dw_pad` fallback creates 3 distinct boundary shapes whose pooled `Float32` staging buffers temporarily raise `ActivationBytes` (`+9.8%`) until `Pad` is fused or moved to GPU.
+
+### Verification & Test Matrix
+
+- Added `activation_precision_test.go`, `Test_metalCache_MultiDTypePooling` (`metal_cache_test.go`), `ActivationPrecision` validation in `TestExecutionOptionsValidation`, `TestMetalClipLeakyReluAndIdentityCast`, `TestMetalResNetBottleneckB16ActivationFloat16`, `TestMetalActivationFloat16MixedOpResidency`, `TestMetalActivationFloat16DeferredTransposeFallback` (`metal_execution_test.go`), and `ActivationFloat16` checks in `TestProductionMobileNetV2StageMetal` (`production_models_test.go`).
+- All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-18/run2/test-matrix.log`).

@@ -44,9 +44,11 @@ func newMetalPlan(
 	p.foldedBNStep = make(map[int]int)
 	p.fusedTransposeStep = make(map[int]fusedTransposeInfo)
 	p.fusedMatMulStep = make(map[int]int)
+	p.scalarFloat32Constants = make(map[int]float32)
 	p.stats = GPUStats{
-		Active:          true,
-		WeightPrecision: options.WeightPrecision,
+		Active:              true,
+		WeightPrecision:     options.WeightPrecision,
+		ActivationPrecision: options.ActivationPrecision,
 	}
 
 	if err = p.uploadConstants(ctx, values, steps, lifetimes, outputNames); err != nil {
@@ -72,15 +74,17 @@ type fusedTransposeInfo struct {
 // metalPlan owns the immutable Metal device handle and pre-uploaded constant
 // weights shared across sessions of one loaded Model.
 type metalPlan struct {
-	device             *gpu.Device
-	options            ExecutionOptions
-	weights            map[int]*gpu.Tensor
-	transposedWeights  map[int]*gpu.Tensor
-	foldedConvs        map[int]foldedConv
-	foldedBNStep       map[int]int
-	fusedTransposeStep map[int]fusedTransposeInfo
-	fusedMatMulStep    map[int]int
-	stats              GPUStats
+	device                 *gpu.Device
+	options                ExecutionOptions
+	weights                map[int]*gpu.Tensor
+	transposedWeights      map[int]*gpu.Tensor
+	foldedConvs            map[int]foldedConv
+	foldedBNStep           map[int]int
+	fusedTransposeStep     map[int]fusedTransposeInfo
+	fusedMatMulStep        map[int]int
+	scalarFloat32Constants map[int]float32
+	activationNeedsFloat32 []bool
+	stats                  GPUStats
 }
 
 func (p *metalPlan) uploadConstants(
@@ -121,6 +125,23 @@ func (p *metalPlan) uploadConstants(
 
 		if step.Operator == "Conv" && len(step.Outputs) > 0 && step.Outputs[0] >= 0 {
 			convStepsByOutput[step.Outputs[0]] = step
+		}
+	}
+
+	for index, constant := range constants {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+
+		if constant != nil && constant.Rank() == 0 {
+			var vals []float32
+			if vals, err = constant.Float32Values(); err != nil {
+				return fmt.Errorf("read scalar constant %q: %w", values[index].Name, err)
+			}
+
+			if len(vals) == 1 {
+				p.scalarFloat32Constants[index] = vals[0]
+			}
 		}
 	}
 
@@ -237,6 +258,10 @@ func (p *metalPlan) uploadConstants(
 			p.transposedWeights[index] = weightT
 			p.recordWeight(weightT, uint64(len(transposed))*4)
 		}
+	}
+
+	if p.options.ActivationPrecision == ActivationFloat16 {
+		p.activationNeedsFloat32 = p.computeActivationFloat32Needs(values, steps, constants)
 	}
 
 	return nil
@@ -623,9 +648,20 @@ func (p *metalPlan) classifyStepInputs(
 			usedGeneral[right] = true
 			needsFloat32[right] = true
 		}
-	case "Relu", "Sigmoid", "Tanh", "Gelu", "Softmax", "Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze",
+	case "Relu", "LeakyRelu", "Sigmoid", "Tanh", "Gelu", "Softmax", "Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze",
 		"MaxPool", "AveragePool", "GlobalAveragePool":
 		if input := step.Inputs[0]; input >= 0 {
+			usedGeneral[input] = true
+			needsFloat32[input] = true
+		}
+	case "Clip":
+		if input := step.Inputs[0]; input >= 0 {
+			usedGeneral[input] = true
+			needsFloat32[input] = true
+		}
+	case "Cast":
+		if step.CastTo == Float32 && step.Inputs[0] >= 0 {
+			input := step.Inputs[0]
 			usedGeneral[input] = true
 			needsFloat32[input] = true
 		}
@@ -786,6 +822,138 @@ func validGPUShape(shape []int64) (ok bool) {
 		}
 
 		count *= dimension
+	}
+
+	return true
+}
+
+func (p *metalPlan) computeActivationFloat32Needs(
+	values []operators.Value,
+	steps []operators.Step,
+	constants []*graph.Constant,
+) (needs []bool) {
+	needs = make([]bool, len(values))
+	for _, step := range steps {
+		switch step.Operator {
+		case "Constant":
+			continue
+		case "BatchNormalization":
+			if _, folded := p.foldedBNStep[step.Index]; folded {
+				continue
+			}
+
+			for slot := 1; slot < len(step.Inputs); slot++ {
+				if idx := step.Inputs[slot]; idx >= 0 {
+					needs[idx] = true
+				}
+			}
+		case "Conv":
+			if _, folded := p.foldedConvs[step.Index]; folded {
+				continue
+			}
+
+			wIdx := step.Inputs[1]
+			wFP16 := wIdx >= 0 && p.weights[wIdx] != nil && p.weights[wIdx].DType() == gpu.Float16
+			if !wFP16 {
+				for _, idx := range step.Inputs {
+					if idx >= 0 {
+						needs[idx] = true
+					}
+				}
+			} else if len(step.Inputs) > 2 && step.Inputs[2] >= 0 && p.weights[step.Inputs[2]] == nil {
+				needs[step.Inputs[2]] = true
+			}
+		case "Relu", "LeakyRelu", "MaxPool", "AveragePool", "GlobalAveragePool",
+			"Concat", "Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze", "Identity":
+			continue
+		case "Clip":
+			for slot := 1; slot < len(step.Inputs); slot++ {
+				if idx := step.Inputs[slot]; idx >= 0 && constants[idx] == nil {
+					needs[idx] = true
+				}
+			}
+		case "Cast":
+			if step.CastTo != Float32 && len(step.Inputs) > 0 && step.Inputs[0] >= 0 {
+				needs[step.Inputs[0]] = true
+			}
+		case "Add":
+			if len(step.Inputs) == 2 && sameDeclaredShape(values, step.Inputs[0], step.Inputs[1]) {
+				continue
+			}
+
+			for _, idx := range step.Inputs {
+				if idx >= 0 {
+					needs[idx] = true
+				}
+			}
+		default:
+			for _, idx := range step.Inputs {
+				if idx >= 0 {
+					needs[idx] = true
+				}
+			}
+		}
+	}
+
+	for i := len(steps) - 1; i >= 0; i-- {
+		step := steps[i]
+		if len(step.Outputs) == 0 || step.Outputs[0] < 0 || !needs[step.Outputs[0]] {
+			continue
+		}
+
+		switch step.Operator {
+		case "Identity", "Reshape", "Flatten", "Squeeze", "Unsqueeze":
+			if len(step.Inputs) > 0 && step.Inputs[0] >= 0 {
+				needs[step.Inputs[0]] = true
+			}
+		case "Cast":
+			if step.CastTo == Float32 && len(step.Inputs) > 0 && step.Inputs[0] >= 0 {
+				needs[step.Inputs[0]] = true
+			}
+		case "Transpose":
+			if _, fused := p.fusedTransposeStep[step.Index]; !fused && len(step.Inputs) > 0 && step.Inputs[0] >= 0 {
+				needs[step.Inputs[0]] = true
+			}
+		case "Concat":
+			for _, idx := range step.Inputs {
+				if idx >= 0 {
+					needs[idx] = true
+				}
+			}
+		}
+	}
+
+	return needs
+}
+
+func sameDeclaredShape(values []operators.Value, aIdx, bIdx int) (same bool) {
+	if aIdx < 0 || bIdx < 0 || aIdx >= len(values) || bIdx >= len(values) {
+		return false
+	}
+
+	aInfo, bInfo := values[aIdx].Info, values[bIdx].Info
+	if !aInfo.ShapeKnown || !bInfo.ShapeKnown || len(aInfo.Dimensions) == 0 || len(aInfo.Dimensions) != len(bInfo.Dimensions) {
+		return false
+	}
+
+	for i, da := range aInfo.Dimensions {
+		db := bInfo.Dimensions[i]
+		if da.Kind != db.Kind {
+			return false
+		}
+
+		switch da.Kind {
+		case graph.FixedDimension:
+			if da.Value != db.Value {
+				return false
+			}
+		case graph.SymbolicDimension:
+			if da.Symbol != db.Symbol {
+				return false
+			}
+		default:
+			return false
+		}
 	}
 
 	return true
