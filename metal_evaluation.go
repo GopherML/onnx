@@ -2013,14 +2013,27 @@ func (m *metalEvaluation) ensureDeviceInput(e *evaluation, valueIndex int) (out 
 		target = gpu.Float16
 	}
 
-	var root *gpu.Tensor
-	if out, root, err = m.acquireUploadBufferForDType(target, uploadShape); err != nil {
+	var (
+		f32Buf  *gpu.Tensor
+		f32Root *gpu.Tensor
+	)
+
+	if f32Buf, f32Root, err = m.acquireUploadBufferForDType(gpu.Float32, uploadShape); err != nil {
 		return nil, fmt.Errorf("allocate Metal input buffer: %w", err)
 	}
 
-	if err = out.UploadFloat32As(values); err != nil {
-		m.releaseBuffer(root)
+	if err = f32Buf.Upload(values); err != nil {
+		m.releaseBuffer(f32Root)
 		return nil, fmt.Errorf("upload host input to Metal: %w", err)
+	}
+
+	var root *gpu.Tensor
+	if target == gpu.Float16 {
+		if out, root, err = m.castUploadedInputToFloat16(f32Buf, f32Root, uploadShape); err != nil {
+			return nil, err
+		}
+	} else {
+		out, root = f32Buf, f32Root
 	}
 
 	m.values[valueIndex] = out
@@ -2028,6 +2041,28 @@ func (m *metalEvaluation) ensureDeviceInput(e *evaluation, valueIndex int) (out 
 	m.shapes[valueIndex] = shape
 	m.stats.HostUploads++
 	return out, nil
+}
+
+func (m *metalEvaluation) castUploadedInputToFloat16(f32Buf, f32Root *gpu.Tensor, shape []int64) (out, root *gpu.Tensor, err error) {
+	if err = m.ensureScope(); err != nil {
+		m.releaseBuffer(f32Root)
+		return nil, nil, err
+	}
+
+	if out, root, err = m.acquireBufferForDType(gpu.Float16, shape); err != nil {
+		m.releaseBuffer(f32Root)
+		return nil, nil, fmt.Errorf("allocate Metal input cast buffer: %w", err)
+	}
+
+	if err = m.scope.Cast(f32Buf, out); err != nil {
+		m.releaseBuffer(f32Root)
+		m.releaseBuffer(root)
+		return nil, nil, fmt.Errorf("encode Metal Float32->Float16 input cast: %w", err)
+	}
+
+	// Retain f32Root in scopeLeased until m.flush() completes Wait(), then pool it.
+	m.releaseBuffer(f32Root)
+	return out, root, nil
 }
 
 func (m *metalEvaluation) materialize(e *evaluation, valueIndex int) (out *tensor.Tensor, err error) {
@@ -2050,23 +2085,8 @@ func (m *metalEvaluation) materialize(e *evaluation, valueIndex int) (out *tenso
 		return nil, nil
 	}
 
-	if err = m.flush(); err != nil {
+	if out, err = m.downloadFloat32(resident, m.shapes[valueIndex], "Metal tensor"); err != nil {
 		return nil, err
-	}
-
-	shape := m.shapes[valueIndex]
-	var elements int64
-	if elements, _, err = tensor.ValidateShape(shape, Float32); err != nil {
-		return nil, err
-	}
-
-	buf := make([]float32, elements)
-	if err = resident.DownloadFloat32Into(buf); err != nil {
-		return nil, fmt.Errorf("download Metal tensor: %w", err)
-	}
-
-	if out, err = tensor.FromFloat32(shape, buf); err != nil {
-		return nil, fmt.Errorf("construct host tensor from Metal download: %w", err)
 	}
 
 	e.storage.values[valueIndex] = out
@@ -2100,22 +2120,8 @@ func (m *metalEvaluation) materializeInputs(e *evaluation, step operators.Step) 
 func (m *metalEvaluation) materializeDeferredTranspose(e *evaluation, valueIndex int, dt deferredTranspose) (out *tensor.Tensor, err error) {
 	srcHost := e.storage.values[dt.srcIdx]
 	if srcHost == nil {
-		if err = m.flush(); err != nil {
+		if srcHost, err = m.downloadFloat32(dt.srcTensor, dt.srcShape, "Metal deferred transpose source"); err != nil {
 			return nil, err
-		}
-
-		var elements int64
-		if elements, _, err = tensor.ValidateShape(dt.srcShape, Float32); err != nil {
-			return nil, err
-		}
-
-		buf := make([]float32, elements)
-		if err = dt.srcTensor.DownloadFloat32Into(buf); err != nil {
-			return nil, fmt.Errorf("download Metal deferred transpose source: %w", err)
-		}
-
-		if srcHost, err = tensor.FromFloat32(dt.srcShape, buf); err != nil {
-			return nil, fmt.Errorf("construct host tensor from Metal download: %w", err)
 		}
 
 		m.stats.HostDownloads++
@@ -2130,6 +2136,54 @@ func (m *metalEvaluation) materializeDeferredTranspose(e *evaluation, valueIndex
 	}
 
 	e.storage.values[valueIndex] = out
+	return out, nil
+}
+
+func (m *metalEvaluation) downloadFloat32(src *gpu.Tensor, logicalShape []int64, opName string) (out *tensor.Tensor, err error) {
+	var (
+		downloadTensor = src
+		f32Root        *gpu.Tensor
+	)
+
+	if src.DType() != gpu.Float32 && !src.DType().IsQuantized() {
+		if err = m.ensureScope(); err != nil {
+			return nil, err
+		}
+
+		if downloadTensor, f32Root, err = m.acquireBufferForDType(gpu.Float32, src.Shape()); err != nil {
+			return nil, fmt.Errorf("allocate Metal %s cast buffer: %w", opName, err)
+		}
+
+		defer m.releaseBuffer(f32Root)
+		if err = m.scope.Cast(src, downloadTensor); err != nil {
+			return nil, fmt.Errorf("encode Metal %s->float32 %s cast: %w", src.DType(), opName, err)
+		}
+	}
+
+	if err = m.flush(); err != nil {
+		return nil, err
+	}
+
+	var elements int64
+	if elements, _, err = tensor.ValidateShape(logicalShape, Float32); err != nil {
+		return nil, err
+	}
+
+	buf := make([]float32, elements)
+	if downloadTensor.DType() == gpu.Float32 {
+		err = downloadTensor.DownloadInto(buf)
+	} else {
+		err = downloadTensor.DownloadFloat32Into(buf)
+	}
+
+	if err != nil {
+		return nil, fmt.Errorf("download %s: %w", opName, err)
+	}
+
+	if out, err = tensor.FromFloat32(logicalShape, buf); err != nil {
+		return nil, fmt.Errorf("construct host tensor from Metal download: %w", err)
+	}
+
 	return out, nil
 }
 

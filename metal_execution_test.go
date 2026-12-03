@@ -4911,8 +4911,8 @@ func TestMetalResNetBottleneckB16ActivationFloat16(t *testing.T) {
 		t.Fatalf("unexpected ResNetBottleneck_B16 FP16 activation stats: %+v", fp16Stats)
 	}
 
-	if fp16Stats.ActivationBytes > fp32Stats.ActivationBytes*55/100 {
-		t.Fatalf("expected ~50%% lower ActivationBytes in ActivationFloat16: fp16=%d fp32=%d", fp16Stats.ActivationBytes, fp32Stats.ActivationBytes)
+	if fp16Stats.ActivationBytes > fp32Stats.ActivationBytes*75/100 {
+		t.Fatalf("expected >=25%% lower ActivationBytes in ActivationFloat16 (including boundary Float32 staging): fp16=%d fp32=%d", fp16Stats.ActivationBytes, fp32Stats.ActivationBytes)
 	}
 
 	t.Logf("ResNetBottleneck_B16 FP32=%+v", fp32Stats)
@@ -5041,4 +5041,88 @@ func TestMetalActivationFloat16MixedOpResidency(t *testing.T) {
 	}
 
 	compareOutputsAgainstCPU(t, cpuOut, gpuOut, 3e-2, 3e-2)
+}
+
+func TestMetalActivationFloat16DeferredTransposeFallback(t *testing.T) {
+	requireMetal(t)
+
+	rsShapeInfo := &onnxpb.ValueInfoProto{
+		Name: proto.String("rs_shape"),
+		Type: &onnxpb.TypeProto{
+			Value: &onnxpb.TypeProto_TensorType{
+				TensorType: &onnxpb.TypeProto_Tensor{
+					ElemType: proto.Int32(int32(onnxpb.TensorProto_INT64)),
+					Shape: &onnxpb.TensorShapeProto{
+						Dim: []*onnxpb.TensorShapeProto_Dimension{
+							{Value: &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "rank"}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+		Graph: &onnxpb.GraphProto{
+			Name: proto.String("act_fp16_deferred_transpose_fallback"),
+			Input: []*onnxpb.ValueInfoProto{
+				makeFixedFloatValueInfo("x", []int64{1, 4, 2, 3}),
+				makeFixedFloatValueInfo("a", []int64{1, 4, 2, 3}),
+				rsShapeInfo,
+			},
+			Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{1, 1, 1, 1, 4, 2, 2})},
+			Initializer: []*onnxpb.TensorProto{
+				makeFloatInitializer("c_w", []int64{4, 4, 1, 1}, scaledDeterministicFloats(4*4, 9301, 0.25)),
+				makeFloatInitializer("c_b", []int64{4}, scaledDeterministicFloats(4, 9302, 0.05)),
+			},
+			Node: []*onnxpb.NodeProto{
+				{Name: proto.String("conv"), OpType: proto.String("Conv"), Input: []string{"x", "c_w", "c_b"}, Output: []string{"c_out"}},
+				{Name: proto.String("rs"), OpType: proto.String("Reshape"), Input: []string{"a", "rs_shape"}, Output: []string{"a_7d"}},
+				{
+					Name:      proto.String("tr"),
+					OpType:    proto.String("Transpose"),
+					Input:     []string{"c_out"},
+					Output:    []string{"tr_out"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{0, 1, 3, 2}}},
+				},
+				{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"a_7d", "tr_out"}, Output: []string{"y"}},
+			},
+		},
+	}
+
+	data := modelBytes(t, wire)
+	x := floatTensor(t, []int64{1, 4, 2, 3}, deterministicFloats(1*4*2*3, 9303))
+	a := floatTensor(t, []int64{1, 4, 2, 3}, deterministicFloats(1*4*2*3, 9304))
+	rsShape, err := NewInt64([]int64{7}, []int64{1, 1, 1, 1, 4, 2, 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inputs := map[string]*Tensor{"x": x, "a": a, "rs_shape": rsShape}
+
+	cpuOut, err := modelSession(t, loadedModel(t, data, Options{Limits: largeModelLimits()})).Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gpuModel := loadedModel(t, data, Options{
+		Limits:    largeModelLimits(),
+		Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat16, ActivationPrecision: ActivationFloat16},
+	})
+	gpuSess := modelSession(t, gpuModel)
+	for repeat := 0; repeat < 2; repeat++ {
+		gpuOut, runErr := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if runErr != nil {
+			t.Fatal(runErr)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 2e-2, 2e-2)
+	}
+
+	stats, err := gpuSess.GPUStats()
+	if err != nil || stats.DeviceOps != 2 || stats.HostFallbackOps != 1 || stats.ScopeSubmits != 2 || stats.HostDownloads != 2 {
+		t.Fatalf("unexpected deferred transpose fallback stats: %+v err=%v", stats, err)
+	}
 }
