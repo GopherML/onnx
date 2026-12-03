@@ -9,10 +9,10 @@ import (
 	"github.com/itsmontoya/onnx/internal/graph"
 )
 
-// IsShapeOperator identifies the implemented type-preserving shape handlers.
+// IsShapeOperator identifies the implemented shape and indexing handlers.
 func IsShapeOperator(operator string) (shape bool) {
 	switch operator {
-	case "Shape", "Flatten", "Transpose", "Reshape", "Squeeze", "Unsqueeze", "Gather", "Concat":
+	case "Shape", "Flatten", "Transpose", "Reshape", "Squeeze", "Unsqueeze", "Gather", "Concat", "Slice", "ConstantOfShape":
 		return true
 	}
 	return false
@@ -143,4 +143,106 @@ func ShapeRange(step Step, rank int) (start, end int) {
 
 	left, right = min(max(left, 0), limit), min(max(right, 0), limit)
 	return int(left), int(max(left, right))
+}
+
+// ResolveSliceAxis resolves a single Slice-13 axis with overflow-safe clamping
+// for math.MinInt64/math.MaxInt64 sentinels and negative-step reversal.
+func ResolveSliceAxis(dim, start, end, step int64) (outDim, clampedStart int64) {
+	if start < 0 {
+		start += dim
+	}
+
+	if end < 0 {
+		end += dim
+	}
+
+	if step > 0 {
+		start = min(max(start, 0), dim)
+		end = min(max(end, 0), dim)
+		if start >= end {
+			return 0, start
+		}
+
+		return 1 + (end-start-1)/step, start
+	}
+
+	if dim == 0 {
+		return 0, 0
+	}
+
+	start = min(max(start, -1), dim-1)
+	end = min(max(end, -1), dim-1)
+	if start <= end {
+		return 0, start
+	}
+
+	if step == math.MinInt64 {
+		return 1, start
+	}
+
+	return 1 + (start-end-1)/(-step), start
+}
+
+// ResolveSplitSizes validates and resolves per-output axis extents for
+// Split-13 (even division) and Split-18 (ceiling chunking with remainder).
+func ResolveSplitSizes(dim int64, outputs int, schemaVersion int64, explicit []int64, hasSplit bool) (sizes []int64, err error) {
+	if outputs <= 0 {
+		return nil, fmt.Errorf("%w: Split requires at least one output", graph.ErrInvalidModel)
+	}
+
+	if hasSplit {
+		if len(explicit) != outputs {
+			return nil, fmt.Errorf("%w: Split input length %d differs from outputs %d", graph.ErrInvalidModel, len(explicit), outputs)
+		}
+
+		var sum int64
+		sizes = make([]int64, outputs)
+		for index, value := range explicit {
+			if value < 0 {
+				return nil, fmt.Errorf("%w: Split size %d must be nonnegative", graph.ErrInvalidModel, value)
+			}
+
+			if value > math.MaxInt64-sum {
+				return nil, fmt.Errorf("%w: Split sizes overflow int64", graph.ErrInvalidModel)
+			}
+
+			sum += value
+			sizes[index] = value
+		}
+
+		if sum != dim {
+			return nil, fmt.Errorf("%w: Split sizes sum %d differs from axis size %d", graph.ErrInvalidModel, sum, dim)
+		}
+
+		return sizes, nil
+	}
+
+	numOutputs := int64(outputs)
+	sizes = make([]int64, outputs)
+	if schemaVersion < 18 {
+		if dim%numOutputs != 0 {
+			return nil, fmt.Errorf("%w: Split-13 axis size %d not divisible by %d", graph.ErrInvalidModel, dim, outputs)
+		}
+
+		chunk := dim / numOutputs
+		for index := range sizes {
+			sizes[index] = chunk
+		}
+
+		return sizes, nil
+	}
+
+	if dim == 0 {
+		return sizes, nil
+	}
+
+	chunk := 1 + (dim-1)/numOutputs
+	remaining := dim
+	for index := range sizes {
+		take := min(chunk, remaining)
+		sizes[index] = take
+		remaining -= take
+	}
+
+	return sizes, nil
 }

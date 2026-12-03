@@ -1717,3 +1717,175 @@ func TestGraphOptimizerLayerNormFusionSafety(t *testing.T) {
 		}
 	})
 }
+
+func TestGraphOptimizerONNX15ConstantFoldingAndSplitSafety(t *testing.T) {
+	t.Run("shape_slice_constantofshape_pipeline_folds", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("onnx15_fold_pipeline"),
+				Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{2, 4, 8})},
+				Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{4, 8})},
+				Initializer: []*onnxpb.TensorProto{
+					{Name: proto.String("starts"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{1}},
+					{Name: proto.String("ends"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{3}},
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("shape"), OpType: proto.String("Shape"), Input: []string{"x"}, Output: []string{"s"}},
+					{Name: proto.String("slice"), OpType: proto.String("Slice"), Input: []string{"s", "starts", "ends"}, Output: []string{"sub_s"}},
+					{
+						Name:   proto.String("cos"),
+						OpType: proto.String("ConstantOfShape"),
+						Input:  []string{"sub_s"},
+						Output: []string{"ones"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("value"), Type: onnxpb.AttributeProto_TENSOR.Enum(), T: makeFloatInitializer("one", []int64{1}, []float32{1.5})},
+						},
+					},
+					{Name: proto.String("slice_x"), OpType: proto.String("Slice"), Input: []string{"x", "starts", "ends"}, Output: []string{"x_sub"}},
+					{
+						Name:   proto.String("sq"),
+						OpType: proto.String("Squeeze"),
+						Input:  []string{"x_sub", "axes0"},
+						Output: []string{"x_2d"},
+					},
+					{Name: proto.String("add"), OpType: proto.String("Add"), Input: []string{"x_2d", "ones"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		// Fix slice_x so it selects [1, 4, 8] -> Squeeze axis 0 -> [4, 8].
+		wire.Graph.Initializer = append(wire.Graph.Initializer,
+			&onnxpb.TensorProto{Name: proto.String("x_starts"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{0}},
+			&onnxpb.TensorProto{Name: proto.String("x_ends"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{1}},
+			&onnxpb.TensorProto{Name: proto.String("axes0"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{0}},
+		)
+		wire.Graph.Node[3].Input = []string{"x", "x_starts", "x_ends"}
+
+		data := modelBytes(t, wire)
+		unoptModel := loadUnoptimizedModel(t, data, Options{})
+		optModel := loadedModel(t, data, Options{})
+		if len(optModel.plan.steps) != 4 || optModel.plan.steps[0].Operator != "Constant" {
+			t.Fatalf("expected Shape->Slice->ConstantOfShape to fold to leading Constant + 3 remaining steps, got %+v", optModel.plan.steps)
+		}
+
+		inputs := map[string]*Tensor{"x": floatTensor(t, []int64{2, 4, 8}, deterministicFloats(2*4*8, 9501))}
+		unoptOut, err := modelSession(t, unoptModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		optOut, err := modelSession(t, optModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		compareOutputsAgainstCPU(t, unoptOut, optOut, 0, 0)
+	})
+
+	t.Run("slice_and_constantofshape_fold_standalone", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(20)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("onnx15_fold_standalone"),
+				Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{2, 3})},
+				Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{2, 3})},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("c_data", []int64{2, 6}, deterministicFloats(12, 9502)),
+					{Name: proto.String("starts"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{4}},
+					{Name: proto.String("ends"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{-100}},
+					{Name: proto.String("axes"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{1}},
+					{Name: proto.String("steps"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{-2}},
+					{Name: proto.String("cos_shape"), DataType: proto.Int32(7), Dims: []int64{2}, Int64Data: []int64{2, 3}},
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("slice"), OpType: proto.String("Slice"), Input: []string{"c_data", "starts", "ends", "axes", "steps"}, Output: []string{"v0"}},
+					{
+						Name:   proto.String("cos"),
+						OpType: proto.String("ConstantOfShape"),
+						Input:  []string{"cos_shape"},
+						Output: []string{"v1"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("value"), Type: onnxpb.AttributeProto_TENSOR.Enum(), T: makeFloatInitializer("fill", []int64{1}, []float32{2})},
+						},
+					},
+					{Name: proto.String("mul"), OpType: proto.String("Mul"), Input: []string{"v0", "v1"}, Output: []string{"v2"}},
+					{Name: proto.String("add"), OpType: proto.String("Add"), Input: []string{"x", "v2"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		unoptModel := loadUnoptimizedModel(t, data, Options{})
+		optModel := loadedModel(t, data, Options{})
+		if len(optModel.plan.steps) != 2 || optModel.plan.steps[0].Operator != "Constant" || optModel.plan.steps[1].Operator != "Add" {
+			t.Fatalf("expected Slice+ConstantOfShape+Mul to fold into [Constant, Add], got %+v", optModel.plan.steps)
+		}
+
+		inputs := map[string]*Tensor{"x": floatTensor(t, []int64{2, 3}, deterministicFloats(6, 9503))}
+		unoptOut, err := modelSession(t, unoptModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		optOut, err := modelSession(t, optModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		compareOutputsAgainstCPU(t, unoptOut, optOut, 0, 0)
+	})
+
+	t.Run("split_with_foldable_constants_and_unused_output_safe", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(20)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("onnx15_split_opt_safety"),
+				Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{2, 5})},
+				Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{2, 2})},
+				Initializer: []*onnxpb.TensorProto{
+					{Name: proto.String("cos_shape"), DataType: proto.Int32(7), Dims: []int64{2}, Int64Data: []int64{2, 2}},
+				},
+				Node: []*onnxpb.NodeProto{
+					{
+						Name:   proto.String("cos"),
+						OpType: proto.String("ConstantOfShape"),
+						Input:  []string{"cos_shape"},
+						Output: []string{"bias"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("value"), Type: onnxpb.AttributeProto_TENSOR.Enum(), T: makeFloatInitializer("fill", []int64{1}, []float32{0.5})},
+						},
+					},
+					{
+						Name:      proto.String("split"),
+						OpType:    proto.String("Split"),
+						Input:     []string{"x"},
+						Output:    []string{"s0", "s1", "s2"},
+						Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)}, {Name: proto.String("num_outputs"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(3)}},
+					},
+					{Name: proto.String("add"), OpType: proto.String("Add"), Input: []string{"s0", "bias"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		unoptModel := loadUnoptimizedModel(t, data, Options{})
+		optModel := loadedModel(t, data, Options{})
+		inputs := map[string]*Tensor{"x": floatTensor(t, []int64{2, 5}, deterministicFloats(10, 9504))}
+
+		unoptOut, err := modelSession(t, unoptModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		optOut, err := modelSession(t, optModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		compareOutputsAgainstCPU(t, unoptOut, optOut, 0, 0)
+	})
+}

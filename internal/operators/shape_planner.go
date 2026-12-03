@@ -16,19 +16,29 @@ func newShapePlanner(ctx context.Context, step *Step, inputs []graph.ValueInfo, 
 	return &p
 }
 
+type sliceControl struct {
+	values []int64
+	known  bool
+}
+
 // shapePlanner infers metadata only. Known constants are inspected without
 // evaluating nodes or constructing numerical output tensors at load time.
 type shapePlanner struct {
-	ctx    context.Context
-	step   *Step
-	inputs []graph.ValueInfo
-	values []int64
-	known  bool
+	ctx         context.Context
+	step        *Step
+	inputs      []graph.ValueInfo
+	values      []int64
+	known       bool
+	sliceInputs [4]sliceControl
 }
 
 func (p *shapePlanner) infer(node graph.Node) (info graph.ValueInfo, err error) {
 	if err = p.ctx.Err(); err != nil {
 		return info, err
+	}
+
+	if node.Operator == "ConstantOfShape" {
+		return p.constantOfShape(node)
 	}
 
 	p.step.Axis = 0
@@ -66,7 +76,7 @@ func (p *shapePlanner) infer(node graph.Node) (info graph.ValueInfo, err error) 
 		return info, nil
 	}
 
-	if len(p.inputs) > 1 && node.Operator != "Concat" && p.step.Inputs[1] >= 0 {
+	if len(p.inputs) > 1 && node.Operator != "Concat" && node.Operator != "Slice" && p.step.Inputs[1] >= 0 {
 		index := p.inputs[1]
 		if index.DataType != tensor.Invalid && index.DataType != tensor.Int64 {
 			return info, fmt.Errorf("%w: %s input 1 must be int64", graph.ErrUnsupported, node.Operator)
@@ -90,6 +100,8 @@ func (p *shapePlanner) infer(node graph.Node) (info graph.ValueInfo, err error) 
 		return p.gather(info)
 	case "Concat":
 		return p.concat(info)
+	case "Slice":
+		return p.slice(info)
 	}
 	return info, fmt.Errorf("%w: missing shape inference", graph.ErrUnsupported)
 }
@@ -410,5 +422,211 @@ func (p *shapePlanner) concat(info graph.ValueInfo) (out graph.ValueInfo, err er
 			info.Dimensions[position] = fixed(current.Value + dimension.Value)
 		}
 	}
+	return info, nil
+}
+
+func (p *shapePlanner) constantOfShape(node graph.Node) (out graph.ValueInfo, err error) {
+	p.step.FillType = tensor.Float32
+	p.step.FillFloat32 = 0
+	p.step.FillInt64 = 0
+	for _, attribute := range node.Attributes {
+		if attribute.Name != "value" {
+			continue
+		}
+
+		if attribute.Tensor == nil {
+			return out, fmt.Errorf("%w: ConstantOfShape value requires dense tensor", graph.ErrInvalidModel)
+		}
+
+		dt := attribute.Tensor.DataType()
+		if dt != tensor.Float32 && dt != tensor.Int64 {
+			return out, fmt.Errorf("%w: ConstantOfShape value type %v unsupported", graph.ErrInvalidModel, dt)
+		}
+
+		if attribute.Tensor.Borrow().Len() != 1 {
+			return out, fmt.Errorf("%w: ConstantOfShape value tensor must have length 1", graph.ErrInvalidModel)
+		}
+
+		p.step.FillType = dt
+		if dt == tensor.Float32 {
+			var vals []float32
+			if vals, err = attribute.Tensor.Float32Values(); err != nil {
+				return out, err
+			}
+
+			p.step.FillFloat32 = vals[0]
+		} else {
+			var vals []int64
+			if vals, err = attribute.Tensor.Int64Values(); err != nil {
+				return out, err
+			}
+
+			p.step.FillInt64 = vals[0]
+		}
+	}
+
+	out.DataType = p.step.FillType
+	if p.inputs[0].DataType != tensor.Invalid && p.inputs[0].DataType != tensor.Int64 {
+		return out, fmt.Errorf("%w: ConstantOfShape input must be int64", graph.ErrInvalidModel)
+	}
+
+	if p.inputs[0].ShapeKnown && len(p.inputs[0].Dimensions) != 1 {
+		return out, fmt.Errorf("%w: ConstantOfShape input must have rank one", graph.ErrInvalidModel)
+	}
+
+	if !p.known {
+		if p.inputs[0].ShapeKnown && p.inputs[0].Dimensions[0].Kind == graph.FixedDimension {
+			count := p.inputs[0].Dimensions[0].Value
+			if count < 0 {
+				return out, fmt.Errorf("%w: ConstantOfShape shape length %d must be nonnegative", graph.ErrInvalidModel, count)
+			}
+
+			out.ShapeKnown = true
+			out.Dimensions = make([]graph.Dimension, int(count))
+		}
+
+		return out, nil
+	}
+
+	out.ShapeKnown = true
+	out.Dimensions = make([]graph.Dimension, len(p.values))
+	for axis, size := range p.values {
+		if size < 0 {
+			return out, fmt.Errorf("%w: ConstantOfShape dimension %d must be nonnegative", graph.ErrInvalidModel, size)
+		}
+
+		out.Dimensions[axis] = fixed(size)
+	}
+
+	return out, nil
+}
+
+func (p *shapePlanner) slice(info graph.ValueInfo) (out graph.ValueInfo, err error) {
+	if p.inputs[0].ShapeKnown && len(p.inputs[0].Dimensions) == 0 {
+		return info, fmt.Errorf("%w: Slice data rank must be at least 1", graph.ErrInvalidModel)
+	}
+
+	var (
+		k      int64
+		kKnown bool
+	)
+
+	for slot := 1; slot < len(p.inputs); slot++ {
+		if p.step.Inputs[slot] < 0 {
+			continue
+		}
+
+		ctrl := p.inputs[slot]
+		if ctrl.DataType != tensor.Invalid && ctrl.DataType != tensor.Int64 {
+			return info, fmt.Errorf("%w: Slice input %d must be int64", graph.ErrInvalidModel, slot)
+		}
+
+		if ctrl.ShapeKnown {
+			if len(ctrl.Dimensions) != 1 {
+				return info, fmt.Errorf("%w: Slice input %d must have rank one", graph.ErrInvalidModel, slot)
+			}
+
+			if ctrl.Dimensions[0].Kind == graph.FixedDimension {
+				length := ctrl.Dimensions[0].Value
+				if kKnown && length != k {
+					return info, fmt.Errorf("%w: Slice control input lengths differ (%d vs %d)", graph.ErrInvalidModel, length, k)
+				}
+
+				k, kKnown = length, true
+			}
+		}
+
+		sc := p.sliceInputs[slot-1]
+		if sc.known {
+			length := int64(len(sc.values))
+			if kKnown && length != k {
+				return info, fmt.Errorf("%w: Slice control input lengths differ (%d vs %d)", graph.ErrInvalidModel, length, k)
+			}
+
+			k, kKnown = length, true
+		}
+	}
+
+	hasAxes := len(p.step.Inputs) > 3 && p.step.Inputs[3] >= 0
+	hasSteps := len(p.step.Inputs) > 4 && p.step.Inputs[4] >= 0
+	starts := p.sliceInputs[0]
+	ends := p.sliceInputs[1]
+	axes := p.sliceInputs[2]
+	steps := p.sliceInputs[3]
+
+	if hasSteps && steps.known {
+		for _, s := range steps.values {
+			if s == 0 {
+				return info, fmt.Errorf("%w: Slice step must be nonzero", graph.ErrInvalidModel)
+			}
+		}
+	}
+
+	if !p.inputs[0].ShapeKnown {
+		if hasAxes && axes.known {
+			if err = validateRawAxes(axes.values); err != nil {
+				return info, err
+			}
+		}
+
+		return info, nil
+	}
+
+	rank := len(p.inputs[0].Dimensions)
+	info.ShapeKnown = true
+	info.Dimensions = make([]graph.Dimension, rank)
+
+	if kKnown && k > int64(rank) {
+		return info, fmt.Errorf("%w: Slice slice count %d exceeds data rank %d", graph.ErrInvalidModel, k, rank)
+	}
+
+	var normAxes []int
+	if !hasAxes {
+		if !kKnown {
+			return info, nil
+		}
+
+		normAxes = make([]int, int(k))
+		for i := range normAxes {
+			normAxes[i] = i
+		}
+	} else if axes.known {
+		if normAxes, err = NormalizeAxes(axes.values, rank); err != nil {
+			return info, err
+		}
+	} else {
+		return info, nil
+	}
+
+	sliced := make([]bool, rank)
+	for _, axis := range normAxes {
+		sliced[axis] = true
+	}
+
+	for axis := 0; axis < rank; axis++ {
+		if !sliced[axis] {
+			info.Dimensions[axis] = p.inputs[0].Dimensions[axis]
+		}
+	}
+
+	if !starts.known || !ends.known || (hasSteps && !steps.known) {
+		return info, nil
+	}
+
+	for i, axis := range normAxes {
+		inDim := p.inputs[0].Dimensions[axis]
+		if inDim.Kind != graph.FixedDimension {
+			continue
+		}
+
+		stepVal := int64(1)
+		if hasSteps {
+			stepVal = steps.values[i]
+		}
+
+		outDim, _ := ResolveSliceAxis(inDim.Value, starts.values[i], ends.values[i], stepVal)
+		info.Dimensions[axis] = fixed(outDim)
+	}
+
 	return info, nil
 }

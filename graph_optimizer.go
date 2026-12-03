@@ -1579,7 +1579,8 @@ func isFoldableOperator(operator string) (ok bool) {
 		"Relu", "Sigmoid", "Tanh", "Softmax", "Gelu",
 		"Clip", "LeakyRelu", "Erf", "Sqrt", "ReduceMean",
 		"Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze",
-		"Gather", "Concat", "MatMul", "Gemm", "Shape":
+		"Gather", "Concat", "MatMul", "Gemm", "Shape",
+		"Slice", "ConstantOfShape":
 		return true
 	}
 

@@ -189,13 +189,13 @@ func (c *compiler) node(node graph.Node) (err error) {
 		step.Outputs = append(step.Outputs, index)
 	}
 
-	var inferred graph.ValueInfo
-	if inferred, step.Constant, err = c.infer(node, &step); err != nil {
+	var inferredOutputs []graph.ValueInfo
+	if inferredOutputs, step.Constant, err = c.infer(node, &step); err != nil {
 		return err
 	}
 
-	if !acceptsType(record.DataTypes, inferred.DataType) {
-		return fmt.Errorf("%w: output type %v", graph.ErrUnsupported, inferred.DataType)
+	if !acceptsType(record.DataTypes, inferredOutputs[0].DataType) {
+		return fmt.Errorf("%w: output type %v", graph.ErrUnsupported, inferredOutputs[0].DataType)
 	}
 
 	for slot, index := range step.Outputs {
@@ -203,15 +203,7 @@ func (c *compiler) node(node graph.Node) (err error) {
 			continue
 		}
 
-		outputInfo := inferred
-		if step.Operator == "LayerNormalization" && slot > 0 {
-			if err = c.reserve(int64(len(inferred.Dimensions)) * 64); err != nil {
-				return err
-			}
-
-			outputInfo = normalizationStatistics(inferred, step.Axis)
-		}
-
+		outputInfo := inferredOutputs[slot]
 		value := &c.plan.values[index]
 		outputInfo.Name = value.Name
 		if value.Info, err = c.merge(outputInfo, value.Info); err != nil {
@@ -233,24 +225,25 @@ func (c *compiler) node(node graph.Node) (err error) {
 	return nil
 }
 
-func (c *compiler) infer(node graph.Node, step *Step) (info graph.ValueInfo, constant *graph.Constant, err error) {
-	if (len(step.Outputs) != 1 && node.Operator != "MaxPool" && node.Operator != "LayerNormalization") || step.Outputs[0] < 0 {
-		return info, nil, fmt.Errorf("%w: planner requires one named output", graph.ErrUnsupported)
+func (c *compiler) infer(node graph.Node, step *Step) (outputs []graph.ValueInfo, constant *graph.Constant, err error) {
+	if (len(step.Outputs) != 1 && node.Operator != "MaxPool" && node.Operator != "LayerNormalization" && node.Operator != "Split") || step.Outputs[0] < 0 {
+		return nil, nil, fmt.Errorf("%w: planner requires one named output", graph.ErrUnsupported)
 	}
 
+	var info graph.ValueInfo
 	if node.Operator == "Identity" {
 		if len(step.Inputs) != 1 || step.Inputs[0] < 0 || len(node.Attributes) != 0 {
-			return info, nil, fmt.Errorf("%w: Identity requires one input and no attributes", graph.ErrUnsupported)
+			return nil, nil, fmt.Errorf("%w: Identity requires one input and no attributes", graph.ErrUnsupported)
 		}
 
 		input := c.plan.values[step.Inputs[0]].Info
 		info.DataType, info.ShapeKnown, info.Dimensions = input.DataType, input.ShapeKnown, input.Dimensions
-		return info, nil, nil
+		return []graph.ValueInfo{info}, nil, nil
 	}
 
 	if node.Operator != "Constant" {
 		if err = c.reserve(fixedStepBytes); err != nil {
-			return info, nil, err
+			return nil, nil, err
 		}
 
 		for _, index := range step.Inputs {
@@ -260,7 +253,7 @@ func (c *compiler) infer(node graph.Node, step *Step) (info graph.ValueInfo, con
 
 			for range c.plan.values[index].Info.Dimensions {
 				if err = c.reserve(64); err != nil {
-					return info, nil, err
+					return nil, nil, err
 				}
 			}
 		}
@@ -271,31 +264,70 @@ func (c *compiler) infer(node graph.Node, step *Step) (info graph.ValueInfo, con
 				inputs[slot] = c.plan.values[index].Info
 			}
 		}
-		if node.Operator == "LayerNormalization" {
-			info, err = inferNormalization(node, step, inputs)
-		} else if node.Operator == "ReduceMean" {
+
+		switch {
+		case node.Operator == "LayerNormalization":
+			if info, err = inferNormalization(node, step, inputs); err != nil {
+				return nil, nil, err
+			}
+
+			outputs = make([]graph.ValueInfo, len(step.Outputs))
+			outputs[0] = info
+			for slot := 1; slot < len(step.Outputs); slot++ {
+				if step.Outputs[slot] < 0 {
+					continue
+				}
+
+				if err = c.reserve(int64(len(info.Dimensions)) * 64); err != nil {
+					return nil, nil, err
+				}
+
+				outputs[slot] = normalizationStatistics(info, step.Axis)
+			}
+
+			return outputs, nil, nil
+		case node.Operator == "Split":
+			outputs, err = c.inferSplit(node, step, inputs)
+			return outputs, nil, err
+		case node.Operator == "ReduceMean":
 			info, err = c.inferReduceMean(node, step, inputs)
-		} else if IsCNNOperator(node.Operator) {
+		case IsCNNOperator(node.Operator):
 			info, err = inferCNN(node, step, inputs)
-		} else if IsShapeOperator(node.Operator) {
+		case IsShapeOperator(node.Operator):
 			info, err = c.inferShape(node, step, inputs)
-		} else {
+		default:
 			info, err = inferNumerical(node, step, inputs)
 		}
 
-		return info, nil, err
+		if err != nil {
+			return nil, nil, err
+		}
+
+		return []graph.ValueInfo{info}, nil, nil
 	}
 
 	if len(step.Inputs) != 0 || len(node.Attributes) != 1 || node.Attributes[0].Tensor == nil {
-		return info, nil, fmt.Errorf("%w: Constant requires exactly one supported dense tensor/scalar/list attribute", graph.ErrInvalidModel)
+		return nil, nil, fmt.Errorf("%w: Constant requires exactly one supported dense tensor/scalar/list attribute", graph.ErrInvalidModel)
 	}
 
 	constant = node.Attributes[0].Tensor
 	info, err = c.constantInfo(node.Outputs[0], constant)
-	return info, constant, err
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return []graph.ValueInfo{info}, constant, nil
 }
 
 func (c *compiler) inferShape(node graph.Node, step *Step, inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
+	if node.Operator == "Slice" {
+		return c.inferSlice(node, step, inputs)
+	}
+
+	if node.Operator == "ConstantOfShape" {
+		return c.inferConstantOfShape(node, step, inputs)
+	}
+
 	for _, attribute := range node.Attributes {
 		if attribute.Name == "perm" {
 			if len(attribute.Ints) > c.limits.MaxRank {
@@ -350,6 +382,166 @@ func (c *compiler) inferShape(node graph.Node, step *Step, inputs []graph.ValueI
 
 	planner := newShapePlanner(c.ctx, step, inputs, values, known)
 	return planner.infer(node)
+}
+
+func (c *compiler) inferConstantOfShape(node graph.Node, step *Step, inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
+	if inputs[0].ShapeKnown && len(inputs[0].Dimensions) == 1 && inputs[0].Dimensions[0].Kind == graph.FixedDimension {
+		count := inputs[0].Dimensions[0].Value
+		if count > c.limits.MaxLoadBytes/128 {
+			return info, fmt.Errorf("%w: ConstantOfShape metadata payload", graph.ErrLimit)
+		}
+
+		if count < 0 {
+			return info, fmt.Errorf("%w: ConstantOfShape shape length %d must be nonnegative", graph.ErrInvalidModel, count)
+		}
+
+		if err = c.reserve(count * 128); err != nil {
+			return info, err
+		}
+
+		if count > int64(c.limits.MaxRank) {
+			return info, fmt.Errorf("%w: ConstantOfShape output rank %d exceeds limit %d", graph.ErrLimit, count, c.limits.MaxRank)
+		}
+	}
+
+	var (
+		values []int64
+		known  bool
+	)
+
+	constantInput := c.constants[step.Inputs[0]]
+	if constantInput != nil && constantInput.DataType() == tensor.Int64 {
+		if constantInput.Rank() != 1 {
+			return info, fmt.Errorf("%w: ConstantOfShape input must have rank one", graph.ErrInvalidModel)
+		}
+
+		if constantInput.Borrow().Len() > int64(c.limits.MaxRank) {
+			return info, fmt.Errorf("%w: ConstantOfShape output rank %d exceeds limit %d", graph.ErrLimit, constantInput.Borrow().Len(), c.limits.MaxRank)
+		}
+
+		if err = c.reserve(constantInput.ByteSize()); err != nil {
+			return info, err
+		}
+
+		if values, err = constantInput.Int64Values(); err != nil {
+			return info, err
+		}
+
+		known = true
+	}
+
+	planner := newShapePlanner(c.ctx, step, inputs, values, known)
+	return planner.infer(node)
+}
+
+func (c *compiler) inferSlice(node graph.Node, step *Step, inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
+	planner := newShapePlanner(c.ctx, step, inputs, nil, false)
+	for slot := 1; slot < len(step.Inputs); slot++ {
+		if step.Inputs[slot] < 0 {
+			continue
+		}
+
+		if inputs[slot].ShapeKnown && len(inputs[slot].Dimensions) == 1 && inputs[slot].Dimensions[0].Kind == graph.FixedDimension {
+			count := inputs[slot].Dimensions[0].Value
+			if count > c.limits.MaxLoadBytes/128 {
+				return info, fmt.Errorf("%w: Slice metadata payload", graph.ErrLimit)
+			}
+
+			if err = c.reserve(count * 128); err != nil {
+				return info, err
+			}
+
+			if count > int64(c.limits.MaxRank) {
+				if inputs[0].ShapeKnown && count > int64(len(inputs[0].Dimensions)) {
+					return info, fmt.Errorf("%w: Slice slice count %d exceeds data rank %d", graph.ErrInvalidModel, count, len(inputs[0].Dimensions))
+				}
+
+				return info, fmt.Errorf("%w: Slice control input length exceeds rank limit", graph.ErrLimit)
+			}
+		}
+
+		constantInput := c.constants[step.Inputs[slot]]
+		if constantInput != nil && constantInput.DataType() == tensor.Int64 {
+			if constantInput.Rank() != 1 {
+				return info, fmt.Errorf("%w: Slice input %d must have rank one", graph.ErrInvalidModel, slot)
+			}
+
+			if err = c.reserve(constantInput.ByteSize()); err != nil {
+				return info, err
+			}
+
+			var ctrlValues []int64
+			if ctrlValues, err = constantInput.Int64Values(); err != nil {
+				return info, err
+			}
+
+			planner.sliceInputs[slot-1] = sliceControl{values: ctrlValues, known: true}
+		}
+	}
+
+	return planner.infer(node)
+}
+
+func (c *compiler) inferSplit(node graph.Node, step *Step, inputs []graph.ValueInfo) (outputs []graph.ValueInfo, err error) {
+	numOutputs := int64(len(step.Outputs))
+	if numOutputs > c.limits.MaxLoadBytes/64 {
+		return nil, fmt.Errorf("%w: Split output metadata payload", graph.ErrLimit)
+	}
+
+	if err = c.reserve(numOutputs * 64); err != nil {
+		return nil, err
+	}
+
+	if inputs[0].ShapeKnown {
+		if int64(len(inputs[0].Dimensions)) > c.limits.MaxLoadBytes/(numOutputs*16+1) {
+			return nil, fmt.Errorf("%w: Split output dimensions payload", graph.ErrLimit)
+		}
+
+		if err = c.reserve(int64(len(inputs[0].Dimensions)) * numOutputs * 16); err != nil {
+			return nil, err
+		}
+	}
+
+	var (
+		splitValues []int64
+		splitKnown  bool
+	)
+
+	if len(step.Inputs) > 1 && step.Inputs[1] >= 0 {
+		if inputs[1].ShapeKnown && len(inputs[1].Dimensions) == 1 && inputs[1].Dimensions[0].Kind == graph.FixedDimension {
+			count := inputs[1].Dimensions[0].Value
+			if count != numOutputs {
+				return nil, fmt.Errorf("%w: Split split length %d differs from outputs %d", graph.ErrInvalidModel, count, numOutputs)
+			}
+
+			if err = c.reserve(count * 8); err != nil {
+				return nil, err
+			}
+		}
+
+		constantInput := c.constants[step.Inputs[1]]
+		if constantInput != nil && constantInput.DataType() == tensor.Int64 {
+			if constantInput.Rank() != 1 {
+				return nil, fmt.Errorf("%w: Split split input must have rank one", graph.ErrInvalidModel)
+			}
+
+			if constantInput.Borrow().Len() != numOutputs {
+				return nil, fmt.Errorf("%w: Split split length %d differs from outputs %d", graph.ErrInvalidModel, constantInput.Borrow().Len(), numOutputs)
+			}
+
+			if err = c.reserve(constantInput.ByteSize()); err != nil {
+				return nil, err
+			}
+
+			if splitValues, err = constantInput.Int64Values(); err != nil {
+				return nil, err
+			}
+
+			splitKnown = true
+		}
+	}
+
+	return inferSplit(node, step, inputs, splitValues, splitKnown)
 }
 
 func (c *compiler) inferReduceMean(node graph.Node, step *Step, inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
@@ -539,6 +731,18 @@ func concrete(info graph.ValueInfo) (known bool) {
 
 func acceptsInputType(operator string, schemaVersion int64, slot int, names []string, dataType tensor.DataType) (accepted bool) {
 	if operator == "ReduceMean" && schemaVersion == 18 && slot == 1 {
+		return dataType == tensor.Invalid || dataType == tensor.Int64
+	}
+
+	if operator == "Slice" && slot > 0 {
+		return dataType == tensor.Invalid || dataType == tensor.Int64
+	}
+
+	if operator == "Split" && slot == 1 {
+		return dataType == tensor.Invalid || dataType == tensor.Int64
+	}
+
+	if operator == "ConstantOfShape" && slot == 0 {
 		return dataType == tensor.Invalid || dataType == tensor.Int64
 	}
 

@@ -221,6 +221,10 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 		return e.normalize(step)
 	}
 
+	if step.Operator == "Split" {
+		return e.split(step)
+	}
+
 	var backend *tensor.Tensor
 	e.storage.slot, e.storage.fresh = -1, false
 
@@ -286,7 +290,7 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 			}
 
 			var destination *tensor.Tensor
-			if shape.step.Operator == "Shape" {
+			if shape.step.Operator == "Shape" || shape.step.Operator == "Slice" || shape.step.Operator == "ConstantOfShape" {
 				err = e.storage.reserve(shape.bytes, 0)
 			} else {
 				destination, err = e.storage.destination(shape.dataType, shape.shape, shape.bytes, 0)
@@ -489,6 +493,50 @@ func (e *evaluation) normalize(step operators.Step) (err error) {
 
 		e.storage.values[index] = outputs[slot]
 	}
+	return nil
+}
+
+func (e *evaluation) split(step operators.Step) (err error) {
+	inputs := e.nodeArguments(len(step.Inputs))
+	for slot, index := range step.Inputs {
+		if index >= 0 {
+			inputs[slot] = e.storage.values[index]
+		}
+	}
+
+	var call *splitCall
+	if call, err = newSplitCall(step, inputs, e.plan.limits); err != nil {
+		return err
+	}
+
+	if err = e.storage.reserve(0, call.workspace); err != nil {
+		return err
+	}
+
+	defer e.budget.releaseWorkspace()
+	for _, bytes := range call.bytes {
+		if err = e.storage.reserve(bytes, 0); err != nil {
+			return err
+		}
+	}
+
+	var outputs []*tensor.Tensor
+	if outputs, err = call.run(e.ctx); err != nil {
+		return err
+	}
+
+	for slot, index := range step.Outputs {
+		if index < 0 {
+			continue
+		}
+
+		if err = e.checkValue(e.plan.values[index], outputs[slot], ErrInvalidModel); err != nil {
+			return operationError("run", err, e.plan.values[index].Name)
+		}
+
+		e.storage.values[index] = outputs[slot]
+	}
+
 	return nil
 }
 
