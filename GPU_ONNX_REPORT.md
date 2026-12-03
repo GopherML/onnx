@@ -746,3 +746,48 @@ Measured **live** on this Apple M3 host using `/opt/homebrew/opt/onnxruntime/lib
 ### Verification & Test Matrix
 
 - All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-16/run1/test-matrix.log`).
+
+## 20. `ONNX-17` Update: End-to-End Production-Style Model Integration Tests & Live ORT 1.22.2 Comparison
+
+**Task:** `ONNX-17` (`github.com/itsmontoya/onnx`, branch `gpu-onnx-17`)  
+**Raw artifacts:** `.benchmarks/gpu-onnx-17/run1/` (gitignored: `cpu-1t.txt`, `cpu-mt.txt`, `metal-5x.txt`, `metal-20x.txt`, `ort-1.22.2-live.txt`, `ort_models/`, `test-matrix.log`)
+
+### Production-Style End-to-End Models (`production_models_test.go`, `metal_benchmark_test.go`)
+
+- **Model A — `MobileNetV2Stage` (Opset 17, IR 8, input `[B, 32, 28, 28]` → logits `[B, 1000]`):**
+  - 13-node inverted residual bottleneck + classifier: `Conv(1×1 expand 32→96) → BatchNormalization → Clip(0, 6)` → `Pad(constant=0, spatial [1,1,1,1]) → Conv(3×3 depthwise, group=96) → BatchNormalization → Clip(0, 6)` → `Conv(1×1 project 96→32) → BatchNormalization` + residual `Add` → `GlobalAveragePool → Flatten → Gemm(32→1000)`.
+  - Exercises `ONNX-05` (`Conv+BN` folding: `13 → 10` compiled ops), `ONNX-12` (`Clip` ReLU6), `ONNX-14` (`NN-35` multi-core CPU `Conv2D`), and `ONNX-16` (`Pad`).
+  - Metal residency: `7` `DeviceOps`, `3` `HostFallbackOps` (`Clip`×2, `Pad`×1), `3` `ScopeSubmits`, `8` `ActivationBuffers`.
+- **Model B — `MiniLMEncoder` (Opset 20, IR 8, `all-MiniLM-L6-v2` layer dimensions `hidden=384, heads=6, headDim=64, ffn=1536`, inputs `input_ids [B, 32]` + `attention_mask [B, 32]` → embedding `[B, 384]`):**
+  - 51-node Hugging Face sentence embedding encoder: `Gather` token embeddings + `Shape`/`Slice` position embeddings + `Add` + `LayerNormalization`; `Cast`/`ConstantOfShape`/`Expand`/`Unsqueeze` additive attention mask; fused QKV `MatMul+Add → Split` multi-head self-attention + `Transpose` + `MatMul(Q, K^T)` + `Softmax` + `MatMul(attn, V)` + `LayerNormalization`; `Gelu(approximate="none")` FFN + `LayerNormalization`; masked `ReduceMean` sentence pooling.
+  - Exercises `ONNX-08` constant folding (`3` nodes folded), `ONNX-09` (`Transpose+MatMul` fusion), `ONNX-12` (`ReduceMean`), `ONNX-15` (`Slice`, `Split`, `ConstantOfShape`), and `ONNX-16` (`Cast`, `Expand`).
+  - Metal residency: `34` `DeviceOps`, `13` `HostFallbackOps`, `4` `ScopeSubmits`, `18–19` `ActivationBuffers` (`WeightBytes` cut `7.49 MB → 3.75 MB`, **-49.9%** in FP16/BF16).
+
+### Live ORT 1.22.2 (`CPUExecutionProvider`, `ORT_ENABLE_ALL`) Numerical Parity
+
+Measured live against `/opt/homebrew/opt/onnxruntime/lib/libonnxruntime.1.22.2.dylib` (`ort-1.22.2-live.txt`):
+
+| Workload | Outputs | vs. Go CPU (`p50` / `p99` / `max_abs`) | vs. Go Metal FP32 (`p50` / `p99` / `max_abs`) |
+| --- | ---: | --- | --- |
+| `MobileNetV2Stage_B1` | 1,000 | `9.313e-10` / `3.260e-09` / **`4.191e-09`** | `9.313e-10` / `3.260e-09` / **`4.657e-09`** |
+| `MobileNetV2Stage_B16` | 16,000 | `9.313e-10` / `2.794e-09` / **`5.588e-09`** | `9.313e-10` / `2.794e-09` / **`5.588e-09`** |
+| `MiniLMEncoder_B1_S32` | 384 | `2.980e-08` / `1.788e-07` / **`1.863e-07`** | `2.980e-08` / `1.788e-07` / **`2.533e-07`** |
+| `MiniLMEncoder_B4_S32` | 1,536 | `2.980e-08` / `1.788e-07` / **`2.980e-07`** | `2.980e-08` / `1.788e-07` / **`3.576e-07`** |
+
+### Paired Apple M3 + Live ORT 1.22.2 (`opt=all`) Benchmarks
+
+Medians of 5 runs (`GOWORK=off`; Go CPU `-benchtime=5x -count=5`; Go Metal warmed `-benchtime=20x -count=5`; ORT 1.22.2 `ORT_ENABLE_ALL`, `ORT_SEQUENTIAL`, `intra_op=1` for 1T and `intra_op=0` for MT).
+
+| Workload | ORT 1.22.2 1T | ORT 1.22.2 MT | Go CPU 1T | Go CPU MT (8c) | Go Metal `FP32` / `FP16` / `BF16` (`20x`) | Metal vs. Go CPU MT | Metal vs. ORT 1T (vs. ORT MT) |
+| --- | ---: | ---: | ---: | ---: | --- | ---: | --- |
+| `MobileNetV2Stage_B1` | 0.241 ms | 0.196 ms | 1.543 ms | 1.471 ms | 1.677 / **1.544** / 1.557 ms | 0.95× | 0.16× (0.13× vs MT) |
+| `MobileNetV2Stage_B16` | 3.666 ms | 2.773 ms | 22.282 ms | 16.010 ms | **15.143** / 15.190 / 15.231 ms | **1.06×** | 0.24× (0.18× vs MT) |
+| `MiniLMEncoder_B1_S32` | 1.179 ms | 0.387 ms | 4.015 ms | 2.466 ms | 1.301 / 1.281 / **1.255 ms** | **1.96×** | 0.94× (0.31× vs MT) |
+| `MiniLMEncoder_B4_S32` | 5.092 ms | 1.629 ms | 15.878 ms | 8.803 ms | 1.810 / 1.747 / **1.742 ms** | **5.05×** | **2.92× faster** (0.94× vs MT) |
+
+*Key takeaway:* On `MiniLMEncoder_B4_S32` (51-op Hugging Face pipeline), Go Metal (`BF16`, `1.742 ms`) is **9.1× faster than Go CPU 1T**, **5.1× faster than Go CPU MT**, **2.92× faster than ORT 1T**, and within **1.07× of ORT MT** despite 13 host-fallback ops and 4 scope submits. On `MobileNetV2Stage_B16`, the 3 host-fallback ops (`Clip`×2, `Pad`×1) cause 3 scope submits and `76.2 MB/op` host round-trips, identifying GPU `Clip` and `Pad`-into-`Conv` fusion as the highest-leverage next vision optimization.
+
+### Verification & Test Matrix
+
+- Added `TestProductionMobileNetV2StageCPU`, `TestProductionMobileNetV2StageMetal`, `TestProductionMiniLMEncoderCPU`, and `TestProductionMiniLMEncoderMetal` (`production_models_test.go`).
+- All 14 entries of the Required Test Matrix passed (`.benchmarks/gpu-onnx-17/run1/test-matrix.log`).

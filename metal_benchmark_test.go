@@ -448,6 +448,38 @@ func BenchmarkMetalVsCPU(b *testing.B) {
 			})
 		}
 	})
+
+	mobileNetGraph := buildMobileNetV2StageGraph(b)
+	for _, batch := range []int64{1, 16} {
+		b.Run(fmt.Sprintf("MobileNetV2Stage_B%d", batch), func(group *testing.B) {
+			inputs := makeMobileNetV2StageInputs(group, batch)
+			for _, mode := range modes {
+				group.Run(mode.name, func(sub *testing.B) {
+					if mode.execution.Device == DeviceMetal && !metalAvailable() {
+						sub.Skip("Metal device unavailable in this build or host")
+					}
+
+					benchmarkModelMode(sub, mobileNetGraph, inputs, mode.execution)
+				})
+			}
+		})
+	}
+
+	miniLMGraph := buildMiniLMEncoderGraph(b, 32)
+	for _, batch := range []int64{1, 4} {
+		b.Run(fmt.Sprintf("MiniLMEncoder_B%d_S32", batch), func(group *testing.B) {
+			inputs := makeMiniLMEncoderInputs(group, batch, 32)
+			for _, mode := range modes {
+				group.Run(mode.name, func(sub *testing.B) {
+					if mode.execution.Device == DeviceMetal && !metalAvailable() {
+						sub.Skip("Metal device unavailable in this build or host")
+					}
+
+					benchmarkModelMode(sub, miniLMGraph, inputs, mode.execution)
+				})
+			}
+		})
+	}
 }
 
 func buildONNX16CastPadExpandHybridGraph(tb testing.TB, seqLen, dim int64) (data []byte) {
