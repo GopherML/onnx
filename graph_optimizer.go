@@ -160,6 +160,11 @@ func (o *graphOptimizer) runPass() (changed bool, err error) {
 
 			if folded {
 				changed = true
+				continue
+			}
+
+			if o.refineTransposePartialInfo(pos) {
+				changed = true
 			}
 		case "Reshape":
 			if o.tryBypassReshape(pos) {
@@ -173,6 +178,11 @@ func (o *graphOptimizer) runPass() (changed bool, err error) {
 			}
 
 			if folded {
+				changed = true
+				continue
+			}
+
+			if o.refineReshapePartialInfo(pos) {
 				changed = true
 			}
 		default:
@@ -413,6 +423,14 @@ func (o *graphOptimizer) tryFoldStep(pos int) (folded bool, err error) {
 		return o.tryFoldShape(pos)
 	}
 
+	if step.Operator == "Gather" && len(step.Inputs) == 2 && step.Inputs[0] >= 0 && o.constants[step.Inputs[0]] == nil {
+		return o.tryFoldPartialShapeGather(pos)
+	}
+
+	if step.Operator == "Slice" && len(step.Inputs) >= 3 && step.Inputs[0] >= 0 && o.constants[step.Inputs[0]] == nil {
+		return o.tryFoldPartialShapeSlice(pos)
+	}
+
 	inputs := make([]*tensor.Tensor, len(step.Inputs))
 	var boolInputs []*boolTensor
 	for slot, index := range step.Inputs {
@@ -476,36 +494,485 @@ func (o *graphOptimizer) tryFoldShape(pos int) (folded bool, err error) {
 	}
 
 	var (
-		inIdx    = step.Inputs[0]
-		inShape  []int64
-		concrete bool
+		inIdx     = step.Inputs[0]
+		rank      int
+		start     int
+		end       int
+		outValues []int64
 	)
 
 	if o.constants[inIdx] != nil {
-		inShape = o.constants[inIdx].Shape()
-		concrete = true
-	} else {
-		inShape, concrete = concreteFixedShape(o.plan.values[inIdx].Info)
-	}
-
-	if !concrete {
-		return false, nil
-	}
-
-	if len(inShape) > o.plan.limits.MaxRank {
-		return false, nil
-	}
-
-	for _, dim := range inShape {
-		if dim < 0 || dim > o.plan.limits.MaxDimension {
+		inShape := o.constants[inIdx].Shape()
+		rank = len(inShape)
+		if rank > o.plan.limits.MaxRank {
 			return false, nil
+		}
+
+		start, end = operators.ShapeRange(step, rank)
+		outValues = slices.Clone(inShape[start:end])
+		for _, dim := range outValues {
+			if dim < 0 || dim > o.plan.limits.MaxDimension {
+				return false, nil
+			}
+		}
+	} else {
+		inInfo := o.plan.values[inIdx].Info
+		if !inInfo.ShapeKnown || len(inInfo.Dimensions) > o.plan.limits.MaxRank {
+			return false, nil
+		}
+
+		rank = len(inInfo.Dimensions)
+		start, end = operators.ShapeRange(step, rank)
+		outValues = make([]int64, end-start)
+		for offset := start; offset < end; offset++ {
+			dim := inInfo.Dimensions[offset]
+			if dim.Kind != graph.FixedDimension || dim.Value < 0 || dim.Value > o.plan.limits.MaxDimension {
+				return false, nil
+			}
+
+			outValues[offset-start] = dim.Value
 		}
 	}
 
-	start, end := operators.ShapeRange(step, len(inShape))
-	outShape := []int64{int64(end - start)}
-	outValues := inShape[start:end]
-	workspace := int64(len(inShape)) * 8
+	outShape := []int64{int64(len(outValues))}
+	workspace := int64(rank) * 8
+	var bytes int64
+	if _, bytes, err = tensor.ValidateShape(outShape, Int64); err != nil {
+		return false, nil
+	}
+
+	if !o.withinFoldBudget(bytes, workspace) {
+		return false, nil
+	}
+
+	if !o.matchesStaticOutput(step.Outputs[0], Int64, outShape) {
+		return false, nil
+	}
+
+	var outTensor *tensor.Tensor
+	if outTensor, err = tensor.FromInt64(outShape, outValues); err != nil {
+		return false, nil
+	}
+
+	if err = o.ctx.Err(); err != nil {
+		return false, err
+	}
+
+	foldedConst := graph.NewConstant(o.plan.values[step.Outputs[0]].Name, outTensor)
+	return o.installFoldedConstant(pos, foldedConst), nil
+}
+
+func (o *graphOptimizer) partialShapeDims(valueIdx int) (dims []graph.Dimension, ok bool) {
+	if valueIdx < 0 || valueIdx >= len(o.plan.values) {
+		return nil, false
+	}
+
+	prodPos := o.plan.values[valueIdx].Producer
+	if prodPos < 0 || prodPos >= len(o.plan.steps) || o.eliminated[prodPos] {
+		return nil, false
+	}
+
+	shapeStep := o.plan.steps[prodPos]
+	if shapeStep.Operator != "Shape" || len(shapeStep.Inputs) != 1 || shapeStep.Inputs[0] < 0 {
+		return nil, false
+	}
+
+	srcIdx := o.resolveAlias(shapeStep.Inputs[0])
+	if o.constants[srcIdx] != nil {
+		srcShape := o.constants[srcIdx].Shape()
+		if len(srcShape) > o.plan.limits.MaxRank {
+			return nil, false
+		}
+
+		start, end := operators.ShapeRange(shapeStep, len(srcShape))
+		dims = make([]graph.Dimension, end-start)
+		for offset := start; offset < end; offset++ {
+			dims[offset-start] = graph.Dimension{Kind: graph.FixedDimension, Value: srcShape[offset]}
+		}
+
+		return dims, true
+	}
+
+	srcInfo := o.plan.values[srcIdx].Info
+	if !srcInfo.ShapeKnown || len(srcInfo.Dimensions) > o.plan.limits.MaxRank {
+		return nil, false
+	}
+
+	start, end := operators.ShapeRange(shapeStep, len(srcInfo.Dimensions))
+	return srcInfo.Dimensions[start:end], true
+}
+
+func (o *graphOptimizer) partialInt64Elements(valueIdx int, depth int) (elems []graph.Dimension, ok bool) {
+	if depth > 16 || valueIdx < 0 || valueIdx >= len(o.plan.values) {
+		return nil, false
+	}
+
+	valueIdx = o.resolveAlias(valueIdx)
+	if constant := o.constants[valueIdx]; constant != nil {
+		if constant.DataType() != Int64 || constant.Rank() != 1 || constant.Len() > int64(o.plan.limits.MaxRank) {
+			return nil, false
+		}
+
+		vals, err := constant.Int64Values()
+		if err != nil {
+			return nil, false
+		}
+
+		elems = make([]graph.Dimension, len(vals))
+		for index, val := range vals {
+			elems[index] = graph.Dimension{Kind: graph.FixedDimension, Value: val}
+		}
+
+		return elems, true
+	}
+
+	prodPos := o.plan.values[valueIdx].Producer
+	if prodPos < 0 || prodPos >= len(o.plan.steps) || o.eliminated[prodPos] {
+		return nil, false
+	}
+
+	prodStep := o.plan.steps[prodPos]
+	switch prodStep.Operator {
+	case "Shape":
+		return o.partialShapeDims(valueIdx)
+	case "Concat":
+		if prodStep.Axis != 0 && prodStep.Axis != -1 {
+			return nil, false
+		}
+
+		for _, inIdx := range prodStep.Inputs {
+			if inIdx < 0 {
+				return nil, false
+			}
+
+			inIdx = o.resolveAlias(inIdx)
+			if sub, subOK := o.partialInt64Elements(inIdx, depth+1); subOK {
+				elems = append(elems, sub...)
+			} else {
+				info := o.plan.values[inIdx].Info
+				if info.DataType != Int64 || !info.ShapeKnown || len(info.Dimensions) != 1 || info.Dimensions[0].Kind != graph.FixedDimension {
+					return nil, false
+				}
+
+				segLen := info.Dimensions[0].Value
+				if segLen < 0 || segLen > int64(o.plan.limits.MaxRank) || int64(len(elems))+segLen > int64(o.plan.limits.MaxRank) {
+					return nil, false
+				}
+
+				elems = append(elems, make([]graph.Dimension, int(segLen))...)
+			}
+
+			if len(elems) > o.plan.limits.MaxRank {
+				return nil, false
+			}
+		}
+
+		return elems, true
+	default:
+		return nil, false
+	}
+}
+
+func (o *graphOptimizer) dimConsistentWithDecls(valueIdx, rank, axis int, candidate graph.Dimension) (ok bool) {
+	for _, decl := range o.plan.values[valueIdx].Declarations {
+		if !decl.ShapeKnown || len(decl.Dimensions) != rank {
+			continue
+		}
+
+		dim := decl.Dimensions[axis]
+		if dim.Kind == graph.UnknownDimension {
+			continue
+		}
+
+		if !sameStaticDim(dim, candidate) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func (o *graphOptimizer) refineReshapePartialInfo(pos int) (changed bool) {
+	step := o.plan.steps[pos]
+	if len(step.Inputs) != 2 || step.Inputs[0] < 0 || step.Inputs[1] < 0 || len(step.Outputs) != 1 || step.Outputs[0] < 0 {
+		return false
+	}
+
+	elems, ok := o.partialInt64Elements(step.Inputs[1], 0)
+	if !ok || len(elems) > o.plan.limits.MaxRank {
+		return false
+	}
+
+	outIdx := step.Outputs[0]
+	outInfo := o.plan.values[outIdx].Info
+	if !outInfo.ShapeKnown || len(outInfo.Dimensions) != len(elems) {
+		return false
+	}
+
+	inInfo := o.plan.values[step.Inputs[0]].Info
+	dims := slices.Clone(outInfo.Dimensions)
+	for axis, elem := range elems {
+		if dims[axis].Kind != graph.UnknownDimension || elem.Kind != graph.FixedDimension {
+			continue
+		}
+
+		var candidate graph.Dimension
+		if elem.Value > 0 {
+			candidate = graph.Dimension{Kind: graph.FixedDimension, Value: elem.Value}
+		} else if elem.Value == 0 {
+			if step.AllowZero {
+				candidate = graph.Dimension{Kind: graph.FixedDimension, Value: 0}
+			} else if inInfo.ShapeKnown && axis < len(inInfo.Dimensions) {
+				candidate = inInfo.Dimensions[axis]
+			}
+		}
+
+		if candidate.Kind != graph.UnknownDimension && o.dimConsistentWithDecls(outIdx, len(elems), axis, candidate) {
+			dims[axis] = candidate
+			changed = true
+		}
+	}
+
+	if changed {
+		outInfo.Dimensions = dims
+		o.plan.values[outIdx].Info = outInfo
+	}
+
+	return changed
+}
+
+func (o *graphOptimizer) refineTransposePartialInfo(pos int) (changed bool) {
+	step := o.plan.steps[pos]
+	if len(step.Inputs) != 1 || step.Inputs[0] < 0 || len(step.Outputs) != 1 || step.Outputs[0] < 0 {
+		return false
+	}
+
+	inInfo := o.plan.values[step.Inputs[0]].Info
+	if !inInfo.ShapeKnown {
+		return false
+	}
+
+	rank := len(inInfo.Dimensions)
+	perm := step.Permutation
+	if !step.PermutationSet {
+		perm = operators.ReversePermutation(rank)
+	}
+
+	if operators.ValidatePermutation(perm, rank) != nil {
+		return false
+	}
+
+	outIdx := step.Outputs[0]
+	outInfo := o.plan.values[outIdx].Info
+	if !outInfo.ShapeKnown || len(outInfo.Dimensions) != rank {
+		return false
+	}
+
+	dims := slices.Clone(outInfo.Dimensions)
+	for axis, src := range perm {
+		candidate := inInfo.Dimensions[src]
+		if dims[axis].Kind == graph.UnknownDimension && candidate.Kind != graph.UnknownDimension && o.dimConsistentWithDecls(outIdx, rank, axis, candidate) {
+			dims[axis] = candidate
+			changed = true
+		}
+	}
+
+	if changed {
+		outInfo.Dimensions = dims
+		o.plan.values[outIdx].Info = outInfo
+	}
+
+	return changed
+}
+
+func (o *graphOptimizer) tryFoldPartialShapeGather(pos int) (folded bool, err error) {
+	step := o.plan.steps[pos]
+	if len(step.Inputs) != 2 || step.Inputs[0] < 0 || step.Inputs[1] < 0 {
+		return false, nil
+	}
+
+	dims, ok := o.partialShapeDims(step.Inputs[0])
+	if !ok {
+		return false, nil
+	}
+
+	indicesConst := o.constants[step.Inputs[1]]
+	if indicesConst == nil || indicesConst.DataType() != Int64 || indicesConst.Rank() > o.plan.limits.MaxRank {
+		return false, nil
+	}
+
+	if _, err = tensor.NormalizeAxis(step.Axis, 1); err != nil {
+		return false, nil
+	}
+
+	var rawIndices []int64
+	if rawIndices, err = indicesConst.Int64Values(); err != nil {
+		return false, nil
+	}
+
+	dimCount := int64(len(dims))
+	outValues := make([]int64, len(rawIndices))
+	for index, rawIdx := range rawIndices {
+		if index%1024 == 0 {
+			if err = o.ctx.Err(); err != nil {
+				return false, err
+			}
+		}
+
+		idx := rawIdx
+		if idx < 0 {
+			idx += dimCount
+		}
+
+		if idx < 0 || idx >= dimCount {
+			return false, nil
+		}
+
+		dim := dims[idx]
+		if dim.Kind != graph.FixedDimension || dim.Value < 0 || dim.Value > o.plan.limits.MaxDimension {
+			return false, nil
+		}
+
+		outValues[index] = dim.Value
+	}
+
+	outShape := slices.Clone(indicesConst.Shape())
+	var bytes int64
+	if _, bytes, err = tensor.ValidateShape(outShape, Int64); err != nil {
+		return false, nil
+	}
+
+	workspace := indicesConst.ByteSize()
+	if !o.withinFoldBudget(bytes, workspace) {
+		return false, nil
+	}
+
+	if !o.matchesStaticOutput(step.Outputs[0], Int64, outShape) {
+		return false, nil
+	}
+
+	var outTensor *tensor.Tensor
+	if outTensor, err = tensor.FromInt64(outShape, outValues); err != nil {
+		return false, nil
+	}
+
+	if err = o.ctx.Err(); err != nil {
+		return false, err
+	}
+
+	foldedConst := graph.NewConstant(o.plan.values[step.Outputs[0]].Name, outTensor)
+	return o.installFoldedConstant(pos, foldedConst), nil
+}
+
+func (o *graphOptimizer) tryFoldPartialShapeSlice(pos int) (folded bool, err error) {
+	step := o.plan.steps[pos]
+	if len(step.Inputs) < 3 || len(step.Inputs) > 5 || step.Inputs[0] < 0 || step.Inputs[1] < 0 || step.Inputs[2] < 0 {
+		return false, nil
+	}
+
+	dims, ok := o.partialShapeDims(step.Inputs[0])
+	if !ok {
+		return false, nil
+	}
+
+	var (
+		startsConst = o.constants[step.Inputs[1]]
+		endsConst   = o.constants[step.Inputs[2]]
+		axesConst   *graph.Constant
+		stepsConst  *graph.Constant
+	)
+
+	if startsConst == nil || endsConst == nil ||
+		startsConst.DataType() != Int64 || startsConst.Rank() != 1 ||
+		endsConst.DataType() != Int64 || endsConst.Rank() != 1 {
+		return false, nil
+	}
+
+	k := startsConst.Len()
+	if endsConst.Len() != k || k > 1 {
+		return false, nil
+	}
+
+	workspace := startsConst.ByteSize() + endsConst.ByteSize()
+	if len(step.Inputs) > 3 && step.Inputs[3] >= 0 {
+		axesConst = o.constants[step.Inputs[3]]
+		if axesConst == nil || axesConst.DataType() != Int64 || axesConst.Rank() != 1 || axesConst.Len() != k {
+			return false, nil
+		}
+
+		workspace += axesConst.ByteSize()
+	}
+
+	if len(step.Inputs) > 4 && step.Inputs[4] >= 0 {
+		stepsConst = o.constants[step.Inputs[4]]
+		if stepsConst == nil || stepsConst.DataType() != Int64 || stepsConst.Rank() != 1 || stepsConst.Len() != k {
+			return false, nil
+		}
+
+		workspace += stepsConst.ByteSize()
+	}
+
+	var outValues []int64
+	if k == 0 {
+		outValues = make([]int64, len(dims))
+		for index, dim := range dims {
+			if dim.Kind != graph.FixedDimension || dim.Value < 0 || dim.Value > o.plan.limits.MaxDimension {
+				return false, nil
+			}
+
+			outValues[index] = dim.Value
+		}
+	} else {
+		var (
+			startsVals []int64
+			endsVals   []int64
+			axesVals   []int64
+			stepsVals  []int64
+		)
+
+		if startsVals, err = startsConst.Int64Values(); err != nil {
+			return false, nil
+		}
+
+		if endsVals, err = endsConst.Int64Values(); err != nil {
+			return false, nil
+		}
+
+		if axesConst != nil {
+			if axesVals, err = axesConst.Int64Values(); err != nil {
+				return false, nil
+			}
+
+			if _, err = operators.NormalizeAxes(axesVals, 1); err != nil {
+				return false, nil
+			}
+		}
+
+		stepVal := int64(1)
+		if stepsConst != nil {
+			if stepsVals, err = stepsConst.Int64Values(); err != nil {
+				return false, nil
+			}
+
+			stepVal = stepsVals[0]
+			if stepVal == 0 {
+				return false, nil
+			}
+		}
+
+		outDim, clampedStart := operators.ResolveSliceAxis(int64(len(dims)), startsVals[0], endsVals[0], stepVal)
+		outValues = make([]int64, outDim)
+		for index := int64(0); index < outDim; index++ {
+			dim := dims[clampedStart+index*stepVal]
+			if dim.Kind != graph.FixedDimension || dim.Value < 0 || dim.Value > o.plan.limits.MaxDimension {
+				return false, nil
+			}
+
+			outValues[index] = dim.Value
+		}
+	}
+
+	outShape := []int64{int64(len(outValues))}
 	var bytes int64
 	if _, bytes, err = tensor.ValidateShape(outShape, Int64); err != nil {
 		return false, nil

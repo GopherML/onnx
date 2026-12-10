@@ -76,6 +76,8 @@ func (m *metalEvaluation) tryStep(e *evaluation, step operators.Step) (handled b
 		return m.tryLayerNorm(e, step)
 	case "Transpose":
 		return m.tryTranspose(e, step)
+	case "Shape":
+		return m.tryShape(e, step)
 	case "Reshape", "Flatten", "Squeeze", "Unsqueeze":
 		return m.tryShapeView(e, step)
 	case "Gather":
@@ -865,6 +867,12 @@ func (m *metalEvaluation) tryElementwise(e *evaluation, step operators.Step) (ha
 		return false, nil
 	}
 
+	if m.values[leftIdx] == nil && m.values[rightIdx] == nil &&
+		e.storage.values[leftIdx] != nil && e.storage.values[rightIdx] != nil &&
+		m.plan.allConsumersCPUOnly != nil && m.plan.allConsumersCPUOnly[step.Outputs[0]] {
+		return false, nil
+	}
+
 	if (len(leftShape) > 0 && !validGPUShape(leftShape)) || (len(rightShape) > 0 && !validGPUShape(rightShape)) {
 		return false, nil
 	}
@@ -1169,6 +1177,60 @@ func (m *metalEvaluation) tryDeferTranspose(e *evaluation, step operators.Step, 
 	return true, nil
 }
 
+func (m *metalEvaluation) tryShape(e *evaluation, step operators.Step) (handled bool, err error) {
+	if len(step.Inputs) != 1 || step.Inputs[0] < 0 || len(step.Outputs) != 1 || step.Outputs[0] < 0 {
+		return false, nil
+	}
+
+	var (
+		inIdx      = step.Inputs[0]
+		outIdx     = step.Outputs[0]
+		isDeferred bool
+	)
+
+	if m.deferredTransposes != nil {
+		_, isDeferred = m.deferredTransposes[inIdx]
+	}
+
+	if m.values[inIdx] == nil && !isDeferred {
+		return false, nil
+	}
+
+	inShape := m.shapes[inIdx]
+	if len(inShape) > e.plan.limits.MaxRank {
+		return false, nil
+	}
+
+	start, end := operators.ShapeRange(step, len(inShape))
+	outShape := []int64{int64(end - start)}
+	outValues := inShape[start:end]
+
+	var bytes int64
+	if _, bytes, err = tensor.ValidateShape(outShape, Int64); err != nil {
+		return true, fmt.Errorf("%w: Shape output: %w", ErrLimit, err)
+	}
+
+	if bytes > e.plan.limits.MaxTensorBytes {
+		return true, fmt.Errorf("%w: Shape output bytes %d exceeds limit %d", ErrLimit, bytes, e.plan.limits.MaxTensorBytes)
+	}
+
+	if err = e.storage.reserve(bytes, 0); err != nil {
+		return true, err
+	}
+
+	var outTensor *tensor.Tensor
+	if outTensor, err = tensor.FromInt64(outShape, outValues); err != nil {
+		return true, fmt.Errorf("construct Metal metadata Shape destination: %w", err)
+	}
+
+	if err = e.checkValue(e.plan.values[outIdx], outTensor, ErrInvalidModel); err != nil {
+		return true, operationError("run", err, e.plan.values[outIdx].Name)
+	}
+
+	e.storage.values[outIdx] = outTensor
+	return true, nil
+}
+
 func (m *metalEvaluation) tryShapeView(e *evaluation, step operators.Step) (handled bool, err error) {
 	var (
 		inIdx    = step.Inputs[0]
@@ -1256,10 +1318,6 @@ func (m *metalEvaluation) tryShapeView(e *evaluation, step operators.Step) (hand
 }
 
 func (m *metalEvaluation) tryGather(e *evaluation, step operators.Step) (handled bool, err error) {
-	if step.Axis != 0 {
-		return false, nil
-	}
-
 	var (
 		dataIdx      = step.Inputs[0]
 		indicesIdx   = step.Inputs[1]
@@ -1275,32 +1333,91 @@ func (m *metalEvaluation) tryGather(e *evaluation, step operators.Step) (handled
 		return false, nil
 	}
 
-	if len(dataShape) != 2 || len(indicesShape) != 1 || !validGPUShape(dataShape) || !validGPUShape(indicesShape) {
+	if len(dataShape) == 0 || !validGPUShape(dataShape) {
 		return false, nil
 	}
 
-	var rawRows []int64
-	if rawRows, err = e.storage.values[indicesIdx].Int64Values(); err != nil {
+	if len(indicesShape) > 0 && !validGPUShape(indicesShape) {
+		return false, nil
+	}
+
+	indicesTensor := e.storage.values[indicesIdx]
+	if indicesTensor == nil {
+		return false, nil
+	}
+
+	var axis int
+	if axis, err = tensor.NormalizeAxis(step.Axis, len(dataShape)); err != nil {
+		return false, nil
+	}
+
+	var outShape []int64
+	if outShape, err = tensor.GatherShape(dataShape, indicesShape, step.Axis); err != nil {
+		return false, nil
+	}
+
+	if len(outShape) == 0 || len(outShape) > e.plan.limits.MaxRank || !validGPUShape(outShape) {
+		return false, nil
+	}
+
+	var (
+		outer   int64 = 1
+		axisDim       = dataShape[axis]
+		inner   int64 = 1
+	)
+
+	for _, dim := range dataShape[:axis] {
+		outer *= dim
+	}
+
+	for _, dim := range dataShape[axis+1:] {
+		inner *= dim
+	}
+
+	if outer <= 0 || axisDim <= 0 || inner <= 0 {
+		return false, nil
+	}
+
+	var rawIndices []int64
+	if rawIndices, err = indicesTensor.Int64Values(); err != nil {
 		return true, err
 	}
 
-	rows := make([]int64, len(rawRows))
-	rowCount := dataShape[0]
-	for index, row := range rawRows {
-		if row < 0 {
-			row += rowCount
-		}
-
-		if row < 0 || row >= rowCount {
-			return true, fmt.Errorf("%w: Gather index %d out of bounds for axis length %d", ErrInvalidModel, rawRows[index], rowCount)
-		}
-
-		rows[index] = row
+	numIndices := int64(len(rawIndices))
+	if numIndices == 0 {
+		return false, nil
 	}
 
-	outShape := []int64{int64(len(rows)), dataShape[1]}
-	if !validGPUShape(outShape) {
+	if outer > math.MaxInt64/axisDim || outer > math.MaxInt64/numIndices || outer*numIndices > math.MaxInt32 {
 		return false, nil
+	}
+
+	normIndices := make([]int64, numIndices)
+	for index, row := range rawIndices {
+		if row < 0 {
+			row += axisDim
+		}
+
+		if row < 0 || row >= axisDim {
+			return true, fmt.Errorf("%w: Gather index %d out of bounds for axis length %d", ErrInvalidModel, rawIndices[index], axisDim)
+		}
+
+		normIndices[index] = row
+	}
+
+	var rows []int64
+	if outer == 1 {
+		rows = normIndices
+	} else {
+		rows = make([]int64, outer*numIndices)
+		pos := 0
+		for o := int64(0); o < outer; o++ {
+			base := o * axisDim
+			for _, idx := range normIndices {
+				rows[pos] = base + idx
+				pos++
+			}
+		}
 	}
 
 	if err = m.validateAndReserve(e, outShape); err != nil {
@@ -1309,8 +1426,10 @@ func (m *metalEvaluation) tryGather(e *evaluation, step operators.Step) (handled
 
 	var (
 		data    *gpu.Tensor
+		data2D  *gpu.Tensor
 		dst     *gpu.Tensor
 		dstRoot *gpu.Tensor
+		dst2D   *gpu.Tensor
 	)
 
 	if data, err = m.ensureDeviceInput(e, dataIdx); err != nil {
@@ -1321,11 +1440,33 @@ func (m *metalEvaluation) tryGather(e *evaluation, step operators.Step) (handled
 		return true, fmt.Errorf("allocate Metal Gather destination: %w", err)
 	}
 
+	data2DShape := []int64{outer * axisDim, inner}
+	if slices.Equal(data.Shape(), data2DShape) {
+		data2D = data
+	} else {
+		if data2D, err = data.View(data2DShape); err != nil {
+			return true, fmt.Errorf("create Metal Gather data view: %w", err)
+		}
+
+		m.views = append(m.views, data2D)
+	}
+
+	dst2DShape := []int64{outer * numIndices, inner}
+	if slices.Equal(dst.Shape(), dst2DShape) {
+		dst2D = dst
+	} else {
+		if dst2D, err = dst.View(dst2DShape); err != nil {
+			return true, fmt.Errorf("create Metal Gather destination view: %w", err)
+		}
+
+		m.views = append(m.views, dst2D)
+	}
+
 	if err = m.ensureScope(); err != nil {
 		return true, err
 	}
 
-	if err = m.scope.GatherRows(data, rows, dst); err != nil {
+	if err = m.scope.GatherRows(data2D, rows, dst2D); err != nil {
 		return true, fmt.Errorf("encode Metal GatherRows: %w", err)
 	}
 
