@@ -290,15 +290,28 @@ func Test_Run_GoldenParity(t *testing.T) {
 		stderr bytes.Buffer
 	)
 
-	if err = run([]string{"-model", modelPath, "-golden", goldenPath}, &stdout, &stderr); err != nil {
+	if err = run([]string{"-device", "cpu", "-model", modelPath, "-golden", goldenPath}, &stdout, &stderr); err != nil {
 		t.Fatalf("run() error = %v (stderr=%s)", err, stderr.String())
 	}
 
 	output := stdout.String()
-	for _, want := range []string{"matched: true", "max_abs=0", "default_limits: SUCCESS"} {
+	for _, want := range []string{"matched: true", "max_abs=0", "default_limits: SUCCESS", "device=cpu", "latency:"} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("CLI output missing %q:\n%s", want, output)
 		}
+	}
+}
+
+func Test_Run_InvalidDeviceFlag(t *testing.T) {
+	modelPath := filepath.Join("..", "..", "testdata", "profile", "identity.onnx")
+	var (
+		stdout bytes.Buffer
+		stderr bytes.Buffer
+	)
+
+	err := run([]string{"-device", "tpu", "-model", modelPath}, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "-device") {
+		t.Fatalf("run(-device tpu) error = %v, want -device error", err)
 	}
 }
 

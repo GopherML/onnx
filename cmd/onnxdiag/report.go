@@ -5,6 +5,7 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"time"
 )
 
 const (
@@ -90,6 +91,8 @@ type ParityReport struct {
 	CasePath        string
 	CaseName        string
 	LoadMode        string
+	Device          string
+	RunDuration     time.Duration
 	Matched         bool
 	OutputSummaries []OutputParitySummary
 	Error           string
@@ -98,6 +101,7 @@ type ParityReport struct {
 // Report holds the complete single-pass diagnostic manifest for one ONNX model.
 type Report struct {
 	ModelPath                 string
+	Device                    string
 	FileBytes                 int64
 	IRVersion                 int64
 	ProducerName              string
@@ -266,7 +270,7 @@ func (r *Report) writeBlockers(b *strings.Builder) {
 }
 
 func (r *Report) writeLoadAndParity(b *strings.Builder) {
-	fmt.Fprintf(b, "\n--- onnx.LoadFile Attempt ---\n")
+	fmt.Fprintf(b, "\n--- onnx.LoadFile Attempt (device=%s) ---\n", r.Device)
 	if r.DefaultLoadError == "" {
 		fmt.Fprintf(b, "  default_limits: SUCCESS\n")
 	} else {
@@ -283,13 +287,13 @@ func (r *Report) writeLoadAndParity(b *strings.Builder) {
 		return
 	}
 
-	fmt.Fprintf(b, "\n--- Golden Parity (%s, case=%s, mode=%s) ---\n", r.Parity.CasePath, r.Parity.CaseName, r.Parity.LoadMode)
+	fmt.Fprintf(b, "\n--- Golden Parity (%s, case=%s, mode=%s, device=%s) ---\n", r.Parity.CasePath, r.Parity.CaseName, r.Parity.LoadMode, r.Parity.Device)
 	if r.Parity.Error != "" {
 		fmt.Fprintf(b, "  status: ERROR: %s\n", r.Parity.Error)
 		return
 	}
 
-	fmt.Fprintf(b, "  matched: %t\n", r.Parity.Matched)
+	fmt.Fprintf(b, "  matched: %t | latency: %s\n", r.Parity.Matched, r.Parity.RunDuration)
 	for _, out := range r.Parity.OutputSummaries {
 		fmt.Fprintf(b, "  - %s (%s %v elems=%d): matched=%t exact=%t max_abs=%.6g mean_abs=%.6g max_rel=%.6g\n",
 			out.Name, out.DataType, out.Shape, out.Elements, out.Matched, out.ExactMatch,

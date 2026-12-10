@@ -58,10 +58,19 @@ type Analyzer struct {
 	byOp     map[opKey][]capability.Record
 }
 
-// AnalyzeFile runs a single-pass diagnostic inspection on modelPath and optional parity on goldenPath.
+// AnalyzeFile runs a single-pass diagnostic inspection on modelPath on CPU and optional parity on goldenPath.
 func (a *Analyzer) AnalyzeFile(ctx context.Context, modelPath, goldenPath string) (out *Report, err error) {
+	return a.AnalyzeFileWithDevice(ctx, modelPath, goldenPath, onnx.DeviceCPU)
+}
+
+// AnalyzeFileWithDevice runs a single-pass diagnostic inspection on modelPath using device and optional parity on goldenPath.
+func (a *Analyzer) AnalyzeFileWithDevice(ctx context.Context, modelPath, goldenPath string, device onnx.Device) (out *Report, err error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+
+	if !device.Valid() {
+		return nil, fmt.Errorf("invalid execution device %d", device)
 	}
 
 	var info os.FileInfo
@@ -72,6 +81,7 @@ func (a *Analyzer) AnalyzeFile(ctx context.Context, modelPath, goldenPath string
 	var report Report
 	report.ModelPath = modelPath
 	report.FileBytes = info.Size()
+	report.Device = device.String()
 
 	var file *os.File
 	if file, err = os.Open(modelPath); err != nil {
@@ -95,7 +105,7 @@ func (a *Analyzer) AnalyzeFile(ctx context.Context, modelPath, goldenPath string
 			Category: "ENVELOPE",
 			Detail:   "top-level GraphProto is missing",
 		})
-		a.attemptLoads(ctx, modelPath, goldenPath, &report)
+		a.attemptLoads(ctx, modelPath, goldenPath, device, &report)
 		return &report, nil
 	}
 
@@ -104,7 +114,7 @@ func (a *Analyzer) AnalyzeFile(ctx context.Context, modelPath, goldenPath string
 	a.seedDeclaredValueInfo(wire.Graph, valueTypes)
 	a.inspectOperators(wire.Graph, valueTypes, &report)
 	a.collectBlockingGaps(&report)
-	a.attemptLoads(ctx, modelPath, goldenPath, &report)
+	a.attemptLoads(ctx, modelPath, goldenPath, device, &report)
 	return &report, nil
 }
 
@@ -531,7 +541,7 @@ func (a *Analyzer) collectBlockingGaps(report *Report) {
 	}
 }
 
-func (a *Analyzer) attemptLoads(ctx context.Context, modelPath, goldenPath string, report *Report) {
+func (a *Analyzer) attemptLoads(ctx context.Context, modelPath, goldenPath string, device onnx.Device, report *Report) {
 	var resolver onnx.ExternalDataResolver
 	if report.ExternalInitializerCount > 0 {
 		dirResolver, resErr := onnx.NewDirectoryResolver(filepath.Dir(modelPath))
@@ -540,13 +550,19 @@ func (a *Analyzer) attemptLoads(ctx context.Context, modelPath, goldenPath strin
 		}
 	}
 
-	model, err := onnx.LoadFile(ctx, modelPath, onnx.Options{ExternalData: resolver})
+	execution := onnx.ExecutionOptions{Device: device}
+	model, err := onnx.LoadFile(ctx, modelPath, onnx.Options{
+		Execution:    execution,
+		ExternalData: resolver,
+	})
 	loadMode := "default"
 	if err != nil {
 		report.DefaultLoadError = err.Error()
+		// TensorDecoder charges encoded + decoded + 2*initializer payloads, and
+		// operator compilation reserves 5 additional graph snapshot multiples.
 		expanded := onnx.Limits{
 			MaxModelBytes:       max(report.FileBytes+1<<20, 64<<20),
-			MaxLoadBytes:        max(report.FileBytes*8+512<<20, 4<<30),
+			MaxLoadBytes:        max(report.FileBytes*16+report.InitializerBytes*16+1<<30, 4<<30),
 			MaxInitializerBytes: max(report.InitializerBytes+256<<20, 2<<30),
 			MaxTensorBytes:      max(report.MaxInitializerTensorBytes+64<<20, 512<<20),
 			MaxLiveBytes:        2 << 30,
@@ -555,6 +571,7 @@ func (a *Analyzer) attemptLoads(ctx context.Context, modelPath, goldenPath strin
 
 		model, err = onnx.LoadFile(ctx, modelPath, onnx.Options{
 			Limits:       expanded,
+			Execution:    execution,
 			ExternalData: resolver,
 		})
 		if err != nil {
@@ -581,12 +598,13 @@ func (a *Analyzer) attemptLoads(ctx context.Context, modelPath, goldenPath strin
 		report.Parity = &ParityReport{
 			CasePath: goldenPath,
 			LoadMode: loadMode,
+			Device:   device.String(),
 			Error:    suiteErr.Error(),
 		}
 		return
 	}
 
-	report.Parity = suite.Verify(ctx, model, loadMode)
+	report.Parity = suite.Verify(ctx, model, loadMode, device.String())
 }
 
 func extractValueContract(vi *onnxpb.ValueInfoProto, defaulted bool) (contract ValueContract) {
