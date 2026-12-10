@@ -3,8 +3,8 @@ package operators
 import (
 	"slices"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
-	"github.com/itsmontoya/onnx/internal/graph"
+	"github.com/GopherML/neuralnetwork/tensor"
+	"github.com/GopherML/onnx/internal/graph"
 )
 
 // fixedStepBytes bounds scalar payload, including both CNN configs and version flags.

@@ -1,24 +1,24 @@
 # neuralnetwork dependency handoff
 
 This records the implementation requirements for
-[`github.com/itsmontoya/neuralnetwork`](https://github.com/itsmontoya/neuralnetwork)
+[`github.com/GopherML/neuralnetwork`](https://github.com/GopherML/neuralnetwork)
 to support a Go-native ONNX inference runtime. Tasks in this file belong in that
 library. Runtime tasks live in [ROADMAP.md][onnx-roadmap] in the separate
-[`github.com/itsmontoya/onnx`](https://github.com/itsmontoya/onnx) repository.
+[`github.com/GopherML/onnx`](https://github.com/GopherML/onnx) repository.
 `NN-*` identifiers refer to tasks here; `RT-*` identifiers refer to that roadmap.
 The original task definitions are retained below; current status and published
 handoffs take precedence over their original proposed API names.
 
 ## NN-13 integration (2026-11-09)
 
-NN-01–NN-13 are implemented. [Backend PR #115](https://github.com/itsmontoya/neuralnetwork/pull/115)
+NN-01–NN-13 are implemented. [Backend PR #115](https://github.com/GopherML/neuralnetwork/pull/115)
 publishes NN-13's measured CPU product bridge/workspace; the runtime pins source
 `a64fa687e269c3a1bf3ac345434b46c8ed4a59fc` as
 `v0.7.1-0.20261109154142-a64fa687e269`, without a replacement. Its
-[report and ownership contract](https://github.com/itsmontoya/neuralnetwork/blob/458b64d18a2e974a1bd51313d040060a85f1f70a/docs/performance/nn13/README.md)
+[report and ownership contract](https://github.com/GopherML/neuralnetwork/blob/458b64d18a2e974a1bd51313d040060a85f1f70a/docs/performance/nn13/README.md)
 record actual copy/allocation measurements, conservative numeric-payload bounds,
 normal/purego/cgo-disabled/race compatibility and Metal coherence checks.
-The [RT-16 handoff](https://github.com/itsmontoya/onnx/blob/a5ea458f0ec147f7878d838730751a841549fb46/docs/handoff-rt16.md) consumes that revision and completes
+The [RT-16 handoff](https://github.com/GopherML/onnx/blob/a5ea458f0ec147f7878d838730751a841549fb46/docs/handoff-rt16.md) consumes that revision and completes
 runtime storage measurement/reuse. No newer release tag or optimization merge
 is claimed. The v0.7.0 assessment below is historical release evidence.
 
@@ -38,15 +38,15 @@ see [the fixture guide](testdata/conformance/README.md). RT-13 implements the
 bounded M3 CNN subset; primitive ONNX reduction adapters remain deferred. RT-12 implements the M2
 shape adapters with the reference exceptions below.
 RT-11 demonstrates this working M1 runtime with original MLP and two-input/
-two-output branching models at batches 1 and 3. The [integration report](https://github.com/itsmontoya/onnx/blob/a5ea458f0ec147f7878d838730751a841549fb46/docs/integration-rt11.md)
+two-output branching models at batches 1 and 3. The [integration report](https://github.com/GopherML/onnx/blob/a5ea458f0ec147f7878d838730751a841549fb46/docs/integration-rt11.md)
 records reference comparisons, provenance/hashes, lifecycle/concurrent-session
 checks and exact supported restrictions. RT-12 adds a shape-heavy graph at both batch sizes and supplies the
-[accessible runtime handoff](https://github.com/itsmontoya/onnx/blob/a5ea458f0ec147f7878d838730751a841549fb46/docs/handoff-nn13.md) needed to resume NN-13. RT-14 adds explicit external weights, RT-15 hardens
+[accessible runtime handoff](https://github.com/GopherML/onnx/blob/a5ea458f0ec147f7878d838730751a841549fb46/docs/handoff-nn13.md) needed to resume NN-13. RT-14 adds explicit external weights, RT-15 hardens
 resource/lifecycle behavior, and RT-18 documents the M1–M4 subset and
-[release checks](https://github.com/itsmontoya/onnx/blob/a5ea458f0ec147f7878d838730751a841549fb46/docs/release-checklist.md). RT-17 adds exactly IR 8/opset 17
-with [audited schema adapters and a real PyTorch export](https://github.com/itsmontoya/onnx/blob/a5ea458f0ec147f7878d838730751a841549fb46/docs/handoff-rt17.md);
+[release checks](https://github.com/GopherML/onnx/blob/a5ea458f0ec147f7878d838730751a841549fb46/docs/release-checklist.md). RT-17 adds exactly IR 8/opset 17
+with [audited schema adapters and a real PyTorch export](https://github.com/GopherML/onnx/blob/a5ea458f0ec147f7878d838730751a841549fb46/docs/handoff-rt17.md);
 the original opset-13 profile is preserved. RT-19 consumes published NN-12
-ReduceMean/Sqrt/arithmetic internally for [fused float32 LayerNormalization-17](https://github.com/itsmontoya/onnx/blob/a5ea458f0ec147f7878d838730751a841549fb46/docs/tasks/layer-normalization.md).
+ReduceMean/Sqrt/arithmetic internally for [fused float32 LayerNormalization-17](https://github.com/GopherML/onnx/blob/a5ea458f0ec147f7878d838730751a841549fb46/docs/tasks/layer-normalization.md).
 No primitive ONNX reduction/math adapters or backend revisions are introduced.
 
 The library's `NEEDS.md` is ignored and is not included in the release tree.
@@ -95,7 +95,7 @@ or disagreement must not count as a passing compatibility case.
 ### RT-12 inputs for NN-13
 
 RT-11 and RT-12 use the released copying backend and provide the
-[runtime source/fixture handoff](https://github.com/itsmontoya/onnx/blob/a5ea458f0ec147f7878d838730751a841549fb46/docs/handoff-nn13.md), including reproducible
+[runtime source/fixture handoff](https://github.com/GopherML/onnx/blob/a5ea458f0ec147f7878d838730751a841549fb46/docs/handoff-nn13.md), including reproducible
 MLP and shape-heavy graphs, named inputs/expected outputs and batches 1 and 3. NN-13 can then measure the unchanged
 baseline, select a justified bridge/workspace change, and report before/after
 latency, allocations, copied bytes, and peak live memory with ownership/race
@@ -108,7 +108,7 @@ claimed by v0.7.0's NN-13 blocker report.
 ## Original review baseline (before v0.7.0)
 
 Reviewed on 2026-11-06 against the local library checkout at commit
-[`e0a5cbe2d7592cae921d17d83ca5e4ce6972f7f1`](https://github.com/itsmontoya/neuralnetwork/tree/e0a5cbe2d7592cae921d17d83ca5e4ce6972f7f1),
+[`e0a5cbe2d7592cae921d17d83ca5e4ce6972f7f1`](https://github.com/GopherML/neuralnetwork/tree/e0a5cbe2d7592cae921d17d83ca5e4ce6972f7f1),
 dated 2026-10-02. Its tracked files were clean. The untracked
 `CurrentRoadmap.md` was excluded from the implementation baseline. GitHub's
 repository page was also inspected, but remote HEAD could not be verified from
@@ -129,14 +129,14 @@ matching tests before replacing anything.
 
 | Area | Existing implementation | Consequence for this project |
 | --- | --- | --- |
-| Numeric storage | [`matrix/matrix.go`](https://github.com/itsmontoya/neuralnetwork/blob/e0a5cbe2d7592cae921d17d83ca5e4ce6972f7f1/matrix/matrix.go): owned, row-major `float32` matrices; copying constructors/accessors; destination operations; scoped row views | Reuse arithmetic and ownership patterns. This is a positive-size rank-two container, not a general tensor. |
+| Numeric storage | [`matrix/matrix.go`](https://github.com/GopherML/neuralnetwork/blob/e0a5cbe2d7592cae921d17d83ca5e4ce6972f7f1/matrix/matrix.go): owned, row-major `float32` matrices; copying constructors/accessors; destination operations; scoped row views | Reuse arithmetic and ownership patterns. This is a positive-size rank-two container, not a general tensor. |
 | Linear algebra | The same file provides `MatMulInto`, left/right transpose variants, transpose, scalar operations, and row/column sums | A small rank-two MLP adapter is possible today. Batched tensor multiplication and general broadcasting are missing. |
-| Activations | [`activation/`](https://github.com/itsmontoya/neuralnetwork/tree/e0a5cbe2d7592cae921d17d83ca5e4ce6972f7f1/activation): ReLU, sigmoid, tanh, exact GELU, other activations, destination APIs, row and segmented softmax | Reuse formulas. Row softmax does not cover arbitrary tensor axes. |
-| CNNs | [`layer/conv2d.go`](https://github.com/itsmontoya/neuralnetwork/blob/e0a5cbe2d7592cae921d17d83ca5e4ce6972f7f1/layer/conv2d.go), convolution/pooling configs, `MaxPool2D`, and `Flatten` | Existing flattened NCHW processing is useful, but convolution has symmetric padding and no groups/dilation; pooling has valid windows only. |
-| Normalization | [`layer/batch_normalization.go`](https://github.com/itsmontoya/neuralnetwork/blob/e0a5cbe2d7592cae921d17d83ca5e4ce6972f7f1/layer/batch_normalization.go) and [`layer/batch_normalization2d.go`](https://github.com/itsmontoya/neuralnetwork/blob/e0a5cbe2d7592cae921d17d83ca5e4ce6972f7f1/layer/batch_normalization2d.go) | Both feature normalization and spatial channel normalization already exist. Spatial normalization must not be listed as missing. |
-| Execution | [`model/sequential.go`](https://github.com/itsmontoya/neuralnetwork/blob/e0a5cbe2d7592cae921d17d83ca5e4ce6972f7f1/model/sequential.go) and [`model/inference_session.go`](https://github.com/itsmontoya/neuralnetwork/blob/e0a5cbe2d7592cae921d17d83ca5e4ce6972f7f1/model/inference_session.go) | Separate inference sessions already isolate mutable state and share parameters. A session is single-use-at-a-time; outputs are reused. This does not implement named ONNX dataflow graphs. |
-| Forward state | [`layer/dense.go`](https://github.com/itsmontoya/neuralnetwork/blob/e0a5cbe2d7592cae921d17d83ca5e4ce6972f7f1/layer/dense.go), CNN layers, and [`layer/layer.go`](https://github.com/itsmontoya/neuralnetwork/blob/e0a5cbe2d7592cae921d17d83ca5e4ce6972f7f1/layer/layer.go) | Layers expose backward behavior and retain caches. ONNX kernels need a forward-only entry point with caller-owned destinations. |
-| RNNs | [`layer/simple_rnn.go`](https://github.com/itsmontoya/neuralnetwork/blob/e0a5cbe2d7592cae921d17d83ca5e4ce6972f7f1/layer/simple_rnn.go): fixed-tanh, stateless recurrence, flattened sequence rows | Useful mathematical reference, not a general ONNX RNN/GRU/LSTM implementation. |
+| Activations | [`activation/`](https://github.com/GopherML/neuralnetwork/tree/e0a5cbe2d7592cae921d17d83ca5e4ce6972f7f1/activation): ReLU, sigmoid, tanh, exact GELU, other activations, destination APIs, row and segmented softmax | Reuse formulas. Row softmax does not cover arbitrary tensor axes. |
+| CNNs | [`layer/conv2d.go`](https://github.com/GopherML/neuralnetwork/blob/e0a5cbe2d7592cae921d17d83ca5e4ce6972f7f1/layer/conv2d.go), convolution/pooling configs, `MaxPool2D`, and `Flatten` | Existing flattened NCHW processing is useful, but convolution has symmetric padding and no groups/dilation; pooling has valid windows only. |
+| Normalization | [`layer/batch_normalization.go`](https://github.com/GopherML/neuralnetwork/blob/e0a5cbe2d7592cae921d17d83ca5e4ce6972f7f1/layer/batch_normalization.go) and [`layer/batch_normalization2d.go`](https://github.com/GopherML/neuralnetwork/blob/e0a5cbe2d7592cae921d17d83ca5e4ce6972f7f1/layer/batch_normalization2d.go) | Both feature normalization and spatial channel normalization already exist. Spatial normalization must not be listed as missing. |
+| Execution | [`model/sequential.go`](https://github.com/GopherML/neuralnetwork/blob/e0a5cbe2d7592cae921d17d83ca5e4ce6972f7f1/model/sequential.go) and [`model/inference_session.go`](https://github.com/GopherML/neuralnetwork/blob/e0a5cbe2d7592cae921d17d83ca5e4ce6972f7f1/model/inference_session.go) | Separate inference sessions already isolate mutable state and share parameters. A session is single-use-at-a-time; outputs are reused. This does not implement named ONNX dataflow graphs. |
+| Forward state | [`layer/dense.go`](https://github.com/GopherML/neuralnetwork/blob/e0a5cbe2d7592cae921d17d83ca5e4ce6972f7f1/layer/dense.go), CNN layers, and [`layer/layer.go`](https://github.com/GopherML/neuralnetwork/blob/e0a5cbe2d7592cae921d17d83ca5e4ce6972f7f1/layer/layer.go) | Layers expose backward behavior and retain caches. ONNX kernels need a forward-only entry point with caller-owned destinations. |
+| RNNs | [`layer/simple_rnn.go`](https://github.com/GopherML/neuralnetwork/blob/e0a5cbe2d7592cae921d17d83ca5e4ce6972f7f1/layer/simple_rnn.go): fixed-tanh, stateless recurrence, flattened sequence rows | Useful mathematical reference, not a general ONNX RNN/GRU/LSTM implementation. |
 | Persistence | `model/serialization.go` and `model/serialization_binary.go` implement library-specific formats | Preserve both. Neither format is ONNX protobuf. |
 
 ### Recommendation and ownership
@@ -487,7 +487,7 @@ cgo-disabled paths agree numerically; exercise Metal coherence only if this
 change touches that path. Publish improvements without setting an invented
 universal zero-allocation or speedup requirement.
 
-**Completion (2026-11-09):** [PR #115](https://github.com/itsmontoya/neuralnetwork/pull/115)
+**Completion (2026-11-09):** [PR #115](https://github.com/GopherML/neuralnetwork/pull/115)
 implements the measured internal CPU product bridge and one call-owned staging
 workspace with the copying Metal fallback and unchanged public ownership API.
 The exact source/pseudo-version and report are recorded in the current
@@ -515,24 +515,24 @@ current site may also display newer definitions that do not apply to the initial
 opset.
 
 [onnx-roadmap]: ROADMAP.md
-[backend-release]: https://github.com/itsmontoya/neuralnetwork/tree/v0.7.0
-[backend-commit]: https://github.com/itsmontoya/neuralnetwork/tree/6048452c57a0a293db4591cd2e2febd7d6b743a3
-[tensor-contract]: https://github.com/itsmontoya/neuralnetwork/blob/v0.7.0/docs/tensor-design.md
-[backend-fixtures]: https://github.com/itsmontoya/neuralnetwork/blob/v0.7.0/tensor/testdata/README.md
-[nn13-pr]: https://github.com/itsmontoya/neuralnetwork/pull/114
-[nn-01]: https://github.com/itsmontoya/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-01.md
-[nn-02]: https://github.com/itsmontoya/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-02.md
-[nn-03]: https://github.com/itsmontoya/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-03.md
-[nn-04]: https://github.com/itsmontoya/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-04.md
-[nn-05]: https://github.com/itsmontoya/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-05.md
-[nn-06]: https://github.com/itsmontoya/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-06.md
-[nn-07]: https://github.com/itsmontoya/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-07.md
-[nn-08]: https://github.com/itsmontoya/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-08.md
-[nn-09]: https://github.com/itsmontoya/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-09.md
-[nn-10]: https://github.com/itsmontoya/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-10.md
-[nn-11]: https://github.com/itsmontoya/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-11.md
-[nn-12]: https://github.com/itsmontoya/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-12.md
-[nn-13]: https://github.com/itsmontoya/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-13.md
+[backend-release]: https://github.com/GopherML/neuralnetwork/tree/v0.7.0
+[backend-commit]: https://github.com/GopherML/neuralnetwork/tree/6048452c57a0a293db4591cd2e2febd7d6b743a3
+[tensor-contract]: https://github.com/GopherML/neuralnetwork/blob/v0.7.0/docs/tensor-design.md
+[backend-fixtures]: https://github.com/GopherML/neuralnetwork/blob/v0.7.0/tensor/testdata/README.md
+[nn13-pr]: https://github.com/GopherML/neuralnetwork/pull/114
+[nn-01]: https://github.com/GopherML/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-01.md
+[nn-02]: https://github.com/GopherML/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-02.md
+[nn-03]: https://github.com/GopherML/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-03.md
+[nn-04]: https://github.com/GopherML/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-04.md
+[nn-05]: https://github.com/GopherML/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-05.md
+[nn-06]: https://github.com/GopherML/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-06.md
+[nn-07]: https://github.com/GopherML/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-07.md
+[nn-08]: https://github.com/GopherML/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-08.md
+[nn-09]: https://github.com/GopherML/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-09.md
+[nn-10]: https://github.com/GopherML/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-10.md
+[nn-11]: https://github.com/GopherML/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-11.md
+[nn-12]: https://github.com/GopherML/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-12.md
+[nn-13]: https://github.com/GopherML/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-13.md
 
 ### Normative RT-12 shape adapter decisions
 

@@ -9,9 +9,9 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
-	"github.com/itsmontoya/onnx/internal/onnxpb"
-	"github.com/itsmontoya/onnx/internal/operators"
+	"github.com/GopherML/neuralnetwork/tensor"
+	"github.com/GopherML/onnx/internal/onnxpb"
+	"github.com/GopherML/onnx/internal/operators"
 	"google.golang.org/protobuf/proto"
 )
 

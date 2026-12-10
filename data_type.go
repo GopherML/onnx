@@ -1,6 +1,6 @@
 package onnx
 
-import "github.com/itsmontoya/neuralnetwork/tensor"
+import "github.com/GopherML/neuralnetwork/tensor"
 
 // DataType identifies the concrete numeric storage of a Tensor.
 type DataType = tensor.DataType

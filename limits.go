@@ -3,9 +3,9 @@ package onnx
 import (
 	"fmt"
 
-	"github.com/itsmontoya/onnx/internal/decode"
-	"github.com/itsmontoya/onnx/internal/graph"
-	"github.com/itsmontoya/onnx/internal/operators"
+	"github.com/GopherML/onnx/internal/decode"
+	"github.com/GopherML/onnx/internal/graph"
+	"github.com/GopherML/onnx/internal/operators"
 )
 
 // Limits bounds logical payload and tensor reservations, excluding Go allocation

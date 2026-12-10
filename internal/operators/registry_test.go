@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/itsmontoya/onnx/internal/capability"
-	"github.com/itsmontoya/onnx/internal/graph"
-	"github.com/itsmontoya/onnx/internal/runtimeerror"
+	"github.com/GopherML/onnx/internal/capability"
+	"github.com/GopherML/onnx/internal/graph"
+	"github.com/GopherML/onnx/internal/runtimeerror"
 )
 
 func TestRegistryVersionSelection(t *testing.T) {

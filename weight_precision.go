@@ -1,6 +1,6 @@
 package onnx
 
-import "github.com/itsmontoya/neuralnetwork/gpu"
+import "github.com/GopherML/neuralnetwork/gpu"
 
 // WeightPrecision selects the device storage precision for eligible constant
 // float32 weights when executing on Metal. The zero value selects Float32.

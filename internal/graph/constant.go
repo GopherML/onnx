@@ -4,9 +4,9 @@ import (
 	"context"
 	"slices"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
-	"github.com/itsmontoya/onnx/internal/decode"
-	"github.com/itsmontoya/onnx/internal/onnxpb"
+	"github.com/GopherML/neuralnetwork/tensor"
+	"github.com/GopherML/onnx/internal/decode"
+	"github.com/GopherML/onnx/internal/onnxpb"
 )
 
 func newConstant(ctx context.Context, decoder *decode.TensorDecoder, wire *onnxpb.TensorProto) (out *Constant, err error) {

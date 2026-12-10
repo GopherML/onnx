@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/itsmontoya/onnx"
+	"github.com/GopherML/onnx"
 )
 
 func main() {

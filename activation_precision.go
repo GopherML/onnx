@@ -1,6 +1,6 @@
 package onnx
 
-import "github.com/itsmontoya/neuralnetwork/gpu"
+import "github.com/GopherML/neuralnetwork/gpu"
 
 // ActivationPrecision selects the device activation residency precision for
 // eligible CNN operators when executing on Metal. The zero value selects Float32.

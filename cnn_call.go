@@ -4,8 +4,8 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
-	"github.com/itsmontoya/onnx/internal/operators"
+	"github.com/GopherML/neuralnetwork/tensor"
+	"github.com/GopherML/onnx/internal/operators"
 )
 
 func newCNNCall(step operators.Step, inputs []*tensor.Tensor, limits Limits) (out *cnnCall, err error) {

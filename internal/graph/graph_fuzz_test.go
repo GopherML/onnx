@@ -5,7 +5,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/itsmontoya/onnx/internal/decode"
+	"github.com/GopherML/onnx/internal/decode"
 	"google.golang.org/protobuf/proto"
 )
 

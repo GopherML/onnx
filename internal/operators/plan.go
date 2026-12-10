@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/itsmontoya/onnx/internal/graph"
+	"github.com/GopherML/onnx/internal/graph"
 )
 
 // Compile resolves every graph node in order and returns an immutable plan.

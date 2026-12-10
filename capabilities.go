@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/itsmontoya/onnx/internal/graph"
-	"github.com/itsmontoya/onnx/internal/operators"
+	"github.com/GopherML/onnx/internal/graph"
+	"github.com/GopherML/onnx/internal/operators"
 )
 
 //go:embed capabilities.json

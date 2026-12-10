@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/itsmontoya/neuralnetwork/gpu"
-	"github.com/itsmontoya/onnx/internal/graph"
-	"github.com/itsmontoya/onnx/internal/operators"
+	"github.com/GopherML/neuralnetwork/gpu"
+	"github.com/GopherML/onnx/internal/graph"
+	"github.com/GopherML/onnx/internal/operators"
 )
 
 func newMetalPlan(

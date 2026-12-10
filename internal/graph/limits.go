@@ -3,7 +3,7 @@ package graph
 import (
 	"fmt"
 
-	"github.com/itsmontoya/onnx/internal/decode"
+	"github.com/GopherML/onnx/internal/decode"
 )
 
 // Limits bounds structural records, strings and dense tensor conversion for one build.

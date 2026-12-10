@@ -10,7 +10,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/itsmontoya/onnx"
+	"github.com/GopherML/onnx"
 )
 
 func main() {

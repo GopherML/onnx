@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/itsmontoya/onnx/internal/decode"
-	"github.com/itsmontoya/onnx/internal/onnxpb"
+	"github.com/GopherML/onnx/internal/decode"
+	"github.com/GopherML/onnx/internal/onnxpb"
 )
 
 func newBuilder(ctx context.Context, model *onnxpb.ModelProto, encodedBytes int64, limits Limits, destination *Graph, resolver decode.ExternalDataResolver) (out *builder, err error) {

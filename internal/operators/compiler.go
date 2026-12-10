@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
-	"github.com/itsmontoya/onnx/internal/capability"
-	"github.com/itsmontoya/onnx/internal/graph"
-	"github.com/itsmontoya/onnx/internal/profile"
-	"github.com/itsmontoya/onnx/internal/runtimeerror"
+	"github.com/GopherML/neuralnetwork/tensor"
+	"github.com/GopherML/onnx/internal/capability"
+	"github.com/GopherML/onnx/internal/graph"
+	"github.com/GopherML/onnx/internal/profile"
+	"github.com/GopherML/onnx/internal/runtimeerror"
 )
 
 func newCompiler(ctx context.Context, source *graph.Graph, registry *Registry, limits Limits, destination *Plan) (out *compiler, err error) {

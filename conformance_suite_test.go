@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/itsmontoya/onnx/internal/profile"
+	"github.com/GopherML/onnx/internal/profile"
 )
 
 func readConformanceSuite() (out *conformanceSuite, err error) {

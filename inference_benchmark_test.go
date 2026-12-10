@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/itsmontoya/onnx/internal/decode"
+	"github.com/GopherML/onnx/internal/decode"
 )
 
 // BenchmarkInference separates wire parsing, loading and execution on the fixed

@@ -3,8 +3,8 @@ package graph
 import (
 	"context"
 
-	"github.com/itsmontoya/onnx/internal/decode"
-	"github.com/itsmontoya/onnx/internal/onnxpb"
+	"github.com/GopherML/onnx/internal/decode"
+	"github.com/GopherML/onnx/internal/onnxpb"
 )
 
 // Build validates a complete decoded model and snapshots the whole named graph.

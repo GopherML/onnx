@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
-	"github.com/itsmontoya/onnx/internal/graph"
+	"github.com/GopherML/neuralnetwork/tensor"
+	"github.com/GopherML/onnx/internal/graph"
 )
 
 // CNNConfig retains schema defaults and fixed-size spatial attributes. Automatic

@@ -7,10 +7,10 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/itsmontoya/onnx/internal/decode"
-	"github.com/itsmontoya/onnx/internal/graph"
-	"github.com/itsmontoya/onnx/internal/onnxpb"
-	"github.com/itsmontoya/onnx/internal/operators"
+	"github.com/GopherML/onnx/internal/decode"
+	"github.com/GopherML/onnx/internal/graph"
+	"github.com/GopherML/onnx/internal/onnxpb"
+	"github.com/GopherML/onnx/internal/operators"
 	"google.golang.org/protobuf/proto"
 )
 

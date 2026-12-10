@@ -1,9 +1,9 @@
-module github.com/itsmontoya/onnx
+module github.com/GopherML/onnx
 
 go 1.27.3
 
 require (
-	github.com/itsmontoya/neuralnetwork v0.20.0
+	github.com/GopherML/neuralnetwork v0.21.0
 	google.golang.org/protobuf v1.36.12
 )
 

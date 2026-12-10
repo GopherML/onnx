@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
-	"github.com/itsmontoya/onnx/internal/graph"
+	"github.com/GopherML/neuralnetwork/tensor"
+	"github.com/GopherML/onnx/internal/graph"
 )
 
 // IsShapeOperator identifies the implemented shape and indexing handlers.
