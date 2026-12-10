@@ -1,0 +1,357 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/GopherML/onnx/internal/onnxpb"
+	"google.golang.org/protobuf/proto"
+)
+
+func Test_Analyzer_TestdataFixtures(t *testing.T) {
+	type testcase struct {
+		name         string
+		modelPath    string
+		wantAccepted bool
+		wantLoadOK   bool
+		wantOps      int
+		wantBlockers int
+		wantContains []string
+	}
+
+	tests := []testcase{
+		{
+			name:         "profile identity",
+			modelPath:    filepath.Join("..", "..", "testdata", "profile", "identity.onnx"),
+			wantAccepted: true,
+			wantLoadOK:   true,
+			wantOps:      1,
+			wantBlockers: 0,
+			wantContains: []string{
+				`(""", Identity)`,
+				`class=SUPPORTED`,
+				`default_limits: SUCCESS`,
+			},
+		},
+		{
+			name:         "m1 mlp with initializers",
+			modelPath:    filepath.Join("..", "..", "testdata", "m1", "mlp_initializers.onnx"),
+			wantAccepted: true,
+			wantLoadOK:   true,
+			wantOps:      3,
+			wantBlockers: 0,
+			wantContains: []string{
+				`("", Gemm) nodes=1 class=SUPPORTED`,
+				`("", Relu) nodes=1 class=SUPPORTED`,
+				`("", Softmax) nodes=1 class=SUPPORTED`,
+				`default_limits: SUCCESS`,
+			},
+		},
+	}
+
+	// Fix quoted string check in first case to match exact Render output.
+	tests[0].wantContains[0] = `("", Identity)`
+
+	var (
+		analyzer *Analyzer
+		err      error
+	)
+
+	if analyzer, err = NewAnalyzer(); err != nil {
+		t.Fatalf("NewAnalyzer() error = %v", err)
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var report *Report
+			if report, err = analyzer.AnalyzeFile(context.Background(), tt.modelPath, ""); err != nil {
+				t.Fatalf("AnalyzeFile(%q) error = %v", tt.modelPath, err)
+			}
+
+			if report.ProfileAccepted != tt.wantAccepted {
+				t.Fatalf("ProfileAccepted = %t, want %t", report.ProfileAccepted, tt.wantAccepted)
+			}
+
+			if report.LoadSucceeded != tt.wantLoadOK {
+				t.Fatalf("LoadSucceeded = %t, want %t (err=%q)", report.LoadSucceeded, tt.wantLoadOK, report.DefaultLoadError)
+			}
+
+			if len(report.Operators) != tt.wantOps {
+				t.Fatalf("len(Operators) = %d, want %d", len(report.Operators), tt.wantOps)
+			}
+
+			if len(report.BlockingGaps) != tt.wantBlockers {
+				t.Fatalf("len(BlockingGaps) = %d, want %d: %+v", len(report.BlockingGaps), tt.wantBlockers, report.BlockingGaps)
+			}
+
+			var buf bytes.Buffer
+			if err = report.Render(&buf); err != nil {
+				t.Fatalf("Render() error = %v", err)
+			}
+
+			rendered := buf.String()
+			for _, sub := range tt.wantContains {
+				if !strings.Contains(rendered, sub) {
+					t.Fatalf("rendered report missing %q:\n%s", sub, rendered)
+				}
+			}
+		})
+	}
+}
+
+func Test_Analyzer_GapClassifications(t *testing.T) {
+	type testcase struct {
+		name               string
+		model              *onnxpb.ModelProto
+		wantClassByOp      map[string]string
+		wantNonLeadingAxis []int
+		wantLoadErrorSub   string
+	}
+
+	tests := []testcase{
+		{
+			name: "unsupported op and opset and non-leading dynamic dim",
+			model: &onnxpb.ModelProto{
+				IrVersion: proto.Int64(7),
+				OpsetImport: []*onnxpb.OperatorSetIdProto{
+					{Domain: proto.String(""), Version: proto.Int64(14)},
+				},
+				Graph: &onnxpb.GraphProto{
+					Name: proto.String("gap_probe"),
+					Input: []*onnxpb.ValueInfoProto{
+						tensorValueInfo("ids", onnxpb.TensorProto_INT64, []string{"batch", "seq"}),
+					},
+					Output: []*onnxpb.ValueInfoProto{
+						tensorValueInfo("out", onnxpb.TensorProto_BOOL, []string{"batch", "seq"}),
+					},
+					Node: []*onnxpb.NodeProto{
+						{
+							OpType: proto.String("Equal"),
+							Input:  []string{"ids", "ids"},
+							Output: []string{"out"},
+						},
+						{
+							OpType: proto.String("Identity"),
+							Input:  []string{"ids"},
+							Output: []string{"ids_copy"},
+						},
+					},
+				},
+			},
+			wantClassByOp: map[string]string{
+				"Equal":    ClassUnsupportedOp,
+				"Identity": ClassUnsupportedOpset,
+			},
+			wantNonLeadingAxis: []int{1},
+			wantLoadErrorSub:   "ir_version 7",
+		},
+		{
+			name: "unsupported attr and unsupported dtype at valid profile",
+			model: &onnxpb.ModelProto{
+				IrVersion: proto.Int64(8),
+				OpsetImport: []*onnxpb.OperatorSetIdProto{
+					{Domain: proto.String(""), Version: proto.Int64(13)},
+				},
+				Graph: &onnxpb.GraphProto{
+					Name: proto.String("attr_dtype_probe"),
+					Input: []*onnxpb.ValueInfoProto{
+						tensorValueInfoFixed("x_i64", onnxpb.TensorProto_INT64, []int64{1, 4}),
+					},
+					Output: []*onnxpb.ValueInfoProto{
+						tensorValueInfoFixed("z", onnxpb.TensorProto_INT64, []int64{1, 4}),
+					},
+					Node: []*onnxpb.NodeProto{
+						{
+							OpType: proto.String("Add"),
+							Input:  []string{"x_i64", "x_i64"},
+							Output: []string{"sum_i64"},
+						},
+						{
+							OpType: proto.String("Reshape"),
+							Input:  []string{"sum_i64", "shape_const"},
+							Output: []string{"z"},
+							Attribute: []*onnxpb.AttributeProto{
+								{
+									Name: proto.String("allowzero"),
+									Type: onnxpb.AttributeProto_INT.Enum(),
+									I:    proto.Int64(1),
+								},
+							},
+						},
+					},
+					Initializer: []*onnxpb.TensorProto{
+						{
+							Name:      proto.String("shape_const"),
+							DataType:  proto.Int32(int32(onnxpb.TensorProto_INT64)),
+							Dims:      []int64{2},
+							Int64Data: []int64{1, 4},
+						},
+					},
+				},
+			},
+			wantClassByOp: map[string]string{
+				"Add":     ClassUnsupportedDType,
+				"Reshape": ClassUnsupportedAttr,
+			},
+			wantLoadErrorSub: "unsupported",
+		},
+	}
+
+	var (
+		analyzer *Analyzer
+		err      error
+	)
+
+	if analyzer, err = NewAnalyzer(); err != nil {
+		t.Fatalf("NewAnalyzer() error = %v", err)
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw, marshalErr := proto.Marshal(tt.model)
+			if marshalErr != nil {
+				t.Fatalf("proto.Marshal() error = %v", marshalErr)
+			}
+
+			modelPath := filepath.Join(t.TempDir(), "model.onnx")
+			if err = os.WriteFile(modelPath, raw, 0o600); err != nil {
+				t.Fatalf("WriteFile() error = %v", err)
+			}
+
+			var report *Report
+			if report, err = analyzer.AnalyzeFile(context.Background(), modelPath, ""); err != nil {
+				t.Fatalf("AnalyzeFile() error = %v", err)
+			}
+
+			if len(tt.wantNonLeadingAxis) > 0 {
+				if len(report.Inputs) == 0 || len(report.Inputs[0].NonLeadingDynamicAxes) != len(tt.wantNonLeadingAxis) {
+					t.Fatalf("NonLeadingDynamicAxes = %+v, want %v", report.Inputs, tt.wantNonLeadingAxis)
+				}
+			}
+
+			gotByOp := make(map[string]string, len(report.Operators))
+			for _, op := range report.Operators {
+				gotByOp[op.OpType] = op.Classification
+			}
+
+			for op, wantClass := range tt.wantClassByOp {
+				if gotByOp[op] != wantClass {
+					t.Fatalf("op %q classification = %q, want %q (ops=%+v)", op, gotByOp[op], wantClass, report.Operators)
+				}
+			}
+
+			if !strings.Contains(report.DefaultLoadError, tt.wantLoadErrorSub) {
+				t.Fatalf("DefaultLoadError = %q, want substring %q", report.DefaultLoadError, tt.wantLoadErrorSub)
+			}
+		})
+	}
+}
+
+func Test_Run_GoldenParity(t *testing.T) {
+	golden := GoldenSuite{
+		Model: "identity.onnx",
+		Case:  "batch2",
+		Inputs: []GoldenTensor{
+			{
+				Name:        "x",
+				DType:       "float32",
+				Shape:       []int64{2, 2},
+				Float32Data: []float32{1.25, -2.5, 3.0, 0.5},
+			},
+		},
+		Outputs: []GoldenTensor{
+			{
+				Name:        "y",
+				DType:       "float32",
+				Shape:       []int64{2, 2},
+				Float32Data: []float32{1.25, -2.5, 3.0, 0.5},
+			},
+		},
+	}
+
+	raw, err := json.Marshal(golden)
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+
+	goldenPath := filepath.Join(t.TempDir(), "golden.json")
+	if err = os.WriteFile(goldenPath, raw, 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+
+	modelPath := filepath.Join("..", "..", "testdata", "profile", "identity.onnx")
+	var (
+		stdout bytes.Buffer
+		stderr bytes.Buffer
+	)
+
+	if err = run([]string{"-model", modelPath, "-golden", goldenPath}, &stdout, &stderr); err != nil {
+		t.Fatalf("run() error = %v (stderr=%s)", err, stderr.String())
+	}
+
+	output := stdout.String()
+	for _, want := range []string{"matched: true", "max_abs=0", "default_limits: SUCCESS"} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("CLI output missing %q:\n%s", want, output)
+		}
+	}
+}
+
+func Test_Run_MissingModelFlag(t *testing.T) {
+	var (
+		stdout bytes.Buffer
+		stderr bytes.Buffer
+	)
+
+	err := run(nil, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "-model") {
+		t.Fatalf("run(nil) error = %v, want -model error", err)
+	}
+}
+
+func tensorValueInfo(name string, elemType onnxpb.TensorProto_DataType, dims []string) (out *onnxpb.ValueInfoProto) {
+	shapeDims := make([]*onnxpb.TensorShapeProto_Dimension, len(dims))
+	for i, d := range dims {
+		shapeDims[i] = &onnxpb.TensorShapeProto_Dimension{
+			Value: &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: d},
+		}
+	}
+
+	return &onnxpb.ValueInfoProto{
+		Name: proto.String(name),
+		Type: &onnxpb.TypeProto{
+			Value: &onnxpb.TypeProto_TensorType{
+				TensorType: &onnxpb.TypeProto_Tensor{
+					ElemType: proto.Int32(int32(elemType)),
+					Shape:    &onnxpb.TensorShapeProto{Dim: shapeDims},
+				},
+			},
+		},
+	}
+}
+
+func tensorValueInfoFixed(name string, elemType onnxpb.TensorProto_DataType, dims []int64) (out *onnxpb.ValueInfoProto) {
+	shapeDims := make([]*onnxpb.TensorShapeProto_Dimension, len(dims))
+	for i, d := range dims {
+		shapeDims[i] = &onnxpb.TensorShapeProto_Dimension{
+			Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: d},
+		}
+	}
+
+	return &onnxpb.ValueInfoProto{
+		Name: proto.String(name),
+		Type: &onnxpb.TypeProto{
+			Value: &onnxpb.TypeProto_TensorType{
+				TensorType: &onnxpb.TypeProto_Tensor{
+					ElemType: proto.Int32(int32(elemType)),
+					Shape:    &onnxpb.TensorShapeProto{Dim: shapeDims},
+				},
+			},
+		},
+	}
+}
