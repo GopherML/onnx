@@ -2487,3 +2487,179 @@ func TestGraphOptimizerPadConvSafety(t *testing.T) {
 		},
 	)
 }
+
+func TestGraphOptimizerPartialShapeFolding(t *testing.T) {
+	makeSym4D := func(name string, sym0, sym2 string, dim1, dim3 int64) *onnxpb.ValueInfoProto {
+		return &onnxpb.ValueInfoProto{
+			Name: proto.String(name),
+			Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{
+				ElemType: proto.Int32(1),
+				Shape: &onnxpb.TensorShapeProto{Dim: []*onnxpb.TensorShapeProto_Dimension{
+					{Value: &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: sym0}},
+					{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: dim1}},
+					{Value: &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: sym2}},
+					{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: dim3}},
+				}},
+			}}},
+		}
+	}
+
+	makeDynInt64Out := func(name string, dims []*onnxpb.TensorShapeProto_Dimension) *onnxpb.ValueInfoProto {
+		return &onnxpb.ValueInfoProto{
+			Name: proto.String(name),
+			Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{
+				ElemType: proto.Int32(int32(onnxpb.TensorProto_INT64)),
+				Shape:    &onnxpb.TensorShapeProto{Dim: dims},
+			}}},
+		}
+	}
+
+	t.Run("gather_fixed_axes_fold_symbolic_stays_dynamic", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name:  proto.String("partial_shape_gather"),
+				Input: []*onnxpb.ValueInfoProto{makeSym4D("x", "B", "S", 12, 32)},
+				Output: []*onnxpb.ValueInfoProto{
+					makeDynInt64Out("g_fixed_scalar", nil),
+					makeDynInt64Out("g_fixed_neg1d", []*onnxpb.TensorShapeProto_Dimension{{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 1}}}),
+					makeDynInt64Out("g_sym", nil),
+				},
+				Initializer: []*onnxpb.TensorProto{
+					makeInt64Initializer("idx1", nil, []int64{1}),
+					makeInt64Initializer("idx_neg1", []int64{1}, []int64{-1}),
+					makeInt64Initializer("idx0", nil, []int64{0}),
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("shape"), OpType: proto.String("Shape"), Input: []string{"x"}, Output: []string{"s"}},
+					{Name: proto.String("gather_1"), OpType: proto.String("Gather"), Input: []string{"s", "idx1"}, Output: []string{"g_fixed_scalar"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(0)}}},
+					{Name: proto.String("gather_neg1"), OpType: proto.String("Gather"), Input: []string{"s", "idx_neg1"}, Output: []string{"g_fixed_neg1d"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(0)}}},
+					{Name: proto.String("gather_0"), OpType: proto.String("Gather"), Input: []string{"s", "idx0"}, Output: []string{"g_sym"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(0)}}},
+				},
+			},
+		}
+
+		model := loadedModel(t, modelBytes(t, wire), Options{})
+		var gatherCount, constCount int
+		for _, step := range model.plan.steps {
+			switch step.Operator {
+			case "Gather":
+				gatherCount++
+			case "Constant":
+				constCount++
+			}
+		}
+
+		if gatherCount != 1 || constCount != 2 {
+			t.Fatalf("expected 1 unfolded Gather (symbolic) and 2 folded Constants, got gather=%d const=%d", gatherCount, constCount)
+		}
+
+		x := floatTensor(t, []int64{2, 12, 5, 32}, make([]float32, 2*12*5*32))
+		outs, err := modelSession(t, model).Run(context.Background(), map[string]*Tensor{"x": x}, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		g1, _ := outs[0].Tensor.Int64Values()
+		gNeg1, _ := outs[1].Tensor.Int64Values()
+		g0, _ := outs[2].Tensor.Int64Values()
+		if !slices.Equal(g1, []int64{12}) || !slices.Equal(gNeg1, []int64{32}) || !slices.Equal(g0, []int64{2}) {
+			t.Fatalf("unexpected outputs: g1=%v gNeg1=%v g0=%v", g1, gNeg1, g0)
+		}
+	})
+
+	t.Run("shape15_start_end_partial_and_slice", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name:  proto.String("partial_shape15_slice"),
+				Input: []*onnxpb.ValueInfoProto{makeSym4D("x", "B", "S", 12, 32)},
+				Output: []*onnxpb.ValueInfoProto{
+					makeDynInt64Out("s_tail_fixed", []*onnxpb.TensorShapeProto_Dimension{{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 1}}}),
+					makeDynInt64Out("g_off0", nil),
+					makeDynInt64Out("g_off_sym", nil),
+					makeDynInt64Out("slice_sym", []*onnxpb.TensorShapeProto_Dimension{{Value: &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "k"}}}),
+				},
+				Initializer: []*onnxpb.TensorProto{
+					makeInt64Initializer("idx0", nil, []int64{0}),
+					makeInt64Initializer("idx1", nil, []int64{1}),
+					makeInt64Initializer("s3", []int64{1}, []int64{3}),
+					makeInt64Initializer("e4", []int64{1}, []int64{4}),
+					makeInt64Initializer("s0", []int64{1}, []int64{0}),
+					makeInt64Initializer("e2", []int64{1}, []int64{2}),
+				},
+				Node: []*onnxpb.NodeProto{
+					{
+						Name: proto.String("shape_tail"), OpType: proto.String("Shape"), Input: []string{"x"}, Output: []string{"s_tail_fixed"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("start"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(3)},
+							{Name: proto.String("end"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(4)},
+						},
+					},
+					{
+						Name: proto.String("shape_mid"), OpType: proto.String("Shape"), Input: []string{"x"}, Output: []string{"s_mid"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("start"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)},
+							{Name: proto.String("end"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(4)},
+						},
+					},
+					{Name: proto.String("gather_off0"), OpType: proto.String("Gather"), Input: []string{"s_mid", "idx0"}, Output: []string{"g_off0"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(0)}}},
+					{Name: proto.String("gather_off1"), OpType: proto.String("Gather"), Input: []string{"s_mid", "idx1"}, Output: []string{"g_off_sym"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(0)}}},
+					{Name: proto.String("shape_full"), OpType: proto.String("Shape"), Input: []string{"x"}, Output: []string{"s_full"}},
+					{Name: proto.String("slice_fixed"), OpType: proto.String("Slice"), Input: []string{"s_full", "s3", "e4"}, Output: []string{"s_slice_fixed"}},
+					{Name: proto.String("slice_sym_node"), OpType: proto.String("Slice"), Input: []string{"s_full", "s0", "e2"}, Output: []string{"slice_sym"}},
+				},
+			},
+		}
+
+		// Also verify s_slice_fixed is dead-pruned or folded if made an output; let's attach it to output by adding it.
+		wire.Graph.Output = append(wire.Graph.Output, makeDynInt64Out("s_slice_fixed", []*onnxpb.TensorShapeProto_Dimension{{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 1}}}))
+
+		model := loadedModel(t, modelBytes(t, wire), Options{})
+		var gatherCount, sliceCount, constCount int
+		for _, step := range model.plan.steps {
+			switch step.Operator {
+			case "Gather":
+				gatherCount++
+			case "Slice":
+				sliceCount++
+			case "Constant":
+				constCount++
+			}
+		}
+
+		if gatherCount != 1 || sliceCount != 1 || constCount != 3 {
+			t.Fatalf("expected 1 symbolic Gather, 1 symbolic Slice, and 3 folded Constants, got gather=%d slice=%d const=%d", gatherCount, sliceCount, constCount)
+		}
+
+		x := floatTensor(t, []int64{3, 12, 7, 32}, make([]float32, 3*12*7*32))
+		outs, err := modelSession(t, model).Run(context.Background(), map[string]*Tensor{"x": x}, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		v0, _ := outs[0].Tensor.Int64Values()
+		v1, _ := outs[1].Tensor.Int64Values()
+		v2, _ := outs[2].Tensor.Int64Values()
+		v3, _ := outs[3].Tensor.Int64Values()
+		v4, _ := outs[4].Tensor.Int64Values()
+		if !slices.Equal(v0, []int64{32}) || !slices.Equal(v1, []int64{12}) || !slices.Equal(v2, []int64{7}) || !slices.Equal(v3, []int64{3, 12}) || !slices.Equal(v4, []int64{32}) {
+			t.Fatalf("unexpected outputs: %v %v %v %v %v", v0, v1, v2, v3, v4)
+		}
+	})
+
+	t.Run("minilm_attention_scaling_chain_folds_completely", func(t *testing.T) {
+		wire, _ := buildSyntheticMiniLM()
+		model := loadedModel(t, modelBytes(t, wire), Options{})
+		for _, step := range model.plan.steps {
+			if step.Operator == "Sqrt" || step.Operator == "Slice" {
+				// Note: embeddings/Slice_output_0 slices pos_table by dynamic seq_len, so only Sqrt must be completely eliminated!
+				if step.Operator == "Sqrt" {
+					t.Fatalf("expected all attention-scaling Sqrt steps to fold at load time, found %s (%s)", step.Operator, step.Name)
+				}
+			}
+		}
+	})
+}

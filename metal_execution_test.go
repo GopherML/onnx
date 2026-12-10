@@ -4630,9 +4630,9 @@ func TestMetalONNX16HybridInterop(t *testing.T) {
 
 			stats, statsErr := gpuSess.GPUStats()
 			// DeviceOps: mm_in, h_shift, expand_bias, add_cast, add_bias, mm_out, act = 7.
-			// HostFallbackOps: h_shape, cast_i64, cast_f32, pad_reflect, pad_crop = 5.
+			// HostFallbackOps: cast_i64, cast_f32, pad_reflect, pad_crop = 4 (h_shape reads GPU metadata directly).
 			// ScopeSubmits: mm_in..expand_bias (1) -> host fallback -> add_cast..act (2).
-			if statsErr != nil || stats.DeviceOps != 7 || stats.HostFallbackOps != 5 || stats.ScopeSubmits != 2 {
+			if statsErr != nil || stats.DeviceOps != 7 || stats.HostFallbackOps != 4 || stats.ScopeSubmits != 2 {
 				t.Fatalf("unexpected Metal ONNX-16 hybrid stats (%s): %+v err=%v", prec.name, stats, statsErr)
 			}
 		})
@@ -6374,4 +6374,417 @@ func TestMetalBoolAndInt64Fallback(t *testing.T) {
 	if err != nil || stats.DeviceOps == 0 || stats.HostFallbackOps == 0 {
 		t.Fatalf("unexpected Metal stats for hybrid graph: %+v err=%v", stats, err)
 	}
+}
+
+func TestMetalShapeMetadataZeroDownload(t *testing.T) {
+	requireMetal(t)
+
+	t.Run("shape_on_gpu_activation_and_downstream_relu", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("metal_shape_zero_download"),
+				Input: []*onnxpb.ValueInfoProto{
+					symbolicValueInfo("x", onnxpb.TensorProto_FLOAT, []string{"b", "s", ""}, []int64{0, 0, 4}),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					symbolicValueInfo("y", onnxpb.TensorProto_FLOAT, []string{"b", "s", ""}, []int64{0, 0, 4}),
+					makeONNX12ValueInfo("s", 7, []int64{3}, true),
+				},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("w", []int64{4, 4}, deterministicFloats(16, 9101)),
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"x", "w"}, Output: []string{"h"}},
+					{Name: proto.String("sh"), OpType: proto.String("Shape"), Input: []string{"h"}, Output: []string{"s"}},
+					{Name: proto.String("act"), OpType: proto.String("Relu"), Input: []string{"h"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		cpuSess := modelSession(t, loadedModel(t, data, Options{}))
+		gpuSess := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+
+		inputs := map[string]*Tensor{
+			"x": floatTensor(t, []int64{2, 3, 4}, deterministicFloats(24, 9102)),
+		}
+
+		cpuOut, err := cpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOut[:1], gpuOut[:1], 1e-5, 1e-5)
+		gotShape, err := gpuOut[1].Tensor.Int64Values()
+		if err != nil || !slices.Equal(gotShape, []int64{2, 3, 4}) {
+			t.Fatalf("Shape output = %v err=%v, want [2 3 4]", gotShape, err)
+		}
+
+		stats, err := gpuSess.GPUStats()
+		if err != nil || stats.DeviceOps != 2 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 || stats.HostDownloads != 1 {
+			t.Fatalf("expected DeviceOps=2 HostFallbackOps=0 ScopeSubmits=1 HostDownloads=1, got %+v err=%v", stats, err)
+		}
+	})
+
+	t.Run("shape15_start_end_zero_downloads_when_only_shape_output", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("metal_shape15_only_output"),
+				Input: []*onnxpb.ValueInfoProto{
+					symbolicValueInfo("x", onnxpb.TensorProto_FLOAT, []string{"b", "s", ""}, []int64{0, 0, 4}),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					makeONNX12ValueInfo("s", 7, []int64{2}, true),
+				},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("w", []int64{4, 4}, deterministicFloats(16, 9103)),
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"x", "w"}, Output: []string{"h"}},
+					{
+						Name:   proto.String("sh"),
+						OpType: proto.String("Shape"),
+						Input:  []string{"h"},
+						Output: []string{"s"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("start"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)},
+							{Name: proto.String("end"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(3)},
+						},
+					},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		gpuSess := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+		inputs := map[string]*Tensor{
+			"x": floatTensor(t, []int64{2, 5, 4}, deterministicFloats(40, 9104)),
+		}
+
+		gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gotShape, err := gpuOut[0].Tensor.Int64Values()
+		if err != nil || !slices.Equal(gotShape, []int64{5, 4}) {
+			t.Fatalf("Shape-15 output = %v err=%v, want [5 4]", gotShape, err)
+		}
+
+		stats, err := gpuSess.GPUStats()
+		if err != nil || stats.DeviceOps != 1 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 || stats.HostDownloads != 0 {
+			t.Fatalf("expected DeviceOps=1 HostFallbackOps=0 ScopeSubmits=1 HostDownloads=0, got %+v err=%v", stats, err)
+		}
+	})
+}
+
+func TestMetalGatherMultiDimAndAxis(t *testing.T) {
+	requireMetal(t)
+
+	t.Run("axis0_2d_indices_embedding", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(14)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("metal_gather_2d_indices"),
+				Input: []*onnxpb.ValueInfoProto{
+					symbolicValueInfo("ids", onnxpb.TensorProto_INT64, []string{"b", "s"}, nil),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					symbolicValueInfo("y", onnxpb.TensorProto_FLOAT, []string{"b", "s", ""}, []int64{0, 0, 8}),
+				},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("table", []int64{16, 8}, deterministicFloats(16*8, 9201)),
+				},
+				Node: []*onnxpb.NodeProto{
+					gatherNode("table", "ids", "emb", 0),
+					{Name: proto.String("act"), OpType: proto.String("Relu"), Input: []string{"emb"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		cpuSess := modelSession(t, loadedModel(t, data, Options{}))
+		gpuSess := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+
+		inputs := map[string]*Tensor{
+			"ids": intTensor(t, []int64{2, 4}, []int64{0, 5, -1, -16, 3, 7, 15, 2}),
+		}
+
+		cpuOut, err := cpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-5)
+		stats, err := gpuSess.GPUStats()
+		if err != nil || stats.DeviceOps != 2 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 || stats.HostUploads != 0 {
+			t.Fatalf("expected DeviceOps=2 HostFallbackOps=0 ScopeSubmits=1 HostUploads=0, got %+v err=%v", stats, err)
+		}
+	})
+
+	t.Run("axis1_scalar_and_nd_indices", func(t *testing.T) {
+		type testcase struct {
+			name         string
+			axis         int64
+			indicesShape []int64
+			indicesVals  []int64
+			outShape     []int64
+		}
+
+		tests := []testcase{
+			{
+				name:         "axis1_scalar_cls",
+				axis:         1,
+				indicesShape: nil,
+				indicesVals:  []int64{0},
+				outShape:     []int64{2, 6},
+			},
+			{
+				name:         "axis1_neg_scalar",
+				axis:         1,
+				indicesShape: nil,
+				indicesVals:  []int64{-1},
+				outShape:     []int64{2, 6},
+			},
+			{
+				name:         "axis1_1d_indices",
+				axis:         1,
+				indicesShape: []int64{3},
+				indicesVals:  []int64{0, 4, -2},
+				outShape:     []int64{2, 3, 6},
+			},
+			{
+				name:         "axis_neg1_2d_indices",
+				axis:         -1,
+				indicesShape: []int64{2, 2},
+				indicesVals:  []int64{0, 2, -1, 3},
+				outShape:     []int64{2, 5, 2, 2},
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				wire := &onnxpb.ModelProto{
+					IrVersion:   proto.Int64(8),
+					OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(14)}},
+					Graph: &onnxpb.GraphProto{
+						Name: proto.String("metal_gather_axis_gt0"),
+						Input: []*onnxpb.ValueInfoProto{
+							makeONNX12ValueInfo("x", 1, []int64{2, 5, 6}, true),
+						},
+						Output: []*onnxpb.ValueInfoProto{
+							makeONNX12ValueInfo("y", 1, tc.outShape, true),
+						},
+						Initializer: []*onnxpb.TensorProto{
+							makeFloatInitializer("bias", []int64{1, 1, 6}, deterministicFloats(6, 9202)),
+							int64Init("idx", tc.indicesShape, tc.indicesVals),
+						},
+						Node: []*onnxpb.NodeProto{
+							{Name: proto.String("add"), OpType: proto.String("Add"), Input: []string{"x", "bias"}, Output: []string{"h"}},
+							gatherNode("h", "idx", "y", tc.axis),
+						},
+					},
+				}
+
+				data := modelBytes(t, wire)
+				cpuSess := modelSession(t, loadedModel(t, data, Options{}))
+				gpuSess := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+				inputs := map[string]*Tensor{
+					"x": floatTensor(t, []int64{2, 5, 6}, deterministicFloats(2*5*6, 9203)),
+				}
+
+				cpuOut, err := cpuSess.Run(context.Background(), inputs, RunOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-5)
+				stats, err := gpuSess.GPUStats()
+				if err != nil || stats.DeviceOps != 2 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
+					t.Fatalf("expected DeviceOps=2 HostFallbackOps=0 ScopeSubmits=1, got %+v err=%v", stats, err)
+				}
+			})
+		}
+	})
+
+	t.Run("axis1_out_of_bounds_error", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(14)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("metal_gather_oob"),
+				Input: []*onnxpb.ValueInfoProto{
+					makeONNX12ValueInfo("x", 1, []int64{2, 5, 6}, true),
+					makeONNX12ValueInfo("idx", 7, nil, true),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					makeONNX12ValueInfo("y", 1, []int64{2, 6}, true),
+				},
+				Node: []*onnxpb.NodeProto{
+					gatherNode("x", "idx", "y", 1),
+				},
+			},
+		}
+
+		gpuSess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+		_, err := gpuSess.Run(context.Background(), map[string]*Tensor{
+			"x":   floatTensor(t, []int64{2, 5, 6}, deterministicFloats(60, 9204)),
+			"idx": intTensor(t, nil, []int64{5}),
+		}, RunOptions{})
+		if !errors.Is(err, ErrInvalidModel) {
+			t.Fatalf("expected ErrInvalidModel for out-of-bounds Gather, got %v", err)
+		}
+	})
+}
+
+func TestMetalMaskCPUAffinity(t *testing.T) {
+	requireMetal(t)
+
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(14)}},
+		Graph: &onnxpb.GraphProto{
+			Name: proto.String("metal_mask_cpu_affinity"),
+			Input: []*onnxpb.ValueInfoProto{
+				makeONNX12ValueInfo("scores", 1, []int64{2, 4}, true),
+				makeONNX12ValueInfo("mask", 7, []int64{2, 4}, true),
+			},
+			Output: []*onnxpb.ValueInfoProto{
+				makeONNX12ValueInfo("y", 1, []int64{2, 4}, true),
+			},
+			Initializer: []*onnxpb.TensorProto{
+				makeFloatInitializer("one_f", nil, []float32{1.0}),
+				makeFloatInitializer("neg_f", nil, []float32{-10000.0}),
+			},
+			Node: []*onnxpb.NodeProto{
+				{Name: proto.String("scores_act"), OpType: proto.String("Relu"), Input: []string{"scores"}, Output: []string{"scores_pos"}},
+				{
+					Name:   proto.String("cast_f"),
+					OpType: proto.String("Cast"),
+					Input:  []string{"mask"},
+					Output: []string{"mask_f"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)},
+					},
+				},
+				{Name: proto.String("sub_mask"), OpType: proto.String("Sub"), Input: []string{"one_f", "mask_f"}, Output: []string{"inv_mask"}},
+				{
+					Name:   proto.String("cast_b"),
+					OpType: proto.String("Cast"),
+					Input:  []string{"inv_mask"},
+					Output: []string{"inv_bool"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(9)},
+					},
+				},
+				{Name: proto.String("where_mask"), OpType: proto.String("Where"), Input: []string{"inv_bool", "neg_f", "inv_mask"}, Output: []string{"mask_bias"}},
+				{Name: proto.String("add_scores"), OpType: proto.String("Add"), Input: []string{"scores_pos", "mask_bias"}, Output: []string{"y"}},
+			},
+		},
+	}
+
+	data := modelBytes(t, wire)
+	cpuSess := modelSession(t, loadedModel(t, data, Options{}))
+	gpuSess := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+
+	inputs := map[string]*Tensor{
+		"scores": floatTensor(t, []int64{2, 4}, deterministicFloats(8, 9301)),
+		"mask":   intTensor(t, []int64{2, 4}, []int64{1, 1, 0, 0, 1, 0, 1, 0}),
+	}
+
+	cpuOut, err := cpuSess.Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-5)
+	stats, err := gpuSess.GPUStats()
+	if err != nil || stats.DeviceOps != 2 || stats.ScopeSubmits != 1 || stats.HostDownloads != 1 || stats.HostUploads != 2 {
+		t.Fatalf("expected single-scope mask affinity (DeviceOps=2 ScopeSubmits=1 HostDownloads=1 HostUploads=2), got %+v err=%v", stats, err)
+	}
+}
+
+func TestMetalSyntheticMiniLMAndViTSingleScope(t *testing.T) {
+	requireMetal(t)
+
+	t.Run("synthetic_minilm_single_scope", func(t *testing.T) {
+		wire, _ := buildSyntheticMiniLM()
+		data := modelBytes(t, wire)
+		cpuSess := modelSession(t, loadedModel(t, data, Options{}))
+		gpuSess := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+
+		inputs := map[string]*Tensor{
+			"input_ids":      intTensor(t, []int64{2, 6}, []int64{2, 7, 11, 4, 0, 0, 3, 8, 12, 15, 6, 1}),
+			"attention_mask": intTensor(t, []int64{2, 6}, []int64{1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1}),
+			"token_type_ids": intTensor(t, []int64{2, 6}, []int64{0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1, 1}),
+		}
+
+		cpuOut, err := cpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-4, 1e-4)
+		stats, err := gpuSess.GPUStats()
+		if err != nil || stats.ScopeSubmits != 1 || stats.HostDownloads != 1 {
+			t.Fatalf("expected MiniLM single-scope residency (ScopeSubmits=1 HostDownloads=1), got %+v err=%v", stats, err)
+		}
+	})
+
+	t.Run("synthetic_vit_single_scope", func(t *testing.T) {
+		wire, _ := buildSyntheticViTOpset11()
+		data := modelBytes(t, wire)
+		cpuSess := modelSession(t, loadedModel(t, data, Options{}))
+		gpuSess := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+
+		inputs := map[string]*Tensor{
+			"pixel_values": floatTensor(t, []int64{2, 3, 8, 8}, deterministicFloats(2*3*8*8, 9401)),
+		}
+
+		cpuOut, err := cpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-4, 1e-4)
+		stats, err := gpuSess.GPUStats()
+		if err != nil || stats.ScopeSubmits != 1 || stats.HostDownloads != 1 || stats.HostUploads != 1 {
+			t.Fatalf("expected ViT single-scope residency (ScopeSubmits=1 HostDownloads=1 HostUploads=1), got %+v err=%v", stats, err)
+		}
+	})
 }

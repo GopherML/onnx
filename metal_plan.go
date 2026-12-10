@@ -84,6 +84,7 @@ type metalPlan struct {
 	fusedMatMulStep        map[int]int
 	scalarFloat32Constants map[int]float32
 	activationNeedsFloat32 []bool
+	allConsumersCPUOnly    []bool
 	stats                  GPUStats
 }
 
@@ -264,6 +265,7 @@ func (p *metalPlan) uploadConstants(
 		p.activationNeedsFloat32 = p.computeActivationFloat32Needs(values, steps, constants)
 	}
 
+	p.allConsumersCPUOnly = computeAllConsumersCPUOnly(values, steps, outputNames)
 	return nil
 }
 
@@ -721,10 +723,10 @@ func (p *metalPlan) classifyStepInputs(
 			}
 		}
 	case "Gather":
-		if step.Axis == 0 && step.Inputs[0] >= 0 {
+		if step.Inputs[0] >= 0 {
 			data := step.Inputs[0]
 			usedGeneral[data] = true
-			if constants[data] != nil && constants[data].Rank() == 2 {
+			if step.Axis == 0 && constants[data] != nil && constants[data].Rank() == 2 {
 				reducedEligible[data] = true
 			} else {
 				needsFloat32[data] = true
@@ -962,4 +964,76 @@ func sameDeclaredShape(values []operators.Value, aIdx, bIdx int) (same bool) {
 	}
 
 	return true
+}
+
+func computeAllConsumersCPUOnly(
+	values []operators.Value,
+	steps []operators.Step,
+	outputNames map[string]int,
+) (cpuOnly []bool) {
+	cpuOnly = make([]bool, len(values))
+	consumers := make([]int, len(values))
+	nonCPU := make([]bool, len(values))
+
+	for _, outIdx := range outputNames {
+		if outIdx >= 0 && outIdx < len(nonCPU) {
+			nonCPU[outIdx] = true
+		}
+	}
+
+	for _, step := range steps {
+		if step.Operator == "Constant" {
+			continue
+		}
+
+		for slot, inIdx := range step.Inputs {
+			if inIdx < 0 || inIdx >= len(values) {
+				continue
+			}
+
+			consumers[inIdx]++
+			if !isGuaranteedCPUOnlyConsumerSlot(step, slot, values) {
+				nonCPU[inIdx] = true
+			}
+		}
+	}
+
+	for idx := range cpuOnly {
+		cpuOnly[idx] = consumers[idx] > 0 && !nonCPU[idx]
+	}
+
+	return cpuOnly
+}
+
+func isGuaranteedCPUOnlyConsumerSlot(step operators.Step, slot int, values []operators.Value) (cpuOnly bool) {
+	switch step.Operator {
+	case "Identity":
+		return false
+	case "Cast":
+		return step.CastTo != Float32
+	case "Gather", "Slice", "Reshape", "Squeeze", "Unsqueeze", "Expand":
+		if slot != 0 {
+			return true
+		}
+
+		return values[step.Inputs[0]].Info.DataType != Float32
+	case "Add", "Sub", "Mul", "Div",
+		"MatMul", "Gemm",
+		"Relu", "Sigmoid", "Tanh", "Gelu", "Clip", "LeakyRelu",
+		"Softmax", "Transpose", "Flatten", "Conv",
+		"BatchNormalization", "MaxPool", "AveragePool", "GlobalAveragePool",
+		"Concat", "Split", "ReduceMean":
+		return values[step.Inputs[slot]].Info.DataType != Float32
+	case "LayerNormalization":
+		if len(step.Outputs) > 1 && (step.Outputs[1] >= 0 || (len(step.Outputs) > 2 && step.Outputs[2] >= 0)) {
+			return true
+		}
+
+		return values[step.Inputs[slot]].Info.DataType != Float32
+	case "Shape":
+		// Shape inspects metadata only when host-resident and never forces a GPU upload.
+		return true
+	default:
+		return true
+	}
 }
