@@ -610,3 +610,248 @@ func inferSplit(node graph.Node, step *Step, inputs []graph.ValueInfo, splitValu
 
 	return outputs, nil
 }
+
+type resizeControlInfo struct {
+	roiProvided      bool
+	roiNonEmptyKnown bool
+	roiLen           int64
+	scalesProvided   bool
+	scalesLenKnown   bool
+	scalesLen        int64
+	scalesKnown      bool
+	scalesVals       []float32
+	sizesProvided    bool
+	sizesLenKnown    bool
+	sizesLen         int64
+	sizesKnown       bool
+	sizesVals        []int64
+}
+
+func inferResize(node graph.Node, step *Step, inputs []graph.ValueInfo, ctrl resizeControlInfo, maxDim int64) (info graph.ValueInfo, err error) {
+	if err = parseResizeAttributes(node, step); err != nil {
+		return info, err
+	}
+
+	if ctrl.roiNonEmptyKnown && ctrl.roiLen > 0 {
+		return info, fmt.Errorf("%w: Resize non-empty roi is only valid with tf_crop_and_resize", graph.ErrInvalidModel)
+	}
+
+	scalesEmpty := !ctrl.scalesProvided || (ctrl.scalesLenKnown && ctrl.scalesLen == 0)
+	sizesEmpty := !ctrl.sizesProvided || (ctrl.sizesLenKnown && ctrl.sizesLen == 0)
+	scalesActive := ctrl.scalesProvided && ctrl.scalesLenKnown && ctrl.scalesLen > 0
+	sizesActive := ctrl.sizesProvided && ctrl.sizesLenKnown && ctrl.sizesLen > 0
+	if scalesEmpty && sizesEmpty {
+		return info, fmt.Errorf("%w: Resize requires exactly one non-empty scales or sizes input", graph.ErrInvalidModel)
+	}
+
+	if scalesActive && sizesActive {
+		return info, fmt.Errorf("%w: Resize forbids setting both non-empty scales and sizes", graph.ErrInvalidModel)
+	}
+
+	if ctrl.scalesKnown && len(ctrl.scalesVals) > 0 {
+		for index, s := range ctrl.scalesVals {
+			if math.IsNaN(float64(s)) || math.IsInf(float64(s), 0) || s <= 0 {
+				return info, fmt.Errorf("%w: Resize scale[%d]=%v must be finite and positive", graph.ErrInvalidModel, index, s)
+			}
+		}
+	}
+
+	if ctrl.sizesKnown && len(ctrl.sizesVals) > 0 {
+		for index, sz := range ctrl.sizesVals {
+			if sz < 0 {
+				return info, fmt.Errorf("%w: Resize size[%d]=%d must be nonnegative", graph.ErrInvalidModel, index, sz)
+			}
+
+			if sz > maxDim {
+				return info, fmt.Errorf("%w: Resize size[%d]=%d exceeds limit %d", graph.ErrLimit, index, sz, maxDim)
+			}
+		}
+	}
+
+	if step.AxesSet {
+		if scalesActive && ctrl.scalesLen != int64(len(step.Axes)) {
+			return info, fmt.Errorf("%w: Resize scales length %d differs from axes count %d", graph.ErrInvalidModel, ctrl.scalesLen, len(step.Axes))
+		}
+
+		if sizesActive && ctrl.sizesLen != int64(len(step.Axes)) {
+			return info, fmt.Errorf("%w: Resize sizes length %d differs from axes count %d", graph.ErrInvalidModel, ctrl.sizesLen, len(step.Axes))
+		}
+	}
+
+	info.DataType = tensor.Float32
+	if !inputs[0].ShapeKnown {
+		return info, nil
+	}
+
+	rank := len(inputs[0].Dimensions)
+	var normAxes []int
+	if normAxes, err = ResolveResizeAxes(rank, *step); err != nil {
+		return info, err
+	}
+
+	if scalesActive && ctrl.scalesLen != int64(len(normAxes)) {
+		return info, fmt.Errorf("%w: Resize scales length %d differs from target axis count %d", graph.ErrInvalidModel, ctrl.scalesLen, len(normAxes))
+	}
+
+	if sizesActive && ctrl.sizesLen != int64(len(normAxes)) {
+		return info, fmt.Errorf("%w: Resize sizes length %d differs from target axis count %d", graph.ErrInvalidModel, ctrl.sizesLen, len(normAxes))
+	}
+
+	info.ShapeKnown = true
+	info.Dimensions = make([]graph.Dimension, rank)
+	resized := make([]bool, rank)
+	for _, axis := range normAxes {
+		resized[axis] = true
+	}
+
+	for axis := range info.Dimensions {
+		if !resized[axis] {
+			info.Dimensions[axis] = inputs[0].Dimensions[axis]
+		}
+	}
+
+	if scalesActive && ctrl.scalesKnown && sizesEmpty {
+		for index, axis := range normAxes {
+			inDim := inputs[0].Dimensions[axis]
+			if inDim.Kind == graph.FixedDimension {
+				scaled := math.Floor(float64(inDim.Value) * float64(ctrl.scalesVals[index]))
+				if math.IsNaN(scaled) || scaled < 0 {
+					return info, fmt.Errorf("%w: Resize output dimension invalid", graph.ErrInvalidModel)
+				}
+
+				if math.IsInf(scaled, 0) || scaled > float64(maxDim) {
+					return info, fmt.Errorf("%w: Resize output dimension exceeds limit %d", graph.ErrLimit, maxDim)
+				}
+
+				info.Dimensions[axis] = fixed(int64(scaled))
+			} else if ctrl.scalesVals[index] == 1.0 {
+				info.Dimensions[axis] = inDim
+			}
+		}
+
+		return info, nil
+	}
+
+	if sizesActive && ctrl.sizesKnown && scalesEmpty {
+		if step.ResizeKeepAspectRatio == "stretch" {
+			for index, axis := range normAxes {
+				inDim := inputs[0].Dimensions[axis]
+				if inDim.Kind == graph.FixedDimension && inDim.Value == 0 && ctrl.sizesVals[index] > 0 {
+					return info, fmt.Errorf("%w: Resize cannot resize zero-length axis %d to %d", graph.ErrInvalidModel, axis, ctrl.sizesVals[index])
+				}
+
+				info.Dimensions[axis] = fixed(ctrl.sizesVals[index])
+			}
+
+			return info, nil
+		}
+
+		synthShape := make([]int64, rank)
+		for axis := range synthShape {
+			synthShape[axis] = 1
+		}
+
+		for _, axis := range normAxes {
+			inDim := inputs[0].Dimensions[axis]
+			if inDim.Kind != graph.FixedDimension {
+				return info, nil
+			}
+
+			synthShape[axis] = inDim.Value
+		}
+
+		var geo ResizeGeometry
+		if geo, err = ResolveResizeGeometry(synthShape, *step, nil, false, ctrl.sizesVals, true, maxDim); err != nil {
+			return info, err
+		}
+
+		for _, axis := range normAxes {
+			info.Dimensions[axis] = fixed(geo.OutputShape[axis])
+		}
+	}
+
+	return info, nil
+}
+
+func parseResizeAttributes(node graph.Node, step *Step) (err error) {
+	step.ResizeMode = "nearest"
+	step.ResizeCoordMode = "half_pixel"
+	step.ResizeNearestMode = "round_prefer_floor"
+	step.ResizeKeepAspectRatio = "stretch"
+	step.ResizeCubicCoeffA = -0.75
+	step.ResizeExtrapolationValue = 0.0
+
+	for _, attribute := range node.Attributes {
+		switch attribute.Name {
+		case "mode":
+			mode := string(attribute.String)
+			switch mode {
+			case "nearest", "linear":
+				step.ResizeMode = mode
+			case "cubic":
+				return fmt.Errorf("%w: Resize mode %q unsupported", graph.ErrUnsupported, mode)
+			default:
+				return fmt.Errorf("%w: invalid Resize mode %q", graph.ErrInvalidModel, mode)
+			}
+		case "coordinate_transformation_mode":
+			coordMode := string(attribute.String)
+			switch coordMode {
+			case "half_pixel", "asymmetric", "align_corners", "pytorch_half_pixel", "half_pixel_symmetric", "tf_half_pixel_for_nn":
+				step.ResizeCoordMode = coordMode
+			case "tf_crop_and_resize":
+				return fmt.Errorf("%w: Resize coordinate_transformation_mode %q unsupported", graph.ErrUnsupported, coordMode)
+			default:
+				return fmt.Errorf("%w: invalid Resize coordinate_transformation_mode %q", graph.ErrInvalidModel, coordMode)
+			}
+		case "nearest_mode":
+			nearestMode := string(attribute.String)
+			switch nearestMode {
+			case "round_prefer_floor", "round_prefer_ceil", "floor", "ceil":
+				step.ResizeNearestMode = nearestMode
+			default:
+				return fmt.Errorf("%w: invalid Resize nearest_mode %q", graph.ErrInvalidModel, nearestMode)
+			}
+		case "antialias":
+			if attribute.Int != 0 && attribute.Int != 1 {
+				return fmt.Errorf("%w: Resize antialias must be 0 or 1", graph.ErrInvalidModel)
+			}
+
+			if attribute.Int != 0 {
+				return fmt.Errorf("%w: Resize antialias=%d unsupported", graph.ErrUnsupported, attribute.Int)
+			}
+		case "exclude_outside":
+			if attribute.Int != 0 && attribute.Int != 1 {
+				return fmt.Errorf("%w: Resize exclude_outside must be 0 or 1", graph.ErrInvalidModel)
+			}
+
+			if attribute.Int != 0 {
+				return fmt.Errorf("%w: Resize exclude_outside=%d unsupported", graph.ErrUnsupported, attribute.Int)
+			}
+		case "axes":
+			if len(attribute.Ints) == 0 {
+				return fmt.Errorf("%w: Resize axes attribute must not be empty", graph.ErrInvalidModel)
+			}
+
+			if err = validateRawAxes(attribute.Ints); err != nil {
+				return err
+			}
+
+			step.Axes = slices.Clone(attribute.Ints)
+			step.AxesSet = true
+		case "keep_aspect_ratio_policy":
+			policy := string(attribute.String)
+			switch policy {
+			case "stretch", "not_larger", "not_smaller":
+				step.ResizeKeepAspectRatio = policy
+			default:
+				return fmt.Errorf("%w: invalid Resize keep_aspect_ratio_policy %q", graph.ErrInvalidModel, policy)
+			}
+		case "cubic_coeff_a":
+			step.ResizeCubicCoeffA = attribute.Float
+		case "extrapolation_value":
+			step.ResizeExtrapolationValue = attribute.Float
+		}
+	}
+
+	return nil
+}

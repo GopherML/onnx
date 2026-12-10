@@ -293,6 +293,8 @@ func (c *compiler) infer(node graph.Node, step *Step) (outputs []graph.ValueInfo
 			info, err = c.inferReduce(node, step, inputs)
 		case node.Operator == "Range":
 			info, err = c.inferRange(step, inputs)
+		case node.Operator == "Resize":
+			info, err = c.inferResize(node, step, inputs)
 		case IsCNNOperator(node.Operator):
 			info, err = inferCNN(node, step, inputs)
 		case IsShapeOperator(node.Operator):
@@ -814,6 +816,163 @@ func (c *compiler) inferRange(step *Step, inputs []graph.ValueInfo) (info graph.
 	return info, nil
 }
 
+func (c *compiler) inferResize(node graph.Node, step *Step, inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
+	for _, attribute := range node.Attributes {
+		if attribute.Name == "axes" {
+			if len(attribute.Ints) > c.limits.MaxRank {
+				return info, fmt.Errorf("%w: Resize axes length exceeds rank limit", graph.ErrLimit)
+			}
+
+			if err = c.reserve(int64(len(attribute.Ints)) * 8); err != nil {
+				return info, err
+			}
+		}
+	}
+
+	var ctrl resizeControlInfo
+	if len(step.Inputs) > 1 && step.Inputs[1] >= 0 {
+		ctrl.roiProvided = true
+		roiInfo := inputs[1]
+		if roiInfo.DataType != tensor.Invalid && roiInfo.DataType != tensor.Float32 {
+			return info, fmt.Errorf("%w: Resize roi input must be float32", graph.ErrInvalidModel)
+		}
+
+		if roiInfo.ShapeKnown {
+			if len(roiInfo.Dimensions) != 1 {
+				return info, fmt.Errorf("%w: Resize roi input must have rank 1", graph.ErrInvalidModel)
+			}
+
+			if roiInfo.Dimensions[0].Kind == graph.FixedDimension {
+				ctrl.roiNonEmptyKnown = true
+				ctrl.roiLen = roiInfo.Dimensions[0].Value
+			}
+		}
+
+		if constROI := c.constants[step.Inputs[1]]; constROI != nil {
+			if constROI.Rank() != 1 {
+				return info, fmt.Errorf("%w: Resize roi input must have rank 1", graph.ErrInvalidModel)
+			}
+
+			if constROI.DataType() != tensor.Float32 {
+				return info, fmt.Errorf("%w: Resize roi input must be float32", graph.ErrInvalidModel)
+			}
+
+			ctrl.roiNonEmptyKnown = true
+			ctrl.roiLen = constROI.Len()
+		}
+	}
+
+	if len(step.Inputs) > 2 && step.Inputs[2] >= 0 {
+		ctrl.scalesProvided = true
+		scalesInfo := inputs[2]
+		if scalesInfo.DataType != tensor.Invalid && scalesInfo.DataType != tensor.Float32 {
+			return info, fmt.Errorf("%w: Resize scales input must be float32", graph.ErrInvalidModel)
+		}
+
+		if scalesInfo.ShapeKnown {
+			if len(scalesInfo.Dimensions) != 1 {
+				return info, fmt.Errorf("%w: Resize scales input must have rank 1", graph.ErrInvalidModel)
+			}
+
+			if scalesInfo.Dimensions[0].Kind == graph.FixedDimension {
+				count := scalesInfo.Dimensions[0].Value
+				if count > int64(c.limits.MaxRank) {
+					return info, fmt.Errorf("%w: Resize scales length %d exceeds rank limit %d", graph.ErrLimit, count, c.limits.MaxRank)
+				}
+
+				if err = c.reserve(count * 8); err != nil {
+					return info, err
+				}
+
+				ctrl.scalesLenKnown = true
+				ctrl.scalesLen = count
+			}
+		}
+
+		if constScales := c.constants[step.Inputs[2]]; constScales != nil {
+			if constScales.Rank() != 1 {
+				return info, fmt.Errorf("%w: Resize scales input must have rank 1", graph.ErrInvalidModel)
+			}
+
+			if constScales.DataType() != tensor.Float32 {
+				return info, fmt.Errorf("%w: Resize scales input must be float32", graph.ErrInvalidModel)
+			}
+
+			if constScales.Len() > int64(c.limits.MaxRank) {
+				return info, fmt.Errorf("%w: Resize scales length %d exceeds rank limit %d", graph.ErrLimit, constScales.Len(), c.limits.MaxRank)
+			}
+
+			if err = c.reserve(constScales.ByteSize()); err != nil {
+				return info, err
+			}
+
+			if ctrl.scalesVals, err = constScales.Float32Values(); err != nil {
+				return info, err
+			}
+
+			ctrl.scalesLenKnown = true
+			ctrl.scalesLen = int64(len(ctrl.scalesVals))
+			ctrl.scalesKnown = true
+		}
+	}
+
+	if len(step.Inputs) > 3 && step.Inputs[3] >= 0 {
+		ctrl.sizesProvided = true
+		sizesInfo := inputs[3]
+		if sizesInfo.DataType != tensor.Invalid && sizesInfo.DataType != tensor.Int64 {
+			return info, fmt.Errorf("%w: Resize sizes input must be int64", graph.ErrInvalidModel)
+		}
+
+		if sizesInfo.ShapeKnown {
+			if len(sizesInfo.Dimensions) != 1 {
+				return info, fmt.Errorf("%w: Resize sizes input must have rank 1", graph.ErrInvalidModel)
+			}
+
+			if sizesInfo.Dimensions[0].Kind == graph.FixedDimension {
+				count := sizesInfo.Dimensions[0].Value
+				if count > int64(c.limits.MaxRank) {
+					return info, fmt.Errorf("%w: Resize sizes length %d exceeds rank limit %d", graph.ErrLimit, count, c.limits.MaxRank)
+				}
+
+				if err = c.reserve(count * 8); err != nil {
+					return info, err
+				}
+
+				ctrl.sizesLenKnown = true
+				ctrl.sizesLen = count
+			}
+		}
+
+		if constSizes := c.constants[step.Inputs[3]]; constSizes != nil {
+			if constSizes.Rank() != 1 {
+				return info, fmt.Errorf("%w: Resize sizes input must have rank 1", graph.ErrInvalidModel)
+			}
+
+			if constSizes.DataType() != tensor.Int64 {
+				return info, fmt.Errorf("%w: Resize sizes input must be int64", graph.ErrInvalidModel)
+			}
+
+			if constSizes.Len() > int64(c.limits.MaxRank) {
+				return info, fmt.Errorf("%w: Resize sizes length %d exceeds rank limit %d", graph.ErrLimit, constSizes.Len(), c.limits.MaxRank)
+			}
+
+			if err = c.reserve(constSizes.ByteSize()); err != nil {
+				return info, err
+			}
+
+			if ctrl.sizesVals, err = constSizes.Int64Values(); err != nil {
+				return info, err
+			}
+
+			ctrl.sizesLenKnown = true
+			ctrl.sizesLen = int64(len(ctrl.sizesVals))
+			ctrl.sizesKnown = true
+		}
+	}
+
+	return inferResize(node, step, inputs, ctrl, c.limits.MaxDimension)
+}
+
 func (c *compiler) constantInfo(name string, constant *graph.Constant) (info graph.ValueInfo, err error) {
 	// Reserve copied sizes and dimension records before requesting Shape.
 	if err = c.reserve(int64(constant.Rank()) * 16); err != nil {
@@ -983,6 +1142,10 @@ func acceptsInputType(operator string, schemaVersion int64, slot int, names []st
 
 	if operator == "Where" && slot == 0 {
 		return dataType == tensor.Invalid || dataType == Bool
+	}
+
+	if operator == "Resize" && slot == 3 {
+		return dataType == tensor.Invalid || dataType == tensor.Int64
 	}
 
 	return acceptsType(names, dataType)

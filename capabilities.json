@@ -4661,6 +4661,278 @@
       "restrictions": [
         "float32/int64/bool rank >= 2 input; optional rank-0 scalar int64 k input (default 0); upper restricted to 0/1 (default 1); preserves kept element values and zeroes masked elements"
       ]
+    },
+    {
+      "domain": "",
+      "operator": "Resize",
+      "schema_version": 11,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "Compat-1B",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 4,
+        "optional_slots": [
+          1,
+          2,
+          3
+        ]
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "coordinate_transformation_mode": {
+          "type": "STRING",
+          "required": false,
+          "default": "half_pixel"
+        },
+        "cubic_coeff_a": {
+          "type": "FLOAT",
+          "required": false,
+          "default": -0.75
+        },
+        "exclude_outside": {
+          "type": "INT",
+          "required": false,
+          "default": 0
+        },
+        "extrapolation_value": {
+          "type": "FLOAT",
+          "required": false,
+          "default": 0.0
+        },
+        "mode": {
+          "type": "STRING",
+          "required": false,
+          "default": "nearest"
+        },
+        "nearest_mode": {
+          "type": "STRING",
+          "required": false,
+          "default": "round_prefer_floor"
+        }
+      },
+      "restrictions": [
+        "float32 rank >= 1 X; empty/omitted float32 roi; exactly one non-empty 1D float32 scales or int64 sizes; mode nearest/linear (cubic unsupported); coordinate_transformation_mode half_pixel/asymmetric/align_corners/pytorch_half_pixel/half_pixel_symmetric/tf_half_pixel_for_nn (tf_crop_and_resize unsupported); nearest_mode round_prefer_floor/round_prefer_ceil/floor/ceil; exclude_outside=0 only"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Resize",
+      "schema_version": 13,
+      "min_opset": 13,
+      "max_opset": 17,
+      "status": "implemented",
+      "task": "Compat-1B",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 4,
+        "optional_slots": [
+          1,
+          2,
+          3
+        ]
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "coordinate_transformation_mode": {
+          "type": "STRING",
+          "required": false,
+          "default": "half_pixel"
+        },
+        "cubic_coeff_a": {
+          "type": "FLOAT",
+          "required": false,
+          "default": -0.75
+        },
+        "exclude_outside": {
+          "type": "INT",
+          "required": false,
+          "default": 0
+        },
+        "extrapolation_value": {
+          "type": "FLOAT",
+          "required": false,
+          "default": 0.0
+        },
+        "mode": {
+          "type": "STRING",
+          "required": false,
+          "default": "nearest"
+        },
+        "nearest_mode": {
+          "type": "STRING",
+          "required": false,
+          "default": "round_prefer_floor"
+        }
+      },
+      "restrictions": [
+        "float32 rank >= 1 X; empty/omitted float32 roi; exactly one non-empty 1D float32 scales or int64 sizes; mode nearest/linear (cubic unsupported); coordinate_transformation_mode half_pixel/asymmetric/align_corners/pytorch_half_pixel/half_pixel_symmetric/tf_half_pixel_for_nn (tf_crop_and_resize unsupported); nearest_mode round_prefer_floor/round_prefer_ceil/floor/ceil; exclude_outside=0 only"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Resize",
+      "schema_version": 18,
+      "min_opset": 18,
+      "max_opset": 18,
+      "status": "implemented",
+      "task": "Compat-1B",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 4,
+        "optional_slots": [
+          1,
+          2,
+          3
+        ]
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "antialias": {
+          "type": "INT",
+          "required": false,
+          "default": 0
+        },
+        "axes": {
+          "type": "INTS",
+          "required": false
+        },
+        "coordinate_transformation_mode": {
+          "type": "STRING",
+          "required": false,
+          "default": "half_pixel"
+        },
+        "cubic_coeff_a": {
+          "type": "FLOAT",
+          "required": false,
+          "default": -0.75
+        },
+        "exclude_outside": {
+          "type": "INT",
+          "required": false,
+          "default": 0
+        },
+        "extrapolation_value": {
+          "type": "FLOAT",
+          "required": false,
+          "default": 0.0
+        },
+        "keep_aspect_ratio_policy": {
+          "type": "STRING",
+          "required": false,
+          "default": "stretch"
+        },
+        "mode": {
+          "type": "STRING",
+          "required": false,
+          "default": "nearest"
+        },
+        "nearest_mode": {
+          "type": "STRING",
+          "required": false,
+          "default": "round_prefer_floor"
+        }
+      },
+      "restrictions": [
+        "float32 rank >= 1 X; empty/omitted float32 roi; exactly one non-empty 1D float32 scales or int64 sizes; optional INTS axes; keep_aspect_ratio_policy stretch/not_larger/not_smaller; mode nearest/linear (cubic unsupported); coordinate_transformation_mode half_pixel/asymmetric/align_corners/pytorch_half_pixel/half_pixel_symmetric/tf_half_pixel_for_nn (tf_crop_and_resize unsupported); nearest_mode round_prefer_floor/round_prefer_ceil/floor/ceil; antialias=0 and exclude_outside=0 only"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Resize",
+      "schema_version": 19,
+      "min_opset": 19,
+      "max_opset": 21,
+      "status": "implemented",
+      "task": "Compat-1B",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 4,
+        "optional_slots": [
+          1,
+          2,
+          3
+        ]
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "antialias": {
+          "type": "INT",
+          "required": false,
+          "default": 0
+        },
+        "axes": {
+          "type": "INTS",
+          "required": false
+        },
+        "coordinate_transformation_mode": {
+          "type": "STRING",
+          "required": false,
+          "default": "half_pixel"
+        },
+        "cubic_coeff_a": {
+          "type": "FLOAT",
+          "required": false,
+          "default": -0.75
+        },
+        "exclude_outside": {
+          "type": "INT",
+          "required": false,
+          "default": 0
+        },
+        "extrapolation_value": {
+          "type": "FLOAT",
+          "required": false,
+          "default": 0.0
+        },
+        "keep_aspect_ratio_policy": {
+          "type": "STRING",
+          "required": false,
+          "default": "stretch"
+        },
+        "mode": {
+          "type": "STRING",
+          "required": false,
+          "default": "nearest"
+        },
+        "nearest_mode": {
+          "type": "STRING",
+          "required": false,
+          "default": "round_prefer_floor"
+        }
+      },
+      "restrictions": [
+        "float32 rank >= 1 X; empty/omitted float32 roi; exactly one non-empty 1D float32 scales or int64 sizes; optional INTS axes; keep_aspect_ratio_policy stretch/not_larger/not_smaller; mode nearest/linear (cubic unsupported); coordinate_transformation_mode half_pixel/asymmetric/align_corners/pytorch_half_pixel/half_pixel_symmetric/tf_half_pixel_for_nn (tf_crop_and_resize unsupported); nearest_mode round_prefer_floor/round_prefer_ceil/floor/ceil; antialias=0 and exclude_outside=0 only"
+      ]
     }
   ]
 }

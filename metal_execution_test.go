@@ -6934,6 +6934,98 @@ func TestMetalCompatOpsFallbackAndCorpusParity(t *testing.T) {
 
 		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 0, 0)
 	})
+
+	t.Run("corpus_resize_downsample_scales_nearest_cpu_and_metal", func(t *testing.T) {
+		modelData, err := os.ReadFile("testdata/corpus/models/test_resize_downsample_scales_nearest.onnx")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cpuSess := modelSession(t, loadedModel(t, modelData, Options{}))
+		gpuSess := modelSession(t, loadedModel(t, modelData, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+
+		inputs := map[string]*Tensor{
+			"X":      floatTensor(t, []int64{1, 1, 2, 4}, []float32{1, 2, 3, 4, 5, 6, 7, 8}),
+			"scales": floatTensor(t, []int64{4}, []float32{1, 1, 0.6, 0.6}),
+		}
+
+		cpuOut, err := cpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assertFloats(t, cpuOut[0].Tensor, []int64{1, 1, 1, 2}, []float32{1, 3})
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 0, 0)
+
+		stats, err := gpuSess.GPUStats()
+		if err != nil || stats.HostFallbackOps == 0 {
+			t.Fatalf("expected Metal CPU fallback stats for Resize, got %+v err=%v", stats, err)
+		}
+	})
+
+	t.Run("gpu_resident_to_resize_cpu_fallback_and_back", func(t *testing.T) {
+		// Relu (GPU) -> Resize linear (CPU fallback) -> Add (GPU)
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(9),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(19)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("metal_resize_fallback_chain"),
+				Input: []*onnxpb.ValueInfoProto{
+					tensorValueInfoFixedProto("x", onnxpb.TensorProto_FLOAT, []int64{1, 1, 2, 2}),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					tensorValueInfoFixedProto("y", onnxpb.TensorProto_FLOAT, []int64{1, 1, 4, 4}),
+				},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("scales", []int64{4}, []float32{1, 1, 2, 2}),
+					makeFloatInitializer("bias", []int64{1, 1, 4, 4}, deterministicFloats(16, 9701)),
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("gpu_relu"), OpType: proto.String("Relu"), Input: []string{"x"}, Output: []string{"r"}},
+					{
+						Name:   proto.String("cpu_resize"),
+						OpType: proto.String("Resize"),
+						Input:  []string{"r", "", "scales"},
+						Output: []string{"resized"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("linear")},
+							{Name: proto.String("coordinate_transformation_mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("align_corners")},
+						},
+					},
+					{Name: proto.String("gpu_add"), OpType: proto.String("Add"), Input: []string{"resized", "bias"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		cpuSess := modelSession(t, loadedModel(t, data, Options{}))
+		gpuSess := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+		inputs := map[string]*Tensor{
+			"x": floatTensor(t, []int64{1, 1, 2, 2}, []float32{-1, 2, 3, 4}),
+		}
+
+		cpuOut, err := cpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-6, 1e-6)
+
+		stats, err := gpuSess.GPUStats()
+		if err != nil || stats.HostFallbackOps != 1 || stats.DeviceOps != 2 || stats.HostDownloads == 0 {
+			t.Fatalf("expected mixed Metal GPU + Resize CPU fallback stats (DeviceOps=2, HostFallbackOps=1), got %+v err=%v", stats, err)
+		}
+	})
 }
 
 func readCorpusTensorPB(t *testing.T, path string) (out *Tensor) {

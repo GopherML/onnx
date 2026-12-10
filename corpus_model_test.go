@@ -92,7 +92,8 @@ func (m corpusModel) check(t *testing.T) {
 	}
 
 	if m.Name == "test_slice" || m.Name == "test_expand_dim_changed" || m.Name == "test_where_example" ||
-		m.Name == "test_constant_pad" || m.Name == "test_layer_normalization_default_axis_expanded" {
+		m.Name == "test_constant_pad" || m.Name == "test_layer_normalization_default_axis_expanded" ||
+		m.Name == "test_resize_downsample_scales_nearest" {
 		if loadErr != nil || model == nil {
 			t.Fatalf("expanded-envelope corpus model %q = %v, %v", m.Name, model, loadErr)
 		}
