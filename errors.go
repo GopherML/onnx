@@ -3,8 +3,8 @@ package onnx
 import (
 	"errors"
 
-	"github.com/itsmontoya/onnx/internal/graph"
-	"github.com/itsmontoya/onnx/internal/runtimeerror"
+	"github.com/GopherML/onnx/internal/graph"
+	"github.com/GopherML/onnx/internal/runtimeerror"
 )
 
 var (

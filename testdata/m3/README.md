@@ -67,8 +67,8 @@ Primary sources are the pinned [schema definitions](https://github.com/onnx/onnx
 [pooling evaluator](https://github.com/onnx/onnx/blob/v1.16.2/onnx/reference/ops/op_pool_common.py),
 [normalization evaluator](https://github.com/onnx/onnx/blob/v1.16.2/onnx/reference/ops/op_batch_normalization.py),
 and [ORT normalization](https://github.com/microsoft/onnxruntime/blob/v1.19.2/onnxruntime/core/providers/cpu/nn/batch_norm.cc).
-The [NN-09](https://github.com/itsmontoya/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-09.md),
-[NN-10](https://github.com/itsmontoya/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-10.md),
-and [NN-11](https://github.com/itsmontoya/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-11.md)
+The [NN-09](https://github.com/GopherML/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-09.md),
+[NN-10](https://github.com/GopherML/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-10.md),
+and [NN-11](https://github.com/GopherML/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-11.md)
 handoffs describe the direct kernel contracts and their broader independent
 backend fixture sets. Their counts are distinct from this runtime's 87 cases.

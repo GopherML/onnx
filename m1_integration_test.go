@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/itsmontoya/onnx/internal/onnxpb"
+	"github.com/GopherML/onnx/internal/onnxpb"
 	"google.golang.org/protobuf/proto"
 )
 

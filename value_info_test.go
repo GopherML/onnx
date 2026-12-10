@@ -3,7 +3,7 @@ package onnx_test
 import (
 	"fmt"
 
-	"github.com/itsmontoya/onnx"
+	"github.com/GopherML/onnx"
 )
 
 func ExampleValueInfo() {

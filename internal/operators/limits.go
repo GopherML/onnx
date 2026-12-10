@@ -3,7 +3,7 @@ package operators
 import (
 	"fmt"
 
-	"github.com/itsmontoya/onnx/internal/runtimeerror"
+	"github.com/GopherML/onnx/internal/runtimeerror"
 )
 
 // Limits continues graph load accounting and bounds known tensor metadata.

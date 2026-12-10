@@ -7,8 +7,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
-	"github.com/itsmontoya/onnx/internal/onnxpb"
+	"github.com/GopherML/neuralnetwork/tensor"
+	"github.com/GopherML/onnx/internal/onnxpb"
 	"google.golang.org/protobuf/proto"
 )
 

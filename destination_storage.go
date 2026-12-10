@@ -3,7 +3,7 @@ package onnx
 import (
 	"slices"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 func newDestinationStorage(limit, minimumLive int64, slots int) (out destinationStorage) {

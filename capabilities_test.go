@@ -9,10 +9,10 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/itsmontoya/onnx/internal/decode"
-	"github.com/itsmontoya/onnx/internal/graph"
-	"github.com/itsmontoya/onnx/internal/operators"
-	"github.com/itsmontoya/onnx/internal/profile"
+	"github.com/GopherML/onnx/internal/decode"
+	"github.com/GopherML/onnx/internal/graph"
+	"github.com/GopherML/onnx/internal/operators"
+	"github.com/GopherML/onnx/internal/profile"
 )
 
 func TestCapabilitiesCanonicalManifest(t *testing.T) {

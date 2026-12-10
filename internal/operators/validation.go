@@ -5,8 +5,8 @@ import (
 	"slices"
 	"sort"
 
-	"github.com/itsmontoya/onnx/internal/capability"
-	"github.com/itsmontoya/onnx/internal/graph"
+	"github.com/GopherML/onnx/internal/capability"
+	"github.com/GopherML/onnx/internal/graph"
 )
 
 func validateNode(node graph.Node, record capability.Record) (err error) {

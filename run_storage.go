@@ -3,7 +3,7 @@ package onnx
 import (
 	"slices"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 func newRunStorage(lifetimes *valueLifetimes, budget *runBudget) (out runStorage) {

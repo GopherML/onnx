@@ -6,9 +6,9 @@ import (
 	"math"
 	"sync"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
-	"github.com/itsmontoya/onnx/internal/graph"
-	"github.com/itsmontoya/onnx/internal/operators"
+	"github.com/GopherML/neuralnetwork/tensor"
+	"github.com/GopherML/onnx/internal/graph"
+	"github.com/GopherML/onnx/internal/operators"
 )
 
 func newExecutionPlan(ctx context.Context, compiled *operators.Plan, limits Limits, execution ExecutionOptions) (out *executionPlan, err error) {

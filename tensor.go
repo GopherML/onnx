@@ -3,7 +3,7 @@ package onnx
 import (
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 // NewTensor constructs a zero-filled Tensor with an owned concrete shape.

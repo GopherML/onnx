@@ -3,8 +3,8 @@ package onnx
 import (
 	"errors"
 
-	"github.com/itsmontoya/onnx/internal/decode"
-	"github.com/itsmontoya/onnx/internal/runtimeerror"
+	"github.com/GopherML/onnx/internal/decode"
+	"github.com/GopherML/onnx/internal/runtimeerror"
 )
 
 // Error describes a load, compile or run failure and preserves its cause.

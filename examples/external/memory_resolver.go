@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/itsmontoya/onnx"
+	"github.com/GopherML/onnx"
 )
 
 func newMemoryResolver(weights []byte) (out *memoryResolver) {

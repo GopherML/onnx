@@ -3,7 +3,7 @@ package graph
 import (
 	"errors"
 
-	"github.com/itsmontoya/onnx/internal/decode"
+	"github.com/GopherML/onnx/internal/decode"
 )
 
 var (

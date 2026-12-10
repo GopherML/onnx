@@ -8,7 +8,7 @@ import (
 	"math"
 	"strconv"
 
-	"github.com/itsmontoya/onnx/internal/onnxpb"
+	"github.com/GopherML/onnx/internal/onnxpb"
 )
 
 func newExternalRange(value *onnxpb.TensorProto, bytes int64) (out externalRange, err error) {

@@ -7,8 +7,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
-	"github.com/itsmontoya/onnx/internal/operators"
+	"github.com/GopherML/neuralnetwork/tensor"
+	"github.com/GopherML/onnx/internal/operators"
 )
 
 // BenchmarkMNISTPipeline separates call setup from a prepared, disjoint graph.

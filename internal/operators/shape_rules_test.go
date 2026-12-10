@@ -5,7 +5,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/itsmontoya/onnx/internal/graph"
+	"github.com/GopherML/onnx/internal/graph"
 )
 
 func TestResolveReshape(t *testing.T) {

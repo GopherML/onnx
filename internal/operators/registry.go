@@ -4,9 +4,9 @@ package operators
 import (
 	"fmt"
 
-	"github.com/itsmontoya/onnx/internal/capability"
-	"github.com/itsmontoya/onnx/internal/graph"
-	"github.com/itsmontoya/onnx/internal/runtimeerror"
+	"github.com/GopherML/onnx/internal/capability"
+	"github.com/GopherML/onnx/internal/graph"
+	"github.com/GopherML/onnx/internal/runtimeerror"
 )
 
 // NewRegistry snapshots manifest records. An implemented entry must have a real

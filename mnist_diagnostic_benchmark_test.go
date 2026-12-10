@@ -7,8 +7,8 @@ import (
 	"os"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
-	"github.com/itsmontoya/onnx/internal/operators"
+	"github.com/GopherML/neuralnetwork/tensor"
+	"github.com/GopherML/onnx/internal/operators"
 )
 
 // BenchmarkMNISTNodes isolates prepared calls using real intermediate tensors.

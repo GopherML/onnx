@@ -72,7 +72,7 @@ protoc 33.2 and protoc-gen-go v1.36.12 generate bindings; Python 3.9.6, ONNX
 1.16.2, NumPy 1.26.4, Python protobuf 4.25.3 and ORT 1.19.2 generate/check reference
 fixtures. They are not runtime dependencies and their packages/binaries are not
 vendored here. Their versions and actual observations are recorded in each
-[fixture provenance set](https://github.com/itsmontoya/onnx/blob/a5ea458f0ec147f7878d838730751a841549fb46/docs/release-checklist.md#reference-evidence).
+[fixture provenance set](https://github.com/GopherML/onnx/blob/a5ea458f0ec147f7878d838730751a841549fb46/docs/release-checklist.md#reference-evidence).
 If distributing development tooling itself, inspect the corresponding upstream
 release notices separately. ONNX Apache-2.0 attribution remains included for the
 upstream schema and copied test artifacts even though normal users need no

@@ -11,8 +11,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/gpu"
-	"github.com/itsmontoya/onnx/internal/onnxpb"
+	"github.com/GopherML/neuralnetwork/gpu"
+	"github.com/GopherML/onnx/internal/onnxpb"
 	"google.golang.org/protobuf/proto"
 )
 

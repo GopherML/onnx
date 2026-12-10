@@ -5,7 +5,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 func TestTensorInvalidBackend(t *testing.T) {

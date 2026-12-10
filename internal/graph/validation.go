@@ -4,9 +4,9 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
-	"github.com/itsmontoya/onnx/internal/onnxpb"
-	"github.com/itsmontoya/onnx/internal/profile"
+	"github.com/GopherML/neuralnetwork/tensor"
+	"github.com/GopherML/onnx/internal/onnxpb"
+	"github.com/GopherML/onnx/internal/profile"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 

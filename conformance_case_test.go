@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"maps"
 
-	"github.com/itsmontoya/onnx/internal/decode"
-	"github.com/itsmontoya/onnx/internal/onnxpb"
-	"github.com/itsmontoya/onnx/internal/operators"
-	"github.com/itsmontoya/onnx/internal/profile"
+	"github.com/GopherML/onnx/internal/decode"
+	"github.com/GopherML/onnx/internal/onnxpb"
+	"github.com/GopherML/onnx/internal/operators"
+	"github.com/GopherML/onnx/internal/profile"
 )
 
 type conformanceCase struct {

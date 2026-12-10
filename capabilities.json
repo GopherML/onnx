@@ -7,7 +7,7 @@
     "license": "Apache-2.0"
   },
   "backend": {
-    "module": "github.com/itsmontoya/neuralnetwork",
+    "module": "github.com/GopherML/neuralnetwork",
     "version": "v0.10.1",
     "commit": "ea17b585c42264ca85a637705608c284b80464bc",
     "license": "MIT"

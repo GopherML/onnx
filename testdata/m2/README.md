@@ -7,8 +7,8 @@ four empty-Gather shape disagreements are classified separately. The latter
 retain the actual evaluator `[0]` shape; independent NumPy `take` confirms the
 schema's data-prefix + full-indices-shape + data-suffix expectation. Empty
 Flatten uses explicit prefix/suffix products. These exceptions consume the
-published [NN-07](https://github.com/itsmontoya/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-07.md)
-and [NN-08](https://github.com/itsmontoya/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-08.md)
+published [NN-07](https://github.com/GopherML/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-07.md)
+and [NN-08](https://github.com/GopherML/neuralnetwork/blob/v0.7.0/docs/handoffs/NN-08.md)
 contracts and do not count as evaluator agreements.
 
 Both float32 and int64 paths cover Shape, Flatten, Transpose, Reshape,
@@ -36,5 +36,5 @@ Regenerate with Python 3.9.6, ONNX 1.16.2 (source commit
 
 See the project [LICENSE](../../LICENSE) for these original fixtures.
 The [shape-heavy composed graph](../inference/README.md) and
-[NN-13 handoff](https://github.com/itsmontoya/onnx/blob/a5ea458f0ec147f7878d838730751a841549fb46/docs/handoff-nn13.md) reuse the existing public example
+[NN-13 handoff](https://github.com/GopherML/onnx/blob/a5ea458f0ec147f7878d838730751a841549fb46/docs/handoff-nn13.md) reuse the existing public example
 and fixture harness.

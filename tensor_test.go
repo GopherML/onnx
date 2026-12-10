@@ -7,7 +7,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/itsmontoya/onnx"
+	"github.com/GopherML/onnx"
 )
 
 func TestTensorConstruction(t *testing.T) {

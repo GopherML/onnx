@@ -3,7 +3,7 @@ package onnx
 import (
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/gpu"
+	"github.com/GopherML/neuralnetwork/gpu"
 )
 
 func Test_ActivationPrecision_Methods(t *testing.T) {

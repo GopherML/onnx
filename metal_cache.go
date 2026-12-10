@@ -4,7 +4,7 @@ import (
 	"errors"
 	"slices"
 
-	"github.com/itsmontoya/neuralnetwork/gpu"
+	"github.com/GopherML/neuralnetwork/gpu"
 )
 
 func newMetalCache(device *gpu.Device) (out *metalCache) {

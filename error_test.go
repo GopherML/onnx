@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/itsmontoya/onnx/internal/decode"
+	"github.com/GopherML/onnx/internal/decode"
 )
 
 func TestOperationErrorClassificationAndJoinedCauses(t *testing.T) {

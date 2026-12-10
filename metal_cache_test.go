@@ -4,7 +4,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/gpu"
+	"github.com/GopherML/neuralnetwork/gpu"
 )
 
 func Test_metalCache_PoolReuseAndTrim(t *testing.T) {

@@ -10,11 +10,11 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
-	"github.com/itsmontoya/onnx/internal/capability"
-	"github.com/itsmontoya/onnx/internal/graph"
-	"github.com/itsmontoya/onnx/internal/onnxpb"
-	"github.com/itsmontoya/onnx/internal/runtimeerror"
+	"github.com/GopherML/neuralnetwork/tensor"
+	"github.com/GopherML/onnx/internal/capability"
+	"github.com/GopherML/onnx/internal/graph"
+	"github.com/GopherML/onnx/internal/onnxpb"
+	"github.com/GopherML/onnx/internal/runtimeerror"
 	"google.golang.org/protobuf/proto"
 )
 

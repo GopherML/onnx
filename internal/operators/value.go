@@ -3,7 +3,7 @@ package operators
 import (
 	"slices"
 
-	"github.com/itsmontoya/onnx/internal/graph"
+	"github.com/GopherML/onnx/internal/graph"
 )
 
 // Value carries inferred metadata and declarations that must also hold at Run.

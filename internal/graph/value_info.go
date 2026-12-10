@@ -3,7 +3,7 @@ package graph
 import (
 	"slices"
 
-	"github.com/itsmontoya/neuralnetwork/tensor"
+	"github.com/GopherML/neuralnetwork/tensor"
 )
 
 // ValueInfo is one declaration of tensor metadata, independently of its producer.
