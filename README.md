@@ -1,11 +1,19 @@
-# onnx
+# ONNX &emsp; [![GoDoc][GoDoc Badge]][GoDoc URL] [![Coverage][Coverage Badge]][Coverage URL] [![CI][CI Badge]][CI URL] [![Go Version][Go Version Badge]][Go Version URL] [![MIT licensed][License Badge]][License URL]
+
+[GoDoc Badge]: https://pkg.go.dev/badge/github.com/GopherML/onnx
+[GoDoc URL]: https://pkg.go.dev/github.com/GopherML/onnx
+[Coverage Badge]: https://codecov.io/gh/GopherML/onnx/branch/main/graph/badge.svg
+[Coverage URL]: https://codecov.io/gh/GopherML/onnx
+[CI Badge]: https://github.com/GopherML/onnx/actions/workflows/ci.yml/badge.svg
+[CI URL]: https://github.com/GopherML/onnx/actions/workflows/ci.yml
+[Go Version Badge]: https://img.shields.io/badge/Go-1.27.3+-00ADD8?logo=go&logoColor=white
+[Go Version URL]: go.mod
+[License Badge]: https://img.shields.io/badge/license-MIT-blue.svg
+[License URL]: LICENSE
+
+![ONNX billboard](billboard.webp)
 
 GopherML's Go-native ONNX inference runtime and graph compiler, powered by [`GopherML/neuralnetwork`](https://github.com/GopherML/neuralnetwork).
-
-[![Go Reference](https://pkg.go.dev/badge/github.com/GopherML/onnx.svg)](https://pkg.go.dev/github.com/GopherML/onnx)
-[![Go Version](https://img.shields.io/badge/Go-1.27.3+-00ADD8?logo=go&logoColor=white)](go.mod)
-[![CI](https://github.com/GopherML/onnx/actions/workflows/go.yml/badge.svg)](https://github.com/GopherML/onnx/actions/workflows/go.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 ## Highlights
 
