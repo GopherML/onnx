@@ -267,3 +267,78 @@ func TestRegistryOpset11To20Schemas(t *testing.T) {
 		}
 	}
 }
+
+func TestRegistryOpset21NewOperatorSchemas(t *testing.T) {
+	records := []capability.Record{
+		{Operator: "Neg", SchemaVersion: 6, MinOpset: 11, MaxOpset: 12, Status: "implemented"},
+		{Operator: "Neg", SchemaVersion: 13, MinOpset: 13, MaxOpset: 21, Status: "implemented"},
+		{Operator: "HardSwish", SchemaVersion: 14, MinOpset: 14, MaxOpset: 21, Status: "implemented"},
+		{Operator: "Min", SchemaVersion: 8, MinOpset: 11, MaxOpset: 11, Status: "implemented"},
+		{Operator: "Min", SchemaVersion: 12, MinOpset: 12, MaxOpset: 12, Status: "implemented"},
+		{Operator: "Min", SchemaVersion: 13, MinOpset: 13, MaxOpset: 21, Status: "implemented"},
+		{Operator: "LessOrEqual", SchemaVersion: 12, MinOpset: 12, MaxOpset: 15, Status: "implemented"},
+		{Operator: "LessOrEqual", SchemaVersion: 16, MinOpset: 16, MaxOpset: 21, Status: "implemented"},
+		{Operator: "ReduceSum", SchemaVersion: 11, MinOpset: 11, MaxOpset: 12, Status: "implemented"},
+		{Operator: "ReduceSum", SchemaVersion: 13, MinOpset: 13, MaxOpset: 21, Status: "implemented"},
+		{Operator: "ReduceMax", SchemaVersion: 11, MinOpset: 11, MaxOpset: 11, Status: "implemented"},
+		{Operator: "ReduceMax", SchemaVersion: 12, MinOpset: 12, MaxOpset: 12, Status: "implemented"},
+		{Operator: "ReduceMax", SchemaVersion: 13, MinOpset: 13, MaxOpset: 17, Status: "implemented"},
+		{Operator: "ReduceMax", SchemaVersion: 18, MinOpset: 18, MaxOpset: 19, Status: "implemented"},
+		{Operator: "ReduceMax", SchemaVersion: 20, MinOpset: 20, MaxOpset: 21, Status: "implemented"},
+		{Operator: "Trilu", SchemaVersion: 14, MinOpset: 14, MaxOpset: 21, Status: "implemented"},
+	}
+
+	registry, err := NewRegistry(records)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tt := range []struct {
+		op    string
+		opset int64
+		want  int64
+	}{
+		{"Neg", 11, 6},
+		{"Neg", 13, 13},
+		{"Neg", 21, 13},
+		{"HardSwish", 14, 14},
+		{"HardSwish", 21, 14},
+		{"Min", 11, 8},
+		{"Min", 12, 12},
+		{"Min", 13, 13},
+		{"Min", 21, 13},
+		{"LessOrEqual", 12, 12},
+		{"LessOrEqual", 16, 16},
+		{"LessOrEqual", 21, 16},
+		{"ReduceSum", 12, 11},
+		{"ReduceSum", 13, 13},
+		{"ReduceSum", 21, 13},
+		{"ReduceMax", 11, 11},
+		{"ReduceMax", 12, 12},
+		{"ReduceMax", 17, 13},
+		{"ReduceMax", 18, 18},
+		{"ReduceMax", 20, 20},
+		{"ReduceMax", 21, 20},
+		{"Trilu", 14, 14},
+		{"Trilu", 21, 14},
+	} {
+		rec, resolveErr := registry.Resolve("", tt.op, tt.opset)
+		if resolveErr != nil || rec.SchemaVersion != tt.want {
+			t.Fatalf("Resolve(%s, %d) = %d, %v; want %d", tt.op, tt.opset, rec.SchemaVersion, resolveErr, tt.want)
+		}
+	}
+
+	for _, tt := range []struct {
+		op    string
+		opset int64
+	}{
+		{"HardSwish", 13},
+		{"LessOrEqual", 11},
+		{"Trilu", 13},
+		{"Neg", 22},
+	} {
+		if _, resolveErr := registry.Resolve("", tt.op, tt.opset); !errors.Is(resolveErr, graph.ErrUnsupported) {
+			t.Fatalf("Resolve(%s, %d) = %v; want ErrUnsupported", tt.op, tt.opset, resolveErr)
+		}
+	}
+}

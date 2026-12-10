@@ -233,7 +233,7 @@ func TestVersionProfileRejections(t *testing.T) {
 			}
 		})
 	}
-	for _, imported := range []int64{1, 10, 21, 99} {
+	for _, imported := range []int64{1, 10, 22, 99} {
 		wire := modelWire(t, "profiles/models/opset17_identity")
 		wire.OpsetImport[0].Version = proto.Int64(imported)
 		if model, err := LoadBytes(context.Background(), modelBytes(t, wire), Options{}); model != nil || !errors.Is(err, ErrUnsupported) {
@@ -372,7 +372,7 @@ func TestVersionProfileProvenanceRejectsWrongSchema(t *testing.T) {
 
 func TestExpandedEnvelopeIR6To10AndOpsets11To20(t *testing.T) {
 	for _, ir := range []int64{6, 7, 8, 9, 10} {
-		for _, opset := range []int64{11, 12, 14, 15, 16, 18, 19, 20} {
+		for _, opset := range []int64{11, 12, 14, 15, 16, 18, 19, 20, 21} {
 			t.Run(fmt.Sprintf("ir%d_opset%d", ir, opset), func(t *testing.T) {
 				wire := &onnxpb.ModelProto{
 					IrVersion: proto.Int64(ir),
@@ -462,8 +462,8 @@ func TestExpandedEnvelopeIR6To10AndOpsets11To20(t *testing.T) {
 		_ = model.Close()
 	}
 
-	// ReduceMean axes attribute works at opsets 11..17 and axes input works at 18..20.
-	for _, opset := range []int64{11, 14, 17, 18, 20} {
+	// ReduceMean axes attribute works at opsets 11..17 and axes input works at 18..21.
+	for _, opset := range []int64{11, 14, 17, 18, 20, 21} {
 		node := &onnxpb.NodeProto{
 			OpType: proto.String("ReduceMean"),
 			Input:  []string{"x"},

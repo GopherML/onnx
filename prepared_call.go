@@ -133,7 +133,10 @@ func (p *preparedCall) run(e *evaluation, inputs []*tensor.Tensor) (out *tensor.
 
 func preparedNumericalOperator(operator string) (supported bool) {
 	switch operator {
-	case "Add", "Sub", "Mul", "Div", "Pow", "MatMul", "Gemm", "Relu", "Sigmoid", "Tanh", "Gelu", "Clip", "LeakyRelu", "Erf", "Sqrt", "ReduceMean", "Softmax":
+	case "Add", "Sub", "Mul", "Div", "Pow", "MatMul", "Gemm",
+		"Relu", "Sigmoid", "Tanh", "Gelu", "Clip", "LeakyRelu", "Erf", "Sqrt",
+		"Neg", "Reciprocal", "Abs", "Exp", "Log", "Floor", "Sin", "Cos", "HardSigmoid", "HardSwish",
+		"ReduceMean", "ReduceSum", "ReduceMax", "ReduceMin", "Softmax":
 		return true
 	}
 	return false

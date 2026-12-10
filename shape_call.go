@@ -183,6 +183,52 @@ func newShapeCallWithBools(step operators.Step, inputs []*tensor.Tensor, boolInp
 		return &c, nil
 	}
 
+	if step.Operator == "Size" {
+		dt, inShape, _ := valueSlotMeta(inputs[0], boolAt(boolInputs, 0))
+		if dt != Float32 && dt != Int64 && dt != Bool {
+			return nil, fmt.Errorf("%w: Size input must be float32, int64, or bool", ErrInvalidModel)
+		}
+
+		var elements int64
+		if elements, _, err = validateShape(inShape, dt); err != nil {
+			return nil, fmt.Errorf("%w: Size input: %w", ErrInvalidModel, err)
+		}
+
+		c.dataType = Int64
+		c.sizeCount = elements
+		c.workspace = 0
+		return &c, nil
+	}
+
+	if step.Operator == "Trilu" {
+		dt, inShape, inBytes := valueSlotMeta(inputs[0], boolAt(boolInputs, 0))
+		if dt != Float32 && dt != Int64 && dt != Bool {
+			return nil, fmt.Errorf("%w: Trilu input must be float32, int64, or bool", ErrInvalidModel)
+		}
+
+		if len(inShape) < 2 {
+			return nil, fmt.Errorf("%w: Trilu input rank %d must be at least 2", ErrInvalidModel, len(inShape))
+		}
+
+		c.dataType = dt
+		c.workspace = inBytes
+		if len(inputs) > 1 && inputs[1] != nil {
+			if inputs[1].DataType() != Int64 {
+				return nil, fmt.Errorf("%w: Trilu k input must be int64", ErrInvalidModel)
+			}
+
+			if inputs[1].Rank() != 0 {
+				return nil, fmt.Errorf("%w: Trilu k input must be rank-0 scalar", ErrInvalidModel)
+			}
+
+			if c.workspace, err = sumScratch(c.workspace, inputs[1].ByteSize()); err != nil {
+				return nil, err
+			}
+		}
+
+		return &c, nil
+	}
+
 	var inShape []int64
 	c.dataType, inShape, _ = valueSlotMeta(inputs[0], boolAt(boolInputs, 0))
 	inRank := len(inShape)
@@ -271,6 +317,8 @@ type shapeCall struct {
 	padConstFloat  float32
 	padConstInt    int64
 	padConstBool   bool
+	sizeCount      int64
+	triluK         int64
 	bytes          int64
 	workspace      int64
 }
@@ -288,7 +336,23 @@ func (c *shapeCall) plan(ctx context.Context) (err error) {
 		return c.planShape(ctx, nil)
 	}
 
+	if c.step.Operator == "Size" {
+		return c.planShape(ctx, nil)
+	}
+
 	_, inShape, _ := valueSlotMeta(c.inputs[0], boolAt(c.boolInputs, 0))
+	if c.step.Operator == "Trilu" {
+		if len(c.inputs) > 1 && c.inputs[1] != nil {
+			var kVals []int64
+			if kVals, err = c.inputs[1].Int64Values(); err != nil {
+				return err
+			}
+
+			c.triluK = kVals[0]
+		}
+
+		return c.planShape(ctx, inShape)
+	}
 	if c.step.Operator == "Cast" {
 		return c.planShape(ctx, inShape)
 	}
@@ -435,6 +499,10 @@ func (c *shapeCall) planShape(ctx context.Context, left []int64) (err error) {
 		err = c.planPad(left)
 	case "Expand":
 		c.shape, err = operators.ResolveExpandShape(left, c.axes)
+	case "Size":
+		c.shape = nil
+	case "Trilu":
+		c.shape = slices.Clone(left)
 	}
 	if err != nil {
 		return fmt.Errorf("%w: shape: %w", ErrInvalidModel, err)
@@ -564,6 +632,18 @@ func (c *shapeCall) runValue(ctx context.Context, destination *tensor.Tensor) (o
 
 	if c.step.Operator == "Expand" {
 		return c.runExpand(ctx)
+	}
+
+	if c.step.Operator == "Size" {
+		if out, err = tensor.FromInt64(nil, []int64{c.sizeCount}); err != nil {
+			return nil, nil, fmt.Errorf("construct Size destination: %w", err)
+		}
+
+		return out, nil, ctx.Err()
+	}
+
+	if c.step.Operator == "Trilu" {
+		return c.runTrilu(ctx)
 	}
 
 	if c.dataType == Bool {
@@ -1581,4 +1661,93 @@ func concatBool(ctx context.Context, boolInputs []*boolTensor, outShape []int64,
 	}
 
 	return newOwnedBoolTensor(outShape, outVals), ctx.Err()
+}
+
+func (c *shapeCall) runTrilu(ctx context.Context) (out *tensor.Tensor, boolOut *boolTensor, err error) {
+	if c.bytes == 0 {
+		if c.dataType == Bool {
+			if boolOut, err = newZeroBoolTensor(c.shape); err != nil {
+				return nil, nil, fmt.Errorf("allocate Trilu bool destination: %w", err)
+			}
+
+			return nil, boolOut, ctx.Err()
+		}
+
+		if out, err = tensor.New(c.dataType, c.shape); err != nil {
+			return nil, nil, fmt.Errorf("allocate Trilu destination: %w", err)
+		}
+
+		return out, nil, ctx.Err()
+	}
+
+	switch c.dataType {
+	case Float32:
+		var inVals []float32
+		if inVals, err = c.inputs[0].Float32Values(); err != nil {
+			return nil, nil, fmt.Errorf("%w: read Trilu float32 input: %w", ErrInvalidModel, err)
+		}
+
+		var outVals []float32
+		if outVals, err = triluCopy(ctx, inVals, c.shape, c.step.TriluUpper, c.triluK); err != nil {
+			return nil, nil, err
+		}
+
+		if out, err = tensor.FromFloat32(c.shape, outVals); err != nil {
+			return nil, nil, fmt.Errorf("construct Trilu float32 destination: %w", err)
+		}
+
+		return out, nil, ctx.Err()
+	case Int64:
+		var inVals []int64
+		if inVals, err = c.inputs[0].Int64Values(); err != nil {
+			return nil, nil, fmt.Errorf("%w: read Trilu int64 input: %w", ErrInvalidModel, err)
+		}
+
+		var outVals []int64
+		if outVals, err = triluCopy(ctx, inVals, c.shape, c.step.TriluUpper, c.triluK); err != nil {
+			return nil, nil, err
+		}
+
+		if out, err = tensor.FromInt64(c.shape, outVals); err != nil {
+			return nil, nil, fmt.Errorf("construct Trilu int64 destination: %w", err)
+		}
+
+		return out, nil, ctx.Err()
+	default:
+		var outVals []bool
+		if outVals, err = triluCopy(ctx, c.boolInputs[0].values, c.shape, c.step.TriluUpper, c.triluK); err != nil {
+			return nil, nil, err
+		}
+
+		return nil, newOwnedBoolTensor(c.shape, outVals), ctx.Err()
+	}
+}
+
+func triluCopy[T float32 | int64 | bool](ctx context.Context, inVals []T, shape []int64, upper bool, k int64) (outVals []T, err error) {
+	rows := int(shape[len(shape)-2])
+	cols := int(shape[len(shape)-1])
+	matElems := rows * cols
+	batches := len(inVals) / matElems
+	outVals = make([]T, len(inVals))
+	idx := 0
+	for b := 0; b < batches; b++ {
+		for r := 0; r < rows; r++ {
+			for col := 0; col < cols; col++ {
+				if idx&65535 == 0 {
+					if err = ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+
+				diff := int64(col) - int64(r)
+				if (upper && diff >= k) || (!upper && diff <= k) {
+					outVals[idx] = inVals[idx]
+				}
+
+				idx++
+			}
+		}
+	}
+
+	return outVals, ctx.Err()
 }

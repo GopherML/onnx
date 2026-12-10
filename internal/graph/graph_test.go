@@ -212,7 +212,7 @@ func TestGraphInvalidStructure(t *testing.T) {
 		{"nil import", func(m *onnxpb.ModelProto) { m.OpsetImport[0] = nil }, ErrInvalidModel, "opset_import[0]"},
 		{"missing import version", func(m *onnxpb.ModelProto) { m.OpsetImport[0].Version = nil }, ErrInvalidModel, "version"},
 		{"duplicate import", func(m *onnxpb.ModelProto) { m.OpsetImport = append(m.OpsetImport, m.OpsetImport[0]) }, ErrInvalidModel, "duplicate import"},
-		{"later opset", func(m *onnxpb.ModelProto) { m.OpsetImport[0].Version = proto.Int64(21) }, ErrUnsupported, "version 21"},
+		{"later opset", func(m *onnxpb.ModelProto) { m.OpsetImport[0].Version = proto.Int64(22) }, ErrUnsupported, "version 22"},
 		{"older opset", func(m *onnxpb.ModelProto) { m.OpsetImport[0].Version = proto.Int64(10) }, ErrUnsupported, "version 10"},
 		{"custom import", func(m *onnxpb.ModelProto) { m.OpsetImport[0].Domain = proto.String("custom") }, ErrUnsupported, "custom"},
 		{"literal ai.onnx", func(m *onnxpb.ModelProto) { m.OpsetImport[0].Domain = proto.String("ai.onnx") }, ErrUnsupported, "ai.onnx"},

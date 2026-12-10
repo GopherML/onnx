@@ -247,6 +247,10 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 		return e.evalEqual(step)
 	}
 
+	if isLogicOperator(step.Operator) {
+		return e.evalLogic(step)
+	}
+
 	if step.Operator == "Where" {
 		return e.evalWhere(step)
 	}
@@ -319,9 +323,10 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 			}
 
 			var destination *tensor.Tensor
-			if shape.dataType == Bool || shape.step.Operator == "Shape" || shape.step.Operator == "Slice" ||
-				shape.step.Operator == "ConstantOfShape" || shape.step.Operator == "Cast" ||
-				shape.step.Operator == "Pad" || shape.step.Operator == "Expand" {
+			if shape.dataType == Bool || shape.step.Operator == "Shape" || shape.step.Operator == "Size" ||
+				shape.step.Operator == "Slice" || shape.step.Operator == "ConstantOfShape" ||
+				shape.step.Operator == "Cast" || shape.step.Operator == "Pad" ||
+				shape.step.Operator == "Expand" || shape.step.Operator == "Trilu" {
 				err = e.storage.reserve(shape.bytes, 0)
 			} else {
 				destination, err = e.storage.destination(shape.dataType, shape.shape, shape.bytes, 0)
@@ -591,6 +596,36 @@ func (e *evaluation) evalEqual(step operators.Step) (err error) {
 	inputs, boolInputs := e.nodeSlotArguments(step.Inputs)
 	var call *equalCall
 	if call, err = newEqualCall(step, inputs, boolInputs, e.plan.limits); err != nil {
+		return err
+	}
+
+	if err = e.storage.reserve(0, call.workspace); err != nil {
+		return err
+	}
+
+	defer e.budget.releaseWorkspace()
+	if err = e.storage.reserve(call.bytes, 0); err != nil {
+		return err
+	}
+
+	var outBool *boolTensor
+	if outBool, err = call.run(e.ctx); err != nil {
+		return err
+	}
+
+	index := step.Outputs[0]
+	if err = e.checkValueShape(e.plan.values[index], Bool, outBool.shape, ErrInvalidModel); err != nil {
+		return operationError("run", err, e.plan.values[index].Name)
+	}
+
+	e.storage.setBool(index, outBool)
+	return nil
+}
+
+func (e *evaluation) evalLogic(step operators.Step) (err error) {
+	inputs, boolInputs := e.nodeSlotArguments(step.Inputs)
+	var call *logicCall
+	if call, err = newLogicCall(step, inputs, boolInputs, e.plan.limits); err != nil {
 		return err
 	}
 

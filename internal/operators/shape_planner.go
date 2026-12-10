@@ -47,6 +47,16 @@ func (p *shapePlanner) infer(node graph.Node) (info graph.ValueInfo, err error) 
 		return p.cast(node)
 	}
 
+	if node.Operator == "Size" {
+		info.DataType = tensor.Int64
+		info.ShapeKnown = true
+		return info, nil
+	}
+
+	if node.Operator == "Trilu" {
+		return p.trilu(node)
+	}
+
 	p.step.Axis = 0
 	if node.Operator == "Flatten" {
 		p.step.Axis = 1
@@ -84,7 +94,7 @@ func (p *shapePlanner) infer(node graph.Node) (info graph.ValueInfo, err error) 
 		return info, nil
 	}
 
-	if len(p.inputs) > 1 && node.Operator != "Concat" && node.Operator != "Slice" && p.step.Inputs[1] >= 0 {
+	if len(p.inputs) > 1 && node.Operator != "Concat" && node.Operator != "Slice" && node.Operator != "Trilu" && p.step.Inputs[1] >= 0 {
 		index := p.inputs[1]
 		if index.DataType != tensor.Invalid && index.DataType != tensor.Int64 {
 			return info, fmt.Errorf("%w: %s input 1 must be int64", graph.ErrUnsupported, node.Operator)
@@ -873,5 +883,40 @@ func (p *shapePlanner) expand(info graph.ValueInfo) (out graph.ValueInfo, err er
 		info.Dimensions = make([]graph.Dimension, max(len(p.inputs[0].Dimensions), targetRank))
 	}
 
+	return info, nil
+}
+
+func (p *shapePlanner) trilu(node graph.Node) (info graph.ValueInfo, err error) {
+	p.step.TriluUpper = true
+	for _, attribute := range node.Attributes {
+		if attribute.Name != "upper" {
+			continue
+		}
+
+		if attribute.Int != 0 && attribute.Int != 1 {
+			return info, fmt.Errorf("%w: Trilu upper must be 0 or 1", graph.ErrInvalidModel)
+		}
+
+		p.step.TriluUpper = attribute.Int == 1
+	}
+
+	if p.inputs[0].ShapeKnown && len(p.inputs[0].Dimensions) < 2 {
+		return info, fmt.Errorf("%w: Trilu input rank %d must be at least 2", graph.ErrInvalidModel, len(p.inputs[0].Dimensions))
+	}
+
+	if len(p.inputs) > 1 && p.step.Inputs[1] >= 0 {
+		kInfo := p.inputs[1]
+		if kInfo.DataType != tensor.Invalid && kInfo.DataType != tensor.Int64 {
+			return info, fmt.Errorf("%w: Trilu k input must be int64", graph.ErrInvalidModel)
+		}
+
+		if kInfo.ShapeKnown && len(kInfo.Dimensions) != 0 {
+			return info, fmt.Errorf("%w: Trilu k input must be rank-0 scalar", graph.ErrInvalidModel)
+		}
+	}
+
+	info.DataType = p.inputs[0].DataType
+	info.ShapeKnown = p.inputs[0].ShapeKnown
+	info.Dimensions = slices.Clone(p.inputs[0].Dimensions)
 	return info, nil
 }

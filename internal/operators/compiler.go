@@ -194,7 +194,7 @@ func (c *compiler) node(node graph.Node) (err error) {
 		return err
 	}
 
-	if !acceptsType(record.DataTypes, inferredOutputs[0].DataType) {
+	if !acceptsOutputType(node.Operator, record.DataTypes, inferredOutputs[0].DataType) {
 		return fmt.Errorf("%w: output type %v", graph.ErrUnsupported, inferredOutputs[0].DataType)
 	}
 
@@ -289,8 +289,10 @@ func (c *compiler) infer(node graph.Node, step *Step) (outputs []graph.ValueInfo
 		case node.Operator == "Split":
 			outputs, err = c.inferSplit(node, step, inputs)
 			return outputs, nil, err
-		case node.Operator == "ReduceMean":
-			info, err = c.inferReduceMean(node, step, inputs)
+		case node.Operator == "ReduceMean" || node.Operator == "ReduceSum" || node.Operator == "ReduceMax" || node.Operator == "ReduceMin":
+			info, err = c.inferReduce(node, step, inputs)
+		case node.Operator == "Range":
+			info, err = c.inferRange(step, inputs)
 		case IsCNNOperator(node.Operator):
 			info, err = inferCNN(node, step, inputs)
 		case IsShapeOperator(node.Operator):
@@ -362,7 +364,7 @@ func (c *compiler) inferShape(node graph.Node, step *Step, inputs []graph.ValueI
 			}
 		}
 	}
-	if len(inputs) > 1 && step.Inputs[1] >= 0 && node.Operator != "Gather" && node.Operator != "Concat" && inputs[1].ShapeKnown && len(inputs[1].Dimensions) == 1 && inputs[1].Dimensions[0].Kind == graph.FixedDimension {
+	if len(inputs) > 1 && step.Inputs[1] >= 0 && node.Operator != "Gather" && node.Operator != "Concat" && node.Operator != "Trilu" && inputs[1].ShapeKnown && len(inputs[1].Dimensions) == 1 && inputs[1].Dimensions[0].Kind == graph.FixedDimension {
 		count := inputs[1].Dimensions[0].Value
 		// Shape/axis vector lengths can exceed the data rank. Account
 		// for output dimension records and local metadata copies too.
@@ -388,7 +390,7 @@ func (c *compiler) inferShape(node graph.Node, step *Step, inputs []graph.ValueI
 		known  bool
 	)
 
-	if len(step.Inputs) > 1 && step.Inputs[1] >= 0 && node.Operator != "Concat" {
+	if len(step.Inputs) > 1 && step.Inputs[1] >= 0 && node.Operator != "Concat" && node.Operator != "Trilu" {
 		constantInput := c.constants[step.Inputs[1]]
 		if constantInput != nil && constantInput.DataType() == tensor.Int64 {
 			if node.Operator == "Expand" && constantInput.Rank() != 1 {
@@ -677,11 +679,11 @@ func (c *compiler) inferSplit(node graph.Node, step *Step, inputs []graph.ValueI
 	return inferSplit(node, step, inputs, splitValues, splitKnown)
 }
 
-func (c *compiler) inferReduceMean(node graph.Node, step *Step, inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
+func (c *compiler) inferReduce(node graph.Node, step *Step, inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
 	for _, attribute := range node.Attributes {
 		if attribute.Name == "axes" {
 			if len(attribute.Ints) > c.limits.MaxRank {
-				return info, fmt.Errorf("%w: ReduceMean axes length exceeds rank limit", graph.ErrLimit)
+				return info, fmt.Errorf("%w: %s axes length exceeds rank limit", graph.ErrLimit, node.Operator)
 			}
 
 			if err = c.reserve(int64(len(attribute.Ints)) * 8); err != nil {
@@ -695,11 +697,11 @@ func (c *compiler) inferReduceMean(node graph.Node, step *Step, inputs []graph.V
 		axesKnown  bool
 	)
 
-	if step.SchemaVersion == 18 && len(step.Inputs) > 1 && step.Inputs[1] >= 0 {
+	if IsAxesInputReduce(node.Operator, step.SchemaVersion) && len(step.Inputs) > 1 && step.Inputs[1] >= 0 {
 		if inputs[1].ShapeKnown && len(inputs[1].Dimensions) == 1 && inputs[1].Dimensions[0].Kind == graph.FixedDimension {
 			count := inputs[1].Dimensions[0].Value
 			if count > int64(c.limits.MaxRank) {
-				return info, fmt.Errorf("%w: ReduceMean axes length exceeds rank limit", graph.ErrLimit)
+				return info, fmt.Errorf("%w: %s axes length exceeds rank limit", graph.ErrLimit, node.Operator)
 			}
 
 			if err = c.reserve(count * 8); err != nil {
@@ -710,7 +712,7 @@ func (c *compiler) inferReduceMean(node graph.Node, step *Step, inputs []graph.V
 		constantInput := c.constants[step.Inputs[1]]
 		if constantInput != nil && constantInput.DataType() == tensor.Int64 {
 			if constantInput.Rank() != 1 {
-				return info, fmt.Errorf("%w: ReduceMean axes input must be rank 1", graph.ErrInvalidModel)
+				return info, fmt.Errorf("%w: %s axes input must be rank 1", graph.ErrInvalidModel, node.Operator)
 			}
 
 			if err = c.reserve(constantInput.ByteSize()); err != nil {
@@ -725,7 +727,91 @@ func (c *compiler) inferReduceMean(node graph.Node, step *Step, inputs []graph.V
 		}
 	}
 
-	return inferReduceMean(node, step, inputs, axesValues, axesKnown)
+	return inferReduce(node, step, inputs, axesValues, axesKnown)
+}
+
+func (c *compiler) inferRange(step *Step, inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
+	var resolved tensor.DataType
+	for slot, input := range inputs {
+		if input.DataType != tensor.Invalid {
+			if resolved == tensor.Invalid {
+				resolved = input.DataType
+			} else if input.DataType != resolved {
+				return info, fmt.Errorf("%w: Range input types differ (%v vs %v)", graph.ErrInvalidModel, resolved, input.DataType)
+			}
+		}
+
+		if input.ShapeKnown && len(input.Dimensions) != 0 {
+			return info, fmt.Errorf("%w: Range input %d must be rank-0 scalar", graph.ErrInvalidModel, slot)
+		}
+	}
+
+	info.DataType = resolved
+	info.ShapeKnown = true
+	info.Dimensions = []graph.Dimension{{}}
+
+	c0, c1, c2 := c.constants[step.Inputs[0]], c.constants[step.Inputs[1]], c.constants[step.Inputs[2]]
+	if c0 == nil || c1 == nil || c2 == nil {
+		return info, nil
+	}
+
+	if c0.Rank() != 0 || c1.Rank() != 0 || c2.Rank() != 0 {
+		return info, fmt.Errorf("%w: Range inputs must be rank-0 scalars", graph.ErrInvalidModel)
+	}
+
+	if c0.DataType() != c1.DataType() || c0.DataType() != c2.DataType() {
+		return info, fmt.Errorf("%w: Range input types differ", graph.ErrInvalidModel)
+	}
+
+	var count int64
+	if c0.DataType() == tensor.Float32 {
+		var (
+			start []float32
+			limit []float32
+			delta []float32
+		)
+
+		if start, err = c0.Float32Values(); err != nil {
+			return info, err
+		}
+
+		if limit, err = c1.Float32Values(); err != nil {
+			return info, err
+		}
+
+		if delta, err = c2.Float32Values(); err != nil {
+			return info, err
+		}
+
+		if count, err = ResolveRangeFloat32(start[0], limit[0], delta[0], c.limits.MaxDimension); err != nil {
+			return info, err
+		}
+	} else {
+		var (
+			start []int64
+			limit []int64
+			delta []int64
+		)
+
+		if start, err = c0.Int64Values(); err != nil {
+			return info, err
+		}
+
+		if limit, err = c1.Int64Values(); err != nil {
+			return info, err
+		}
+
+		if delta, err = c2.Int64Values(); err != nil {
+			return info, err
+		}
+
+		if count, err = ResolveRangeInt64(start[0], limit[0], delta[0], c.limits.MaxDimension); err != nil {
+			return info, err
+		}
+	}
+
+	info.Dimensions[0] = fixed(count)
+	return info, nil
 }
 
 func (c *compiler) constantInfo(name string, constant *graph.Constant) (info graph.ValueInfo, err error) {
@@ -863,7 +949,11 @@ func concrete(info graph.ValueInfo) (known bool) {
 }
 
 func acceptsInputType(operator string, schemaVersion int64, slot int, names []string, dataType tensor.DataType) (accepted bool) {
-	if operator == "ReduceMean" && schemaVersion == 18 && slot == 1 {
+	if IsAxesInputReduce(operator, schemaVersion) && slot == 1 {
+		return dataType == tensor.Invalid || dataType == tensor.Int64
+	}
+
+	if operator == "Trilu" && slot == 1 {
 		return dataType == tensor.Invalid || dataType == tensor.Int64
 	}
 
@@ -892,6 +982,15 @@ func acceptsInputType(operator string, schemaVersion int64, slot int, names []st
 	}
 
 	if operator == "Where" && slot == 0 {
+		return dataType == tensor.Invalid || dataType == Bool
+	}
+
+	return acceptsType(names, dataType)
+}
+
+func acceptsOutputType(operator string, names []string, dataType tensor.DataType) (accepted bool) {
+	switch operator {
+	case "Less", "LessOrEqual", "Greater", "GreaterOrEqual":
 		return dataType == tensor.Invalid || dataType == Bool
 	}
 

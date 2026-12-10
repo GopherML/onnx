@@ -37,6 +37,7 @@ type Step struct {
 	KeepDims          bool
 	NoopWithEmptyAxes bool
 	Alpha             float32
+	Beta              float32
 	Epsilon           float32
 	Approximate       string
 	Permutation       []int64
@@ -52,6 +53,7 @@ type Step struct {
 	CastTo            tensor.DataType
 	CastSaturate      bool
 	PadMode           string
+	TriluUpper        bool
 }
 
 func (s Step) clone() (out Step) {

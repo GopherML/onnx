@@ -464,6 +464,8 @@ func (o *graphOptimizer) tryFoldStep(pos int) (folded bool, err error) {
 	switch {
 	case step.Operator == "Equal":
 		outConst, err = o.evalEqualStep(step, inputs, boolInputs)
+	case isLogicOperator(step.Operator):
+		outConst, err = o.evalLogicStep(step, inputs, boolInputs)
 	case step.Operator == "Where":
 		outConst, err = o.evalWhereStep(step, inputs, boolInputs)
 	case operators.IsShapeOperator(step.Operator):
@@ -1045,6 +1047,32 @@ func (o *graphOptimizer) evalShapeStep(step operators.Step, inputs []*tensor.Ten
 func (o *graphOptimizer) evalEqualStep(step operators.Step, inputs []*tensor.Tensor, boolInputs []*boolTensor) (out *graph.Constant, err error) {
 	var call *equalCall
 	if call, err = newEqualCall(step, inputs, boolInputs, o.plan.limits); err != nil {
+		return nil, nil
+	}
+
+	if !o.withinFoldBudget(call.bytes, call.workspace) {
+		return nil, nil
+	}
+
+	if !o.matchesStaticOutput(step.Outputs[0], Bool, call.shape) {
+		return nil, nil
+	}
+
+	var outBool *boolTensor
+	if outBool, err = call.run(o.ctx); err != nil {
+		if o.ctx.Err() != nil {
+			return nil, o.ctx.Err()
+		}
+
+		return nil, nil
+	}
+
+	return graph.NewBoolConstant(o.plan.values[step.Outputs[0]].Name, outBool.shape, outBool.values), nil
+}
+
+func (o *graphOptimizer) evalLogicStep(step operators.Step, inputs []*tensor.Tensor, boolInputs []*boolTensor) (out *graph.Constant, err error) {
+	var call *logicCall
+	if call, err = newLogicCall(step, inputs, boolInputs, o.plan.limits); err != nil {
 		return nil, nil
 	}
 
@@ -2352,13 +2380,15 @@ func (o *graphOptimizer) compact() (err error) {
 
 func isFoldableOperator(operator string) (ok bool) {
 	switch operator {
-	case "Add", "Sub", "Mul", "Div", "Pow",
+	case "Add", "Sub", "Mul", "Div", "Pow", "Min", "Max", "Range",
 		"Relu", "Sigmoid", "Tanh", "Softmax", "Gelu",
-		"Clip", "LeakyRelu", "Erf", "Sqrt", "ReduceMean",
+		"Clip", "LeakyRelu", "Erf", "Sqrt",
+		"Neg", "Reciprocal", "Abs", "Exp", "Log", "Floor", "Sin", "Cos", "HardSigmoid", "HardSwish",
+		"ReduceMean", "ReduceSum", "ReduceMax", "ReduceMin",
 		"Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze",
-		"Gather", "Concat", "MatMul", "Gemm", "Shape",
-		"Slice", "ConstantOfShape", "Cast", "Pad", "Expand",
-		"Equal", "Where":
+		"Gather", "Concat", "MatMul", "Gemm", "Shape", "Size",
+		"Slice", "ConstantOfShape", "Cast", "Pad", "Expand", "Trilu",
+		"Equal", "Less", "LessOrEqual", "Greater", "GreaterOrEqual", "Not", "And", "Or", "Where":
 		return true
 	}
 

@@ -104,7 +104,7 @@ func (c *equalCall) run(ctx context.Context) (out *boolTensor, err error) {
 			return nil, fmt.Errorf("%w: read Equal float32 right input: %w", ErrInvalidModel, err)
 		}
 
-		outVals, err = equalSlices(ctx, leftVals, rightVals, c.leftShape, c.rightShape, c.shape, int(c.bytes))
+		outVals, err = broadcastBoolBinary(ctx, leftVals, rightVals, c.leftShape, c.rightShape, c.shape, int(c.bytes), func(a, b float32) bool { return a == b })
 	case Int64:
 		var (
 			leftVals  []int64
@@ -119,9 +119,9 @@ func (c *equalCall) run(ctx context.Context) (out *boolTensor, err error) {
 			return nil, fmt.Errorf("%w: read Equal int64 right input: %w", ErrInvalidModel, err)
 		}
 
-		outVals, err = equalSlices(ctx, leftVals, rightVals, c.leftShape, c.rightShape, c.shape, int(c.bytes))
+		outVals, err = broadcastBoolBinary(ctx, leftVals, rightVals, c.leftShape, c.rightShape, c.shape, int(c.bytes), func(a, b int64) bool { return a == b })
 	case Bool:
-		outVals, err = equalSlices(ctx, c.boolInputs[0].values, c.boolInputs[1].values, c.leftShape, c.rightShape, c.shape, int(c.bytes))
+		outVals, err = broadcastBoolBinary(ctx, c.boolInputs[0].values, c.boolInputs[1].values, c.leftShape, c.rightShape, c.shape, int(c.bytes), func(a, b bool) bool { return a == b })
 	}
 
 	if err != nil {
@@ -135,7 +135,7 @@ func (c *equalCall) run(ctx context.Context) (out *boolTensor, err error) {
 	return newOwnedBoolTensor(c.shape, outVals), nil
 }
 
-func equalSlices[T float32 | int64 | bool](
+func broadcastBoolBinary[T float32 | int64 | bool](
 	ctx context.Context,
 	leftVals []T,
 	rightVals []T,
@@ -143,6 +143,7 @@ func equalSlices[T float32 | int64 | bool](
 	rightShape []int64,
 	outShape []int64,
 	outLen int,
+	fn func(T, T) bool,
 ) (outVals []bool, err error) {
 	outVals = make([]bool, outLen)
 	switch {
@@ -154,7 +155,7 @@ func equalSlices[T float32 | int64 | bool](
 				}
 			}
 
-			outVals[index] = leftVals[index] == rightVals[index]
+			outVals[index] = fn(leftVals[index], rightVals[index])
 		}
 	case len(rightVals) == 1:
 		right := rightVals[0]
@@ -165,7 +166,7 @@ func equalSlices[T float32 | int64 | bool](
 				}
 			}
 
-			outVals[index] = leftVals[index] == right
+			outVals[index] = fn(leftVals[index], right)
 		}
 	case len(leftVals) == 1:
 		left := leftVals[0]
@@ -176,7 +177,7 @@ func equalSlices[T float32 | int64 | bool](
 				}
 			}
 
-			outVals[index] = left == rightVals[index]
+			outVals[index] = fn(left, rightVals[index])
 		}
 	default:
 		rank := len(outShape)
@@ -195,7 +196,7 @@ func equalSlices[T float32 | int64 | bool](
 				}
 			}
 
-			outVals[index] = leftVals[leftIdx] == rightVals[rightIdx]
+			outVals[index] = fn(leftVals[leftIdx], rightVals[rightIdx])
 			for axis := rank - 1; axis >= 0; axis-- {
 				coords[axis]++
 				leftIdx += leftStrides[axis]

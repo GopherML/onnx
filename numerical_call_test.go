@@ -1844,3 +1844,741 @@ func TestInt64ElementwiseArithmetic(t *testing.T) {
 		}
 	})
 }
+
+func TestUnaryMathOps(t *testing.T) {
+	nan32 := float32(math.NaN())
+	posInf := float32(math.Inf(1))
+	negInf := float32(math.Inf(-1))
+	negZero := float32(math.Copysign(0, -1))
+
+	t.Run("float32_unary", func(t *testing.T) {
+		type testcase struct {
+			name  string
+			op    string
+			opset int64
+			attrs []*onnxpb.AttributeProto
+			input []float32
+			shape []int64
+			want  []float32
+			tol   float64
+		}
+
+		tests := []testcase{
+			{
+				name:  "neg_opset11",
+				op:    "Neg",
+				opset: 11,
+				input: []float32{2.5, -3.0, 0, negZero, posInf, negInf, nan32},
+				shape: []int64{7},
+				want:  []float32{-2.5, 3.0, negZero, 0, negInf, posInf, nan32},
+				tol:   0,
+			},
+			{
+				name:  "reciprocal_opset21",
+				op:    "Reciprocal",
+				opset: 21,
+				input: []float32{2.0, -4.0, 0, negZero, posInf, negInf, nan32},
+				shape: []int64{7},
+				want:  []float32{0.5, -0.25, posInf, negInf, 0, negZero, nan32},
+				tol:   0,
+			},
+			{
+				name:  "abs_opset13",
+				op:    "Abs",
+				opset: 13,
+				input: []float32{-2.5, 3.5, negZero, negInf, nan32},
+				shape: []int64{5},
+				want:  []float32{2.5, 3.5, 0, posInf, nan32},
+				tol:   0,
+			},
+			{
+				name:  "exp_opset11",
+				op:    "Exp",
+				opset: 11,
+				input: []float32{0, 1, -1, negInf, posInf, nan32},
+				shape: []int64{6},
+				want:  []float32{1, float32(math.E), float32(math.Exp(-1)), 0, posInf, nan32},
+				tol:   1e-6,
+			},
+			{
+				name:  "log_opset21",
+				op:    "Log",
+				opset: 21,
+				input: []float32{1, float32(math.E), 0, -1, posInf, nan32},
+				shape: []int64{6},
+				want:  []float32{0, 1, negInf, nan32, posInf, nan32},
+				tol:   1e-6,
+			},
+			{
+				name:  "floor_opset13",
+				op:    "Floor",
+				opset: 13,
+				input: []float32{1.9, -1.1, 2.0, negZero, posInf, negInf, nan32},
+				shape: []int64{7},
+				want:  []float32{1, -2, 2, negZero, posInf, negInf, nan32},
+				tol:   0,
+			},
+			{
+				name:  "sin_opset11",
+				op:    "Sin",
+				opset: 11,
+				input: []float32{0, float32(math.Pi / 2), negInf, posInf, nan32},
+				shape: []int64{5},
+				want:  []float32{0, 1, nan32, nan32, nan32},
+				tol:   1e-6,
+			},
+			{
+				name:  "cos_opset21",
+				op:    "Cos",
+				opset: 21,
+				input: []float32{0, float32(math.Pi), negInf, posInf, nan32},
+				shape: []int64{5},
+				want:  []float32{1, -1, nan32, nan32, nan32},
+				tol:   1e-6,
+			},
+			{
+				name:  "hardsigmoid_defaults",
+				op:    "HardSigmoid",
+				opset: 11,
+				input: []float32{-3.0, -2.5, 0, 2.5, 3.0, negInf, posInf, nan32},
+				shape: []int64{8},
+				want:  []float32{0, 0, 0.5, 1, 1, 0, 1, nan32},
+				tol:   1e-6,
+			},
+			{
+				name:  "hardsigmoid_custom_alpha_beta",
+				op:    "HardSigmoid",
+				opset: 21,
+				attrs: []*onnxpb.AttributeProto{
+					{Name: proto.String("alpha"), Type: onnxpb.AttributeProto_FLOAT.Enum(), F: proto.Float32(0.5)},
+					{Name: proto.String("beta"), Type: onnxpb.AttributeProto_FLOAT.Enum(), F: proto.Float32(0.25)},
+				},
+				input: []float32{-1.0, 0.0, 1.0, 2.0},
+				shape: []int64{2, 2},
+				want:  []float32{0, 0.25, 0.75, 1},
+				tol:   1e-6,
+			},
+			{
+				name:  "hardswish_opset14",
+				op:    "HardSwish",
+				opset: 14,
+				input: []float32{-4.0, -3.0, 0.0, 3.0, 4.0, posInf, negInf, nan32},
+				shape: []int64{8},
+				want:  []float32{0, 0, 0, 3.0, 4.0, posInf, nan32, nan32},
+				tol:   1e-6,
+			},
+			{
+				name:  "hardswish_scalar_opset21",
+				op:    "HardSwish",
+				opset: 21,
+				input: []float32{1.5},
+				shape: []int64{},
+				want:  []float32{1.5 * (1.5/6.0 + 0.5)},
+				tol:   1e-6,
+			},
+			{
+				name:  "empty_exp",
+				op:    "Exp",
+				opset: 21,
+				input: nil,
+				shape: []int64{2, 0, 3},
+				want:  []float32{},
+				tol:   0,
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				wire := makeONNX12Model(
+					tt.opset,
+					[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("x", 1, tt.shape, true)},
+					[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 1, tt.shape, true)},
+					nil,
+					[]*onnxpb.NodeProto{{Name: proto.String("u"), OpType: proto.String(tt.op), Input: []string{"x"}, Output: []string{"y"}, Attribute: tt.attrs}},
+				)
+				sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+				out, err := sess.Run(context.Background(), map[string]*Tensor{"x": floatTensor(t, tt.shape, tt.input)}, RunOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if !slices.Equal(out[0].Tensor.Shape(), tt.shape) {
+					t.Fatalf("shape = %v, want %v", out[0].Tensor.Shape(), tt.shape)
+				}
+
+				vals, err := out[0].Tensor.Float32Values()
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				assertFloatSliceExact(t, vals, tt.want, tt.tol)
+			})
+		}
+	})
+
+	t.Run("int64_neg_abs", func(t *testing.T) {
+		for _, tc := range []struct {
+			op    string
+			opset int64
+			in    []int64
+			shape []int64
+			want  []int64
+		}{
+			{"Neg", 11, []int64{-5, 0, 7, math.MaxInt64}, []int64{2, 2}, []int64{5, 0, -7, -math.MaxInt64}},
+			{"Neg", 21, []int64{}, []int64{0, 3}, []int64{}},
+			{"Abs", 13, []int64{-5, 0, 7, -math.MaxInt64}, []int64{4}, []int64{5, 0, 7, math.MaxInt64}},
+			{"Abs", 21, []int64{-9}, []int64{}, []int64{9}},
+		} {
+			t.Run(fmt.Sprintf("%s_%d", tc.op, tc.opset), func(t *testing.T) {
+				wire := makeONNX12Model(
+					tc.opset,
+					[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("x", 7, tc.shape, true)},
+					[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 7, tc.shape, true)},
+					nil,
+					[]*onnxpb.NodeProto{{Name: proto.String("u"), OpType: proto.String(tc.op), Input: []string{"x"}, Output: []string{"y"}}},
+				)
+				sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+				out, err := sess.Run(context.Background(), map[string]*Tensor{"x": intTensor(t, tc.shape, tc.in)}, RunOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				assertInt64s(t, out[0].Tensor, tc.shape, tc.want)
+			})
+		}
+	})
+
+	t.Run("hardswish_opset13_rejected", func(t *testing.T) {
+		wire := makeONNX12Model(
+			13,
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("x", 1, []int64{2}, true)},
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 1, []int64{2}, true)},
+			nil,
+			[]*onnxpb.NodeProto{{Name: proto.String("hs"), OpType: proto.String("HardSwish"), Input: []string{"x"}, Output: []string{"y"}}},
+		)
+		if model, err := LoadBytes(context.Background(), modelBytes(t, wire), Options{}); model != nil || !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("HardSwish opset 13 = %v, %v; want ErrUnsupported", model, err)
+		}
+	})
+}
+
+func TestVariadicMinMaxOps(t *testing.T) {
+	nan32 := float32(math.NaN())
+	for _, op := range []string{"Min", "Max"} {
+		t.Run(op+"_float32", func(t *testing.T) {
+			tests := []struct {
+				name      string
+				opset     int64
+				inputs    []*Tensor
+				wantShape []int64
+				wantVals  []float32
+			}{
+				{
+					name:      "single_input",
+					opset:     11,
+					inputs:    []*Tensor{floatTensor(t, []int64{3}, []float32{3, -1, 2})},
+					wantShape: []int64{3},
+					wantVals:  []float32{3, -1, 2},
+				},
+				{
+					name:  "three_inputs_broadcast_nan",
+					opset: 21,
+					inputs: []*Tensor{
+						floatTensor(t, []int64{2, 1}, []float32{1, 10}),
+						floatTensor(t, []int64{1, 3}, []float32{5, 0, nan32}),
+						floatTensor(t, nil, []float32{3}),
+					},
+					wantShape: []int64{2, 3},
+					wantVals: func() []float32 {
+						if op == "Min" {
+							return []float32{1, 0, nan32, 3, 0, nan32}
+						}
+						return []float32{5, 3, nan32, 10, 10, nan32}
+					}(),
+				},
+				{
+					name:  "empty_broadcast",
+					opset: 12,
+					inputs: []*Tensor{
+						floatTensor(t, []int64{2, 0}, nil),
+						floatTensor(t, []int64{1, 1}, []float32{1}),
+					},
+					wantShape: []int64{2, 0},
+					wantVals:  []float32{},
+				},
+			}
+
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					inInfos := make([]*onnxpb.ValueInfoProto, len(tt.inputs))
+					inNames := make([]string, len(tt.inputs))
+					feed := make(map[string]*Tensor, len(tt.inputs))
+					for i, tens := range tt.inputs {
+						name := fmt.Sprintf("x%d", i)
+						inNames[i] = name
+						inInfos[i] = makeONNX12ValueInfo(name, 1, nil, false)
+						setDynamicRank(inInfos[i], tens.Rank())
+						feed[name] = tens
+					}
+
+					wire := makeONNX12Model(
+						tt.opset,
+						inInfos,
+						[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 1, nil, false)},
+						nil,
+						[]*onnxpb.NodeProto{{Name: proto.String("mm"), OpType: proto.String(op), Input: inNames, Output: []string{"y"}}},
+					)
+					setDynamicRank(wire.Graph.Output[0], len(tt.wantShape))
+					sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+					out, err := sess.Run(context.Background(), feed, RunOptions{})
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					if !slices.Equal(out[0].Tensor.Shape(), tt.wantShape) {
+						t.Fatalf("shape = %v, want %v", out[0].Tensor.Shape(), tt.wantShape)
+					}
+
+					got, err := out[0].Tensor.Float32Values()
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					assertFloatSliceExact(t, got, tt.wantVals, 0)
+				})
+			}
+		})
+
+		t.Run(op+"_int64", func(t *testing.T) {
+			wire := makeONNX12Model(
+				21,
+				[]*onnxpb.ValueInfoProto{
+					makeONNX12ValueInfo("a", 7, []int64{2, 1}, true),
+					makeONNX12ValueInfo("b", 7, []int64{1, 2}, true),
+					makeONNX12ValueInfo("c", 7, []int64{}, true),
+				},
+				[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 7, []int64{2, 2}, true)},
+				nil,
+				[]*onnxpb.NodeProto{{Name: proto.String("mm"), OpType: proto.String(op), Input: []string{"a", "b", "c"}, Output: []string{"y"}}},
+			)
+			sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+			out, err := sess.Run(context.Background(), map[string]*Tensor{
+				"a": intTensor(t, []int64{2, 1}, []int64{-5, 10}),
+				"b": intTensor(t, []int64{1, 2}, []int64{0, 3}),
+				"c": intTensor(t, nil, []int64{2}),
+			}, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			want := []int64{-5, -5, 0, 2}
+			if op == "Max" {
+				want = []int64{2, 3, 10, 10}
+			}
+
+			assertInt64s(t, out[0].Tensor, []int64{2, 2}, want)
+		})
+	}
+}
+
+func TestRangeOp(t *testing.T) {
+	t.Run("int64", func(t *testing.T) {
+		tests := []struct {
+			name               string
+			opset              int64
+			start, limit, step int64
+			want               []int64
+		}{
+			{"positive_step1", 11, 0, 5, 1, []int64{0, 1, 2, 3, 4}},
+			{"positive_step2", 21, 1, 6, 2, []int64{1, 3, 5}},
+			{"negative_step", 17, 5, 0, -2, []int64{5, 3, 1}},
+			{"empty_equal", 13, 3, 3, 1, []int64{}},
+			{"empty_wrong_dir", 21, 0, 5, -1, []int64{}},
+			{"large_int64_precision", 21, 1 << 60, (1 << 60) + 3, 1, []int64{1 << 60, (1 << 60) + 1, (1 << 60) + 2}},
+			{"extreme_min_max_int64", 21, math.MinInt64, math.MaxInt64, math.MaxInt64, []int64{math.MinInt64, -1, math.MaxInt64 - 1}},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				wire := makeONNX12Model(
+					tt.opset,
+					[]*onnxpb.ValueInfoProto{
+						makeONNX12ValueInfo("s", 7, []int64{}, true),
+						makeONNX12ValueInfo("l", 7, []int64{}, true),
+						makeONNX12ValueInfo("d", 7, []int64{}, true),
+					},
+					[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 7, nil, false)},
+					nil,
+					[]*onnxpb.NodeProto{{Name: proto.String("rng"), OpType: proto.String("Range"), Input: []string{"s", "l", "d"}, Output: []string{"y"}}},
+				)
+				setDynamicRank(wire.Graph.Output[0], 1)
+				sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+				out, err := sess.Run(context.Background(), map[string]*Tensor{
+					"s": intTensor(t, nil, []int64{tt.start}),
+					"l": intTensor(t, nil, []int64{tt.limit}),
+					"d": intTensor(t, nil, []int64{tt.step}),
+				}, RunOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				assertInt64s(t, out[0].Tensor, []int64{int64(len(tt.want))}, tt.want)
+			})
+		}
+	})
+
+	t.Run("float32", func(t *testing.T) {
+		tests := []struct {
+			name               string
+			start, limit, step float32
+			want               []float32
+		}{
+			{"quarter_steps", 0, 1, 0.25, []float32{0, 0.25, 0.5, 0.75}},
+			{"ceil_fraction", 1, 2, 0.3, []float32{1.0, 1.3, 1.6, 1.9}},
+			{"negative_step", 2, -1, -1.5, []float32{2.0, 0.5}},
+			{"empty", 5, 1, 1, []float32{}},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				wire := makeONNX12Model(
+					21,
+					[]*onnxpb.ValueInfoProto{
+						makeONNX12ValueInfo("s", 1, []int64{}, true),
+						makeONNX12ValueInfo("l", 1, []int64{}, true),
+						makeONNX12ValueInfo("d", 1, []int64{}, true),
+					},
+					[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 1, nil, false)},
+					nil,
+					[]*onnxpb.NodeProto{{Name: proto.String("rng"), OpType: proto.String("Range"), Input: []string{"s", "l", "d"}, Output: []string{"y"}}},
+				)
+				setDynamicRank(wire.Graph.Output[0], 1)
+				sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+				out, err := sess.Run(context.Background(), map[string]*Tensor{
+					"s": floatTensor(t, nil, []float32{tt.start}),
+					"l": floatTensor(t, nil, []float32{tt.limit}),
+					"d": floatTensor(t, nil, []float32{tt.step}),
+				}, RunOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if !slices.Equal(out[0].Tensor.Shape(), []int64{int64(len(tt.want))}) {
+					t.Fatalf("shape = %v, want [%d]", out[0].Tensor.Shape(), len(tt.want))
+				}
+
+				vals, err := out[0].Tensor.Float32Values()
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				assertFloatSliceExact(t, vals, tt.want, 1e-6)
+			})
+		}
+	})
+
+	t.Run("errors", func(t *testing.T) {
+		wireInt := makeONNX12Model(
+			21,
+			[]*onnxpb.ValueInfoProto{
+				makeONNX12ValueInfo("s", 7, []int64{}, true),
+				makeONNX12ValueInfo("l", 7, []int64{}, true),
+				makeONNX12ValueInfo("d", 7, []int64{}, true),
+			},
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 7, nil, false)},
+			nil,
+			[]*onnxpb.NodeProto{{Name: proto.String("rng"), OpType: proto.String("Range"), Input: []string{"s", "l", "d"}, Output: []string{"y"}}},
+		)
+		setDynamicRank(wireInt.Graph.Output[0], 1)
+		sess := modelSession(t, loadedModel(t, modelBytes(t, wireInt), Options{}))
+		if _, err := sess.Run(context.Background(), map[string]*Tensor{
+			"s": intTensor(t, nil, []int64{0}),
+			"l": intTensor(t, nil, []int64{5}),
+			"d": intTensor(t, nil, []int64{0}),
+		}, RunOptions{}); !errors.Is(err, ErrInvalidModel) {
+			t.Fatalf("Range zero delta = %v, want ErrInvalidModel", err)
+		}
+
+		wireNonScalar := makeONNX12Model(
+			14,
+			[]*onnxpb.ValueInfoProto{
+				makeONNX12ValueInfo("s", 7, []int64{1}, true),
+				makeONNX12ValueInfo("l", 7, []int64{}, true),
+				makeONNX12ValueInfo("d", 7, []int64{}, true),
+			},
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 7, nil, false)},
+			nil,
+			[]*onnxpb.NodeProto{{Name: proto.String("rng"), OpType: proto.String("Range"), Input: []string{"s", "l", "d"}, Output: []string{"y"}}},
+		)
+		if model, err := LoadBytes(context.Background(), modelBytes(t, wireNonScalar), Options{}); model != nil || !errors.Is(err, ErrInvalidModel) {
+			t.Fatalf("Range non-scalar = %v, %v; want ErrInvalidModel", model, err)
+		}
+	})
+}
+
+func TestReduceSumMaxMinOps(t *testing.T) {
+	nan32 := float32(math.NaN())
+	int64Init := func(name string, shape, values []int64) *onnxpb.TensorProto {
+		return &onnxpb.TensorProto{
+			Name:      proto.String(name),
+			DataType:  proto.Int32(7),
+			Dims:      shape,
+			Int64Data: values,
+		}
+	}
+
+	t.Run("reduce_sum_opset11_vs_13_21", func(t *testing.T) {
+		// Opset 11 (axes attr)
+		wire11 := makeONNX12Model(
+			11,
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("x", 1, []int64{2, 3}, true)},
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 1, []int64{1, 3}, true)},
+			nil,
+			[]*onnxpb.NodeProto{{
+				Name:   proto.String("rs"),
+				OpType: proto.String("ReduceSum"),
+				Input:  []string{"x"},
+				Output: []string{"y"},
+				Attribute: []*onnxpb.AttributeProto{
+					{Name: proto.String("axes"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{-2}},
+					{Name: proto.String("keepdims"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)},
+				},
+			}},
+		)
+		sess11 := modelSession(t, loadedModel(t, modelBytes(t, wire11), Options{}))
+		out11, err := sess11.Run(context.Background(), map[string]*Tensor{
+			"x": floatTensor(t, []int64{2, 3}, []float32{1, 2, 3, 4, 5, 6}),
+		}, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assertFloats(t, out11[0].Tensor, []int64{1, 3}, []float32{5, 7, 9})
+
+		// Opset 13 & 21 (axes input, int64, noop_with_empty_axes=1, empty reduction=0)
+		for _, opset := range []int64{13, 21} {
+			// axes input with keepdims=0
+			wire := makeONNX12Model(
+				opset,
+				[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("x", 7, []int64{2, 3}, true)},
+				[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 7, []int64{2}, true)},
+				[]*onnxpb.TensorProto{int64Init("axes", []int64{1}, []int64{1})},
+				[]*onnxpb.NodeProto{{
+					Name:   proto.String("rs"),
+					OpType: proto.String("ReduceSum"),
+					Input:  []string{"x", "axes"},
+					Output: []string{"y"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("keepdims"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(0)},
+					},
+				}},
+			)
+			sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+			out, runErr := sess.Run(context.Background(), map[string]*Tensor{
+				"x": intTensor(t, []int64{2, 3}, []int64{10, 20, 30, -5, 5, 100}),
+			}, RunOptions{})
+			if runErr != nil {
+				t.Fatal(runErr)
+			}
+
+			assertInt64s(t, out[0].Tensor, []int64{2}, []int64{60, 100})
+		}
+
+		// noop_with_empty_axes=1 with empty omitted axes
+		wireNoop := makeONNX12Model(
+			21,
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("x", 1, []int64{2, 2}, true)},
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 1, []int64{2, 2}, true)},
+			nil,
+			[]*onnxpb.NodeProto{{
+				Name:   proto.String("rs"),
+				OpType: proto.String("ReduceSum"),
+				Input:  []string{"x"},
+				Output: []string{"y"},
+				Attribute: []*onnxpb.AttributeProto{
+					{Name: proto.String("noop_with_empty_axes"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)},
+				},
+			}},
+		)
+		sessNoop := modelSession(t, loadedModel(t, modelBytes(t, wireNoop), Options{}))
+		outNoop, err := sessNoop.Run(context.Background(), map[string]*Tensor{
+			"x": floatTensor(t, []int64{2, 2}, []float32{1, 2, 3, 4}),
+		}, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assertFloats(t, outNoop[0].Tensor, []int64{2, 2}, []float32{1, 2, 3, 4})
+
+		// Empty reduction yields 0
+		wireEmpty := makeONNX12Model(
+			21,
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("x", 1, []int64{2, 0}, true)},
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 1, []int64{2, 1}, true)},
+			[]*onnxpb.TensorProto{int64Init("axes", []int64{1}, []int64{1})},
+			[]*onnxpb.NodeProto{{
+				Name:   proto.String("rs"),
+				OpType: proto.String("ReduceSum"),
+				Input:  []string{"x", "axes"},
+				Output: []string{"y"},
+			}},
+		)
+		sessEmpty := modelSession(t, loadedModel(t, modelBytes(t, wireEmpty), Options{}))
+		outEmpty, err := sessEmpty.Run(context.Background(), map[string]*Tensor{
+			"x": floatTensor(t, []int64{2, 0}, nil),
+		}, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assertFloats(t, outEmpty[0].Tensor, []int64{2, 1}, []float32{0, 0})
+
+		// Opset 13 rejects axes attribute
+		wireRejectAttr := makeONNX12Model(
+			13,
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("x", 1, []int64{2, 2}, true)},
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 1, []int64{2, 1}, true)},
+			nil,
+			[]*onnxpb.NodeProto{{
+				Name:      proto.String("rs"),
+				OpType:    proto.String("ReduceSum"),
+				Input:     []string{"x"},
+				Output:    []string{"y"},
+				Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axes"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1}}},
+			}},
+		)
+		if model, loadErr := LoadBytes(context.Background(), modelBytes(t, wireRejectAttr), Options{}); model != nil || !errors.Is(loadErr, ErrUnsupported) {
+			t.Fatalf("ReduceSum opset 13 axes attr = %v, %v; want ErrUnsupported", model, loadErr)
+		}
+	})
+
+	t.Run("reduce_max_min_opsets_11_17_18_21", func(t *testing.T) {
+		for _, op := range []string{"ReduceMax", "ReduceMin"} {
+			// Opset 17 (attr form) vs 18 & 21 (input form), float32 & int64, NaN, empty reduction
+			for _, opset := range []int64{11, 17, 18, 21} {
+				var inits []*onnxpb.TensorProto
+				attrs := []*onnxpb.AttributeProto{{Name: proto.String("keepdims"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(0)}}
+				inNames := []string{"x"}
+				if opset >= 18 {
+					inNames = append(inNames, "axes")
+					inits = append(inits, int64Init("axes", []int64{1}, []int64{-2}))
+				} else {
+					attrs = append(attrs, &onnxpb.AttributeProto{Name: proto.String("axes"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{-2}})
+				}
+
+				wire := makeONNX12Model(
+					opset,
+					[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("x", 1, []int64{2, 3}, true)},
+					[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 1, []int64{3}, true)},
+					inits,
+					[]*onnxpb.NodeProto{{Name: proto.String("rm"), OpType: proto.String(op), Input: inNames, Output: []string{"y"}, Attribute: attrs}},
+				)
+				sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+				out, err := sess.Run(context.Background(), map[string]*Tensor{
+					"x": floatTensor(t, []int64{2, 3}, []float32{1, nan32, 5, -2, 3, 4}),
+				}, RunOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				vals, err := out[0].Tensor.Float32Values()
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				want := []float32{1, nan32, 5}
+				if op == "ReduceMin" {
+					want = []float32{-2, nan32, 4}
+				}
+
+				assertFloatSliceExact(t, vals, want, 0)
+			}
+
+			// Int64 all-axes + empty reduction
+			wireInt := makeONNX12Model(
+				21,
+				[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("x", 7, []int64{2, 2}, true)},
+				[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 7, []int64{}, true)},
+				nil,
+				[]*onnxpb.NodeProto{{
+					Name:      proto.String("rm"),
+					OpType:    proto.String(op),
+					Input:     []string{"x"},
+					Output:    []string{"y"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("keepdims"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(0)}},
+				}},
+			)
+			sessInt := modelSession(t, loadedModel(t, modelBytes(t, wireInt), Options{}))
+			outInt, err := sessInt.Run(context.Background(), map[string]*Tensor{
+				"x": intTensor(t, []int64{2, 2}, []int64{10, -50, 30, 5}),
+			}, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			wantInt := int64(30)
+			if op == "ReduceMin" {
+				wantInt = -50
+			}
+
+			assertInt64s(t, outInt[0].Tensor, []int64{}, []int64{wantInt})
+
+			// Empty float32 reduction -> -Inf (ReduceMax) or +Inf (ReduceMin)
+			wireEmpty := makeONNX12Model(
+				21,
+				[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("x", 1, []int64{2, 0}, true)},
+				[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 1, []int64{2, 1}, true)},
+				[]*onnxpb.TensorProto{int64Init("axes", []int64{1}, []int64{1})},
+				[]*onnxpb.NodeProto{{Name: proto.String("rm"), OpType: proto.String(op), Input: []string{"x", "axes"}, Output: []string{"y"}}},
+			)
+			sessEmpty := modelSession(t, loadedModel(t, modelBytes(t, wireEmpty), Options{}))
+			outEmpty, err := sessEmpty.Run(context.Background(), map[string]*Tensor{
+				"x": floatTensor(t, []int64{2, 0}, nil),
+			}, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			gotEmpty, err := outEmpty[0].Tensor.Float32Values()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			wantInf := float32(math.Inf(-1))
+			if op == "ReduceMin" {
+				wantInf = float32(math.Inf(1))
+			}
+
+			assertFloatSliceExact(t, gotEmpty, []float32{wantInf, wantInf}, 0)
+
+			// Opset 17 rejects axes input; opset 18 rejects axes attribute
+			wire17In := makeONNX12Model(
+				17,
+				[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("x", 1, []int64{2, 2}, true)},
+				[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 1, []int64{2, 1}, true)},
+				[]*onnxpb.TensorProto{int64Init("axes", []int64{1}, []int64{1})},
+				[]*onnxpb.NodeProto{{Name: proto.String("rm"), OpType: proto.String(op), Input: []string{"x", "axes"}, Output: []string{"y"}}},
+			)
+			if model, loadErr := LoadBytes(context.Background(), modelBytes(t, wire17In), Options{}); model != nil || !errors.Is(loadErr, ErrUnsupported) {
+				t.Fatalf("%s opset 17 axes input = %v, %v; want ErrUnsupported", op, model, loadErr)
+			}
+
+			wire18Attr := makeONNX12Model(
+				18,
+				[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("x", 1, []int64{2, 2}, true)},
+				[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 1, []int64{2, 1}, true)},
+				nil,
+				[]*onnxpb.NodeProto{{
+					Name:      proto.String("rm"),
+					OpType:    proto.String(op),
+					Input:     []string{"x"},
+					Output:    []string{"y"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axes"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1}}},
+				}},
+			)
+			if model, loadErr := LoadBytes(context.Background(), modelBytes(t, wire18Attr), Options{}); model != nil || !errors.Is(loadErr, ErrUnsupported) {
+				t.Fatalf("%s opset 18 axes attr = %v, %v; want ErrUnsupported", op, model, loadErr)
+			}
+		}
+	})
+}

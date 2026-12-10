@@ -24,16 +24,25 @@ func inferNumerical(node graph.Node, step *Step, inputs []graph.ValueInfo) (info
 		step.Alpha = 0.01
 	}
 
+	if node.Operator == "HardSigmoid" {
+		step.Alpha = 0.2
+		step.Beta = 0.5
+	}
+
 	for _, attribute := range node.Attributes {
 		switch attribute.Name {
 		case "alpha":
-			if node.Operator == "LeakyRelu" {
+			if node.Operator == "LeakyRelu" || node.Operator == "HardSigmoid" {
 				step.Alpha = attribute.Float
 			} else {
 				step.Gemm.Alpha = attribute.Float
 			}
 		case "beta":
-			step.Gemm.Beta = attribute.Float
+			if node.Operator == "HardSigmoid" {
+				step.Beta = attribute.Float
+			} else {
+				step.Gemm.Beta = attribute.Float
+			}
 		case "axis":
 			step.Axis = attribute.Int
 		case "approximate":
@@ -55,7 +64,8 @@ func inferNumerical(node graph.Node, step *Step, inputs []graph.ValueInfo) (info
 	}
 	info.DataType = tensor.Float32
 	switch node.Operator {
-	case "Relu", "Sigmoid", "Tanh", "Gelu", "LeakyRelu", "Erf", "Sqrt", "Softmax":
+	case "Relu", "Sigmoid", "Tanh", "Gelu", "LeakyRelu", "Erf", "Sqrt", "Softmax",
+		"Reciprocal", "Exp", "Log", "Floor", "Sin", "Cos", "HardSigmoid", "HardSwish":
 		info.ShapeKnown, info.Dimensions = inputs[0].ShapeKnown, inputs[0].Dimensions
 		if node.Operator == "Softmax" && info.ShapeKnown {
 			if _, err = tensor.NormalizeAxis(step.Axis, len(info.Dimensions)); err != nil {
@@ -63,6 +73,10 @@ func inferNumerical(node graph.Node, step *Step, inputs []graph.ValueInfo) (info
 			}
 		}
 
+		return info, nil
+	case "Neg", "Abs":
+		info.DataType = inputs[0].DataType
+		info.ShapeKnown, info.Dimensions = inputs[0].ShapeKnown, inputs[0].Dimensions
 		return info, nil
 	case "Clip":
 		for slot := 1; slot < len(inputs); slot++ {
@@ -90,6 +104,8 @@ func inferNumerical(node graph.Node, step *Step, inputs []graph.ValueInfo) (info
 		info.ShapeKnown = true
 		info.Dimensions, err = broadcastDimensions(inputs[0].Dimensions, inputs[1].Dimensions)
 		return info, err
+	case "Min", "Max":
+		return inferVariadicMinMax(node.Operator, inputs)
 	case "Pow":
 		if !inputs[0].ShapeKnown || !inputs[1].ShapeKnown {
 			return info, nil
@@ -98,8 +114,12 @@ func inferNumerical(node graph.Node, step *Step, inputs []graph.ValueInfo) (info
 		info.ShapeKnown = true
 		info.Dimensions, err = broadcastDimensions(inputs[0].Dimensions, inputs[1].Dimensions)
 		return info, err
-	case "Equal":
-		return inferEqual(inputs)
+	case "Equal", "Less", "LessOrEqual", "Greater", "GreaterOrEqual":
+		return inferComparison(node.Operator, inputs)
+	case "Not":
+		return inferNot(inputs)
+	case "And", "Or":
+		return inferBinaryBool(node.Operator, inputs)
 	case "Where":
 		return inferWhere(inputs)
 	case "MatMul", "Gemm":
@@ -109,9 +129,88 @@ func inferNumerical(node graph.Node, step *Step, inputs []graph.ValueInfo) (info
 	}
 }
 
-func inferEqual(inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
+func inferVariadicMinMax(operator string, inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
+	if len(inputs) == 0 {
+		return info, fmt.Errorf("%w: %s requires at least one input", graph.ErrInvalidModel, operator)
+	}
+
+	var resolved tensor.DataType
+	allKnown := true
+	var broadcast []graph.Dimension
+	hasKnown := false
+
+	for _, in := range inputs {
+		if in.DataType != tensor.Invalid {
+			if resolved == tensor.Invalid {
+				resolved = in.DataType
+			} else if in.DataType != resolved {
+				return info, fmt.Errorf("%w: %s input types differ (%v vs %v)", graph.ErrInvalidModel, operator, resolved, in.DataType)
+			}
+		}
+
+		if !in.ShapeKnown {
+			allKnown = false
+			continue
+		}
+
+		if !hasKnown {
+			broadcast = slices.Clone(in.Dimensions)
+			hasKnown = true
+			continue
+		}
+
+		if broadcast, err = broadcastDimensions(broadcast, in.Dimensions); err != nil {
+			return info, err
+		}
+	}
+
+	info.DataType = resolved
+	if allKnown && hasKnown {
+		info.ShapeKnown = true
+		info.Dimensions = broadcast
+	}
+
+	return info, nil
+}
+
+func inferComparison(operator string, inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
+	if operator != "Equal" {
+		for slot := 0; slot < 2; slot++ {
+			if inputs[slot].DataType == Bool {
+				return info, fmt.Errorf("%w: %s does not support bool input", graph.ErrUnsupported, operator)
+			}
+		}
+	}
+
 	if inputs[0].DataType != tensor.Invalid && inputs[1].DataType != tensor.Invalid && inputs[0].DataType != inputs[1].DataType {
-		return info, fmt.Errorf("%w: Equal input types differ (%v vs %v)", graph.ErrInvalidModel, inputs[0].DataType, inputs[1].DataType)
+		return info, fmt.Errorf("%w: %s input types differ (%v vs %v)", graph.ErrInvalidModel, operator, inputs[0].DataType, inputs[1].DataType)
+	}
+
+	info.DataType = Bool
+	if !inputs[0].ShapeKnown || !inputs[1].ShapeKnown {
+		return info, nil
+	}
+
+	info.ShapeKnown = true
+	info.Dimensions, err = broadcastDimensions(inputs[0].Dimensions, inputs[1].Dimensions)
+	return info, err
+}
+
+func inferNot(inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
+	if inputs[0].DataType != tensor.Invalid && inputs[0].DataType != Bool {
+		return info, fmt.Errorf("%w: Not input must be bool", graph.ErrInvalidModel)
+	}
+
+	info.DataType = Bool
+	info.ShapeKnown, info.Dimensions = inputs[0].ShapeKnown, inputs[0].Dimensions
+	return info, nil
+}
+
+func inferBinaryBool(operator string, inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
+	for slot := 0; slot < 2; slot++ {
+		if inputs[slot].DataType != tensor.Invalid && inputs[slot].DataType != Bool {
+			return info, fmt.Errorf("%w: %s input %d must be bool", graph.ErrInvalidModel, operator, slot)
+		}
 	}
 
 	info.DataType = Bool
@@ -166,7 +265,7 @@ func inferWhere(inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
 	return info, nil
 }
 
-func inferReduceMean(node graph.Node, step *Step, inputs []graph.ValueInfo, axesValues []int64, axesKnown bool) (info graph.ValueInfo, err error) {
+func inferReduce(node graph.Node, step *Step, inputs []graph.ValueInfo, axesValues []int64, axesKnown bool) (info graph.ValueInfo, err error) {
 	step.KeepDims = true
 	step.NoopWithEmptyAxes = false
 	for _, attribute := range node.Attributes {
@@ -175,27 +274,33 @@ func inferReduceMean(node graph.Node, step *Step, inputs []graph.ValueInfo, axes
 			step.Axes = slices.Clone(attribute.Ints)
 		case "keepdims":
 			if attribute.Int != 0 && attribute.Int != 1 {
-				return info, fmt.Errorf("%w: ReduceMean keepdims must be 0 or 1", graph.ErrInvalidModel)
+				return info, fmt.Errorf("%w: %s keepdims must be 0 or 1", graph.ErrInvalidModel, node.Operator)
 			}
 
 			step.KeepDims = attribute.Int == 1
 		case "noop_with_empty_axes":
 			if attribute.Int != 0 && attribute.Int != 1 {
-				return info, fmt.Errorf("%w: ReduceMean noop_with_empty_axes must be 0 or 1", graph.ErrInvalidModel)
+				return info, fmt.Errorf("%w: %s noop_with_empty_axes must be 0 or 1", graph.ErrInvalidModel, node.Operator)
 			}
 
 			step.NoopWithEmptyAxes = attribute.Int == 1
 		}
 	}
 
-	info.DataType = tensor.Float32
-	if step.SchemaVersion == 18 && len(step.Inputs) > 1 && step.Inputs[1] >= 0 {
+	if node.Operator == "ReduceMean" {
+		info.DataType = tensor.Float32
+	} else {
+		info.DataType = inputs[0].DataType
+	}
+
+	hasAxesInput := IsAxesInputReduce(node.Operator, step.SchemaVersion)
+	if hasAxesInput && len(step.Inputs) > 1 && step.Inputs[1] >= 0 {
 		if inputs[1].DataType != tensor.Invalid && inputs[1].DataType != tensor.Int64 {
-			return info, fmt.Errorf("%w: ReduceMean axes input must be int64", graph.ErrInvalidModel)
+			return info, fmt.Errorf("%w: %s axes input must be int64", graph.ErrInvalidModel, node.Operator)
 		}
 
 		if inputs[1].ShapeKnown && len(inputs[1].Dimensions) != 1 {
-			return info, fmt.Errorf("%w: ReduceMean axes input must be rank 1", graph.ErrInvalidModel)
+			return info, fmt.Errorf("%w: %s axes input must be rank 1", graph.ErrInvalidModel, node.Operator)
 		}
 	}
 
@@ -204,7 +309,7 @@ func inferReduceMean(node graph.Node, step *Step, inputs []graph.ValueInfo, axes
 		hasAxesPlan bool
 	)
 
-	if step.SchemaVersion == 18 {
+	if hasAxesInput {
 		if len(step.Inputs) == 1 || step.Inputs[1] < 0 {
 			hasAxesPlan = true
 		} else if axesKnown {
