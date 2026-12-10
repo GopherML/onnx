@@ -12,4 +12,6 @@ const (
 	Float32 = tensor.Float32
 	// Int64 stores signed 64-bit integers without conversion.
 	Int64 = tensor.Int64
+	// Bool stores boolean values without numeric conversion.
+	Bool DataType = 3
 )

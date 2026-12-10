@@ -6275,3 +6275,103 @@ func TestMetalOpset11SoftmaxAndDynamicNonLeading(t *testing.T) {
 		}
 	})
 }
+
+func TestMetalBoolAndInt64Fallback(t *testing.T) {
+	requireMetal(t)
+
+	// Graph mixes Metal-eligible Float32 ops (Add, Relu) with Int64 arithmetic (Mul, Div),
+	// Cast(->Bool), Equal, and Where, verifying clean host fallback and parity with CPU.
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(14)}},
+		Graph: &onnxpb.GraphProto{
+			Name: proto.String("metal_bool_int64_fallback"),
+			Input: []*onnxpb.ValueInfoProto{
+				makeONNX12ValueInfo("xf", 1, []int64{2, 2}, true),
+				makeONNX12ValueInfo("xi", 7, []int64{2, 2}, true),
+			},
+			Output: []*onnxpb.ValueInfoProto{
+				makeONNX12ValueInfo("yf", 1, []int64{2, 2}, true),
+				makeONNX12ValueInfo("yi", 7, []int64{2, 2}, true),
+				makeONNX12ValueInfo("yb", 9, []int64{2, 2}, true),
+			},
+			Initializer: []*onnxpb.TensorProto{
+				{Name: proto.String("bias_f"), DataType: proto.Int32(1), Dims: []int64{2}, FloatData: []float32{1, -1}},
+				{Name: proto.String("scale_i"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{3}},
+				{Name: proto.String("div_i"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{2}},
+				{Name: proto.String("target_i"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{6}},
+			},
+			Node: []*onnxpb.NodeProto{
+				{Name: proto.String("add_f"), OpType: proto.String("Add"), Input: []string{"xf", "bias_f"}, Output: []string{"f1"}},
+				{Name: proto.String("relu_f"), OpType: proto.String("Relu"), Input: []string{"f1"}, Output: []string{"f2"}},
+				{Name: proto.String("mul_i"), OpType: proto.String("Mul"), Input: []string{"xi", "scale_i"}, Output: []string{"i1"}},
+				{Name: proto.String("div_i_op"), OpType: proto.String("Div"), Input: []string{"i1", "div_i"}, Output: []string{"yi"}},
+				{Name: proto.String("eq_i"), OpType: proto.String("Equal"), Input: []string{"i1", "target_i"}, Output: []string{"yb"}},
+				{
+					Name:   proto.String("cast_b"),
+					OpType: proto.String("Cast"),
+					Input:  []string{"f2"},
+					Output: []string{"b_mask"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(9)},
+					},
+				},
+				{Name: proto.String("where_f"), OpType: proto.String("Where"), Input: []string{"b_mask", "f2", "xf"}, Output: []string{"yf"}},
+			},
+		},
+	}
+
+	data := modelBytes(t, wire)
+	cpuSess := modelSession(t, loadedModel(t, data, Options{}))
+	gpuSess := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+
+	inputs := map[string]*Tensor{
+		"xf": floatTensor(t, []int64{2, 2}, []float32{0.5, 0.5, -2.0, 3.0}),
+		"xi": intTensor(t, []int64{2, 2}, []int64{2, -3, 2, 4}),
+	}
+
+	cpuOut, err := cpuSess.Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	compareOutputsAgainstCPU(t, cpuOut[:1], gpuOut[:1], 1e-5, 1e-5)
+
+	cpuInts, err := cpuOut[1].Tensor.Int64Values()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gpuInts, err := gpuOut[1].Tensor.Int64Values()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !slices.Equal(cpuInts, gpuInts) {
+		t.Fatalf("Metal int64 mismatch: got %v, want %v", gpuInts, cpuInts)
+	}
+
+	cpuBools, err := cpuOut[2].Tensor.BoolValues()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gpuBools, err := gpuOut[2].Tensor.BoolValues()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !slices.Equal(cpuBools, gpuBools) {
+		t.Fatalf("Metal bool mismatch: got %v, want %v", gpuBools, cpuBools)
+	}
+
+	stats, err := gpuSess.GPUStats()
+	if err != nil || stats.DeviceOps == 0 || stats.HostFallbackOps == 0 {
+		t.Fatalf("unexpected Metal stats for hybrid graph: %+v err=%v", stats, err)
+	}
+}

@@ -152,7 +152,7 @@ func TestM1RejectsStaticInvalidNodes(t *testing.T) {
 		{"broadcast", "add_broadcast", func(wire *onnxpb.ModelProto) {
 			wire.Graph.Input[1].Type.GetTensorType().Shape.Dim[0].Value = &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 3}
 		}, ErrInvalidModel},
-		{"integer arithmetic", "add_scalar", func(wire *onnxpb.ModelProto) { wire.Graph.Input[0].Type.GetTensorType().ElemType = proto.Int32(7) }, ErrUnsupported},
+		{"bool arithmetic", "add_scalar", func(wire *onnxpb.ModelProto) { wire.Graph.Input[0].Type.GetTensorType().ElemType = proto.Int32(9) }, ErrUnsupported},
 		{"matmul scalar", "matmul_dot", func(wire *onnxpb.ModelProto) { wire.Graph.Input[0].Type.GetTensorType().Shape.Dim = nil }, ErrInvalidModel},
 		{"matmul contraction", "matmul_dot", func(wire *onnxpb.ModelProto) {
 			wire.Graph.Input[1].Type.GetTensorType().Shape.Dim[0].Value = &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 3}

@@ -414,34 +414,59 @@ func (o *graphOptimizer) tryFoldStep(pos int) (folded bool, err error) {
 	}
 
 	inputs := make([]*tensor.Tensor, len(step.Inputs))
+	var boolInputs []*boolTensor
 	for slot, index := range step.Inputs {
 		if index < 0 {
 			continue
 		}
 
-		if o.constants[index] == nil {
+		constant := o.constants[index]
+		if constant == nil {
 			return false, nil
 		}
 
-		inputs[slot] = o.constants[index].Borrow()
+		if constant.DataType() == Bool {
+			var vals []bool
+			if vals, err = constant.BoolValues(); err != nil {
+				return false, nil
+			}
+
+			if boolInputs == nil {
+				boolInputs = make([]*boolTensor, len(step.Inputs))
+			}
+
+			boolInputs[slot] = newOwnedBoolTensor(constant.Shape(), vals)
+			continue
+		}
+
+		inputs[slot] = constant.Borrow()
 	}
 
-	var outTensor *tensor.Tensor
-	if operators.IsShapeOperator(step.Operator) {
-		if outTensor, err = o.evalShapeStep(step, inputs); err != nil {
-			return false, err
+	var outConst *graph.Constant
+	switch {
+	case step.Operator == "Equal":
+		outConst, err = o.evalEqualStep(step, inputs, boolInputs)
+	case step.Operator == "Where":
+		outConst, err = o.evalWhereStep(step, inputs, boolInputs)
+	case operators.IsShapeOperator(step.Operator):
+		outConst, err = o.evalShapeStep(step, inputs, boolInputs)
+	default:
+		if boolInputs != nil {
+			return false, nil
 		}
-	} else {
-		if outTensor, err = o.evalNumericalStep(step, inputs); err != nil {
-			return false, err
-		}
+
+		outConst, err = o.evalNumericalStep(step, inputs)
 	}
 
-	if outTensor == nil {
+	if err != nil {
+		return false, err
+	}
+
+	if outConst == nil {
 		return false, nil
 	}
 
-	return o.installFoldedConstant(pos, outTensor), nil
+	return o.installFoldedConstant(pos, outConst), nil
 }
 
 func (o *graphOptimizer) tryFoldShape(pos int) (folded bool, err error) {
@@ -457,7 +482,7 @@ func (o *graphOptimizer) tryFoldShape(pos int) (folded bool, err error) {
 	)
 
 	if o.constants[inIdx] != nil {
-		inShape = o.constants[inIdx].Borrow().Shape()
+		inShape = o.constants[inIdx].Shape()
 		concrete = true
 	} else {
 		inShape, concrete = concreteFixedShape(o.plan.values[inIdx].Info)
@@ -503,12 +528,13 @@ func (o *graphOptimizer) tryFoldShape(pos int) (folded bool, err error) {
 		return false, err
 	}
 
-	return o.installFoldedConstant(pos, outTensor), nil
+	foldedConst := graph.NewConstant(o.plan.values[step.Outputs[0]].Name, outTensor)
+	return o.installFoldedConstant(pos, foldedConst), nil
 }
 
-func (o *graphOptimizer) evalShapeStep(step operators.Step, inputs []*tensor.Tensor) (out *tensor.Tensor, err error) {
+func (o *graphOptimizer) evalShapeStep(step operators.Step, inputs []*tensor.Tensor, boolInputs []*boolTensor) (out *graph.Constant, err error) {
 	var call *shapeCall
-	if call, err = newShapeCall(step, inputs, o.plan.limits); err != nil {
+	if call, err = newShapeCallWithBools(step, inputs, boolInputs, o.plan.limits); err != nil {
 		return nil, nil
 	}
 
@@ -528,7 +554,12 @@ func (o *graphOptimizer) evalShapeStep(step operators.Step, inputs []*tensor.Ten
 		return nil, nil
 	}
 
-	if out, err = call.run(o.ctx, nil); err != nil {
+	var (
+		outNumeric *tensor.Tensor
+		outBool    *boolTensor
+	)
+
+	if outNumeric, outBool, err = call.runValue(o.ctx, nil); err != nil {
 		if o.ctx.Err() != nil {
 			return nil, o.ctx.Err()
 		}
@@ -536,10 +567,76 @@ func (o *graphOptimizer) evalShapeStep(step operators.Step, inputs []*tensor.Ten
 		return nil, nil
 	}
 
-	return out, nil
+	name := o.plan.values[step.Outputs[0]].Name
+	if outBool != nil {
+		return graph.NewBoolConstant(name, outBool.shape, outBool.values), nil
+	}
+
+	return graph.NewConstant(name, outNumeric), nil
 }
 
-func (o *graphOptimizer) evalNumericalStep(step operators.Step, inputs []*tensor.Tensor) (out *tensor.Tensor, err error) {
+func (o *graphOptimizer) evalEqualStep(step operators.Step, inputs []*tensor.Tensor, boolInputs []*boolTensor) (out *graph.Constant, err error) {
+	var call *equalCall
+	if call, err = newEqualCall(step, inputs, boolInputs, o.plan.limits); err != nil {
+		return nil, nil
+	}
+
+	if !o.withinFoldBudget(call.bytes, call.workspace) {
+		return nil, nil
+	}
+
+	if !o.matchesStaticOutput(step.Outputs[0], Bool, call.shape) {
+		return nil, nil
+	}
+
+	var outBool *boolTensor
+	if outBool, err = call.run(o.ctx); err != nil {
+		if o.ctx.Err() != nil {
+			return nil, o.ctx.Err()
+		}
+
+		return nil, nil
+	}
+
+	return graph.NewBoolConstant(o.plan.values[step.Outputs[0]].Name, outBool.shape, outBool.values), nil
+}
+
+func (o *graphOptimizer) evalWhereStep(step operators.Step, inputs []*tensor.Tensor, boolInputs []*boolTensor) (out *graph.Constant, err error) {
+	var call *whereCall
+	if call, err = newWhereCall(step, inputs, boolInputs, o.plan.limits); err != nil {
+		return nil, nil
+	}
+
+	if !o.withinFoldBudget(call.bytes, call.workspace) {
+		return nil, nil
+	}
+
+	if !o.matchesStaticOutput(step.Outputs[0], call.dataType, call.shape) {
+		return nil, nil
+	}
+
+	var (
+		outNumeric *tensor.Tensor
+		outBool    *boolTensor
+	)
+
+	if outNumeric, outBool, err = call.run(o.ctx); err != nil {
+		if o.ctx.Err() != nil {
+			return nil, o.ctx.Err()
+		}
+
+		return nil, nil
+	}
+
+	name := o.plan.values[step.Outputs[0]].Name
+	if outBool != nil {
+		return graph.NewBoolConstant(name, outBool.shape, outBool.values), nil
+	}
+
+	return graph.NewConstant(name, outNumeric), nil
+}
+
+func (o *graphOptimizer) evalNumericalStep(step operators.Step, inputs []*tensor.Tensor) (out *graph.Constant, err error) {
 	var call *numericalCall
 	if call, err = newNumericalCall(step, inputs, o.plan.limits); err != nil {
 		return nil, nil
@@ -549,11 +646,12 @@ func (o *graphOptimizer) evalNumericalStep(step operators.Step, inputs []*tensor
 		return nil, nil
 	}
 
-	if !o.matchesStaticOutput(step.Outputs[0], Float32, call.shape) {
+	if !o.matchesStaticOutput(step.Outputs[0], call.dataType, call.shape) {
 		return nil, nil
 	}
 
-	if out, err = call.run(o.ctx, nil); err != nil {
+	var outTensor *tensor.Tensor
+	if outTensor, err = call.run(o.ctx, nil); err != nil {
 		if o.ctx.Err() != nil {
 			return nil, o.ctx.Err()
 		}
@@ -561,7 +659,7 @@ func (o *graphOptimizer) evalNumericalStep(step operators.Step, inputs []*tensor
 		return nil, nil
 	}
 
-	return out, nil
+	return graph.NewConstant(o.plan.values[step.Outputs[0]].Name, outTensor), nil
 }
 
 func (o *graphOptimizer) withinFoldBudget(bytes, workspace int64) (ok bool) {
@@ -602,10 +700,9 @@ func (o *graphOptimizer) matchesStaticOutput(outIdx int, dataType DataType, shap
 	return staticInfoSatisfied(value.Info, dataType, shape)
 }
 
-func (o *graphOptimizer) installFoldedConstant(pos int, outTensor *tensor.Tensor) (installed bool) {
+func (o *graphOptimizer) installFoldedConstant(pos int, folded *graph.Constant) (installed bool) {
 	step := o.plan.steps[pos]
 	outIdx := step.Outputs[0]
-	folded := graph.NewConstant(o.plan.values[outIdx].Name, outTensor)
 	o.plan.steps[pos] = operators.Step{
 		Index:         step.Index,
 		Name:          step.Name,
@@ -618,8 +715,8 @@ func (o *graphOptimizer) installFoldedConstant(pos int, outTensor *tensor.Tensor
 	}
 	o.constants[outIdx] = folded
 	o.foldedStep[pos] = true
-	o.plan.loadBytes += outTensor.ByteSize()
-	o.refineConcreteInfo(outIdx, outTensor.DataType(), outTensor.Shape())
+	o.plan.loadBytes += folded.ByteSize()
+	o.refineConcreteInfo(outIdx, folded.DataType(), folded.Shape())
 	return true
 }
 
@@ -1793,7 +1890,8 @@ func isFoldableOperator(operator string) (ok bool) {
 		"Clip", "LeakyRelu", "Erf", "Sqrt", "ReduceMean",
 		"Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze",
 		"Gather", "Concat", "MatMul", "Gemm", "Shape",
-		"Slice", "ConstantOfShape", "Cast", "Pad", "Expand":
+		"Slice", "ConstantOfShape", "Cast", "Pad", "Expand",
+		"Equal", "Where":
 		return true
 	}
 

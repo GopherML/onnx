@@ -3063,6 +3063,10 @@ func (m *metalEvaluation) valueMeta(e *evaluation, valueIndex int) (dataType Dat
 		return e.storage.values[valueIndex].DataType(), e.storage.values[valueIndex].Shape()
 	}
 
+	if e.storage.bools != nil && e.storage.bools[valueIndex] != nil {
+		return Bool, e.storage.bools[valueIndex].shapeCopy()
+	}
+
 	return Invalid, nil
 }
 

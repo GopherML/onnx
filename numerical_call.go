@@ -14,6 +14,7 @@ import (
 func newNumericalCall(step operators.Step, inputs []*tensor.Tensor, limits Limits) (out *numericalCall, err error) {
 	var c numericalCall
 	c.step, c.inputs = step, inputs
+	isInt64BinaryOp := step.Operator == "Add" || step.Operator == "Sub" || step.Operator == "Mul" || step.Operator == "Div"
 	for slot, input := range inputs {
 		if input == nil {
 			continue
@@ -27,9 +28,23 @@ func newNumericalCall(step operators.Step, inputs []*tensor.Tensor, limits Limit
 			continue
 		}
 
-		if input.DataType() != Float32 {
+		dt := input.DataType()
+		if isInt64BinaryOp {
+			if dt != Float32 && dt != Int64 {
+				return nil, fmt.Errorf("%w: %s input must be float32 or int64", ErrInvalidModel, step.Operator)
+			}
+
+			continue
+		}
+
+		if dt != Float32 {
 			return nil, fmt.Errorf("%w: numerical input must be float32", ErrInvalidModel)
 		}
+	}
+
+	c.dataType = inputs[0].DataType()
+	if isInt64BinaryOp && len(inputs) > 1 && inputs[1] != nil && inputs[1].DataType() != c.dataType {
+		return nil, fmt.Errorf("%w: %s input types differ (%v vs %v)", ErrInvalidModel, step.Operator, c.dataType, inputs[1].DataType())
 	}
 
 	var (
@@ -82,6 +97,7 @@ func newPreparedNumericalCall(step operators.Step, shapes [][]int64, limits Limi
 	)
 
 	c.step = step
+	c.dataType = Float32
 	if len(shapes) > 1 && len(step.Inputs) > 1 && step.Inputs[1] >= 0 {
 		right = shapes[1]
 		hasRight = true
@@ -104,6 +120,7 @@ func newPreparedNumericalCall(step operators.Step, shapes [][]int64, limits Limi
 type numericalCall struct {
 	step           operators.Step
 	inputs         []*tensor.Tensor
+	dataType       DataType
 	preparedWeight *tensor.PreparedRightTranspose
 	reducedAxes    []bool
 	softmaxAxis    int
@@ -114,7 +131,13 @@ type numericalCall struct {
 
 func (c *numericalCall) plan(left, right, bias []int64, hasRight, hasBias bool, axes []int64, limits Limits) (err error) {
 	switch c.step.Operator {
-	case "Add", "Sub", "Mul", "Div", "Pow":
+	case "Add", "Sub", "Mul", "Div":
+		if c.dataType == Int64 {
+			c.shape, err = operators.ResolveBroadcastShape(left, right)
+		} else {
+			c.shape, err = tensor.BroadcastShape(left, right)
+		}
+	case "Pow":
 		c.shape, err = tensor.BroadcastShape(left, right)
 	case "MatMul":
 		c.shape, err = tensor.MatMulShape(left, right)
@@ -169,7 +192,7 @@ func (c *numericalCall) plan(left, right, bias []int64, hasRight, hasBias bool, 
 			return fmt.Errorf("%w: numerical output dimension", ErrLimit)
 		}
 	}
-	if _, c.bytes, err = tensor.ValidateShape(c.shape, Float32); err != nil {
+	if _, c.bytes, err = validateShape(c.shape, c.dataType); err != nil {
 		return fmt.Errorf("%w: numerical output: %w", ErrLimit, err)
 	}
 
@@ -214,8 +237,25 @@ func (c *numericalCall) scratch(left, right []int64) (bytes int64, err error) {
 		}
 
 		return sumScratch(leftBytes, c.bytes)
-	case "Add", "Sub", "Mul":
-		if slices.Equal(left, right) {
+	case "Add", "Sub", "Mul", "Div":
+		if c.dataType == Int64 {
+			var (
+				leftBytes  int64
+				rightBytes int64
+			)
+
+			if _, leftBytes, err = tensor.ValidateShape(left, Int64); err != nil {
+				return 0, fmt.Errorf("%w: numerical workspace: %w", ErrLimit, err)
+			}
+
+			if _, rightBytes, err = tensor.ValidateShape(right, Int64); err != nil {
+				return 0, fmt.Errorf("%w: numerical workspace: %w", ErrLimit, err)
+			}
+
+			return sumScratch(leftBytes, rightBytes, c.bytes)
+		}
+
+		if c.step.Operator != "Div" && slices.Equal(left, right) {
 			return checkedScratch(c.bytes, 4)
 		}
 
@@ -241,6 +281,10 @@ func (c *numericalCall) scratch(left, right []int64) (bytes int64, err error) {
 func (c *numericalCall) run(ctx context.Context, destination *tensor.Tensor) (out *tensor.Tensor, err error) {
 	if err = ctx.Err(); err != nil {
 		return nil, err
+	}
+
+	if c.dataType == Int64 {
+		return c.runInt64Binary(ctx, destination)
 	}
 
 	out = destination
@@ -1025,6 +1069,148 @@ func (c *numericalCall) runReduceMean(ctx context.Context, destination *tensor.T
 	}
 
 	return out, nil
+}
+
+func (c *numericalCall) runInt64Binary(ctx context.Context, destination *tensor.Tensor) (out *tensor.Tensor, err error) {
+	if c.bytes == 0 {
+		out = destination
+		if out == nil {
+			if out, err = tensor.New(Int64, c.shape); err != nil {
+				return nil, fmt.Errorf("allocate numerical destination: %w", err)
+			}
+		}
+
+		if err = ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		return out, nil
+	}
+
+	var (
+		leftVals  []int64
+		rightVals []int64
+	)
+
+	if leftVals, err = c.inputs[0].Int64Values(); err != nil {
+		return nil, fmt.Errorf("%w: kernel: %w", ErrInvalidModel, err)
+	}
+
+	if rightVals, err = c.inputs[1].Int64Values(); err != nil {
+		return nil, fmt.Errorf("%w: kernel: %w", ErrInvalidModel, err)
+	}
+
+	outLen := int(c.bytes / 8)
+	outVals := make([]int64, outLen)
+	leftShape, rightShape := c.inputs[0].Shape(), c.inputs[1].Shape()
+
+	switch {
+	case slices.Equal(leftShape, rightShape):
+		for index := 0; index < outLen; index++ {
+			if index&65535 == 0 {
+				if err = ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+
+			if outVals[index], err = applyInt64Binary(c.step.Operator, leftVals[index], rightVals[index]); err != nil {
+				return nil, err
+			}
+		}
+	case len(rightVals) == 1:
+		right := rightVals[0]
+		for index := 0; index < outLen; index++ {
+			if index&65535 == 0 {
+				if err = ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+
+			if outVals[index], err = applyInt64Binary(c.step.Operator, leftVals[index], right); err != nil {
+				return nil, err
+			}
+		}
+	case len(leftVals) == 1:
+		left := leftVals[0]
+		for index := 0; index < outLen; index++ {
+			if index&65535 == 0 {
+				if err = ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+
+			if outVals[index], err = applyInt64Binary(c.step.Operator, left, rightVals[index]); err != nil {
+				return nil, err
+			}
+		}
+	default:
+		rank := len(c.shape)
+		leftStrides := broadcastStrides(leftShape, rank)
+		rightStrides := broadcastStrides(rightShape, rank)
+		coords := make([]int64, rank)
+		var (
+			leftIdx  int
+			rightIdx int
+		)
+
+		for index := 0; index < outLen; index++ {
+			if index&65535 == 0 {
+				if err = ctx.Err(); err != nil {
+					return nil, err
+				}
+			}
+
+			if outVals[index], err = applyInt64Binary(c.step.Operator, leftVals[leftIdx], rightVals[rightIdx]); err != nil {
+				return nil, err
+			}
+
+			for axis := rank - 1; axis >= 0; axis-- {
+				coords[axis]++
+				leftIdx += leftStrides[axis]
+				rightIdx += rightStrides[axis]
+				if coords[axis] < c.shape[axis] {
+					break
+				}
+
+				leftIdx -= int(c.shape[axis]) * leftStrides[axis]
+				rightIdx -= int(c.shape[axis]) * rightStrides[axis]
+				coords[axis] = 0
+			}
+		}
+	}
+
+	if out, err = tensor.FromInt64(c.shape, outVals); err != nil {
+		return nil, fmt.Errorf("%w: kernel: %w", ErrInvalidModel, err)
+	}
+
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	return out, nil
+}
+
+func applyInt64Binary(operator string, left, right int64) (result int64, err error) {
+	switch operator {
+	case "Add":
+		return left + right, nil
+	case "Sub":
+		return left - right, nil
+	case "Mul":
+		return left * right, nil
+	case "Div":
+		if right == 0 {
+			return 0, fmt.Errorf("%w: int64 division by zero", ErrInvalidModel)
+		}
+
+		if left == math.MinInt64 && right == -1 {
+			return 0, fmt.Errorf("%w: int64 division overflow", ErrInvalidModel)
+		}
+
+		return left / right, nil
+	default:
+		return 0, fmt.Errorf("%w: unsupported int64 operator %q", ErrUnsupported, operator)
+	}
 }
 
 func broadcastStrides(shape []int64, outRank int) (strides []int) {

@@ -210,7 +210,7 @@ func TestVersionProfileRejections(t *testing.T) {
 		{"bn extra empty output", "opset17_batchnormalization", func(wire *onnxpb.ModelProto) { wire.Graph.Node[0].Output = append(wire.Graph.Node[0].Output, "") }, ErrUnsupported},
 		{"identity extended float16", "opset17_identity", func(wire *onnxpb.ModelProto) { wire.Graph.Input[0].Type.GetTensorType().ElemType = proto.Int32(10) }, ErrUnsupported},
 		{"relu extended int64", "opset17_relu", func(wire *onnxpb.ModelProto) { wire.Graph.Input[0].Type.GetTensorType().ElemType = proto.Int32(7) }, ErrUnsupported},
-		{"arithmetic extended int64", "opset17_add", func(wire *onnxpb.ModelProto) { wire.Graph.Input[0].Type.GetTensorType().ElemType = proto.Int32(7) }, ErrUnsupported},
+		{"arithmetic extended int32", "opset17_add", func(wire *onnxpb.ModelProto) { wire.Graph.Input[0].Type.GetTensorType().ElemType = proto.Int32(6) }, ErrUnsupported},
 		{"sequence identity", "opset17_identity", func(wire *onnxpb.ModelProto) {
 			wire.Graph.Input[0].Type.Value = &onnxpb.TypeProto_SequenceType{SequenceType: &onnxpb.TypeProto_Sequence{}}
 		}, ErrUnsupported},

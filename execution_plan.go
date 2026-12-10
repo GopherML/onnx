@@ -499,7 +499,7 @@ func (p *executionPlan) preparedLiveBudget(ctx context.Context) (available int64
 			return 0
 		}
 
-		_, bytes, shapeErr := tensor.ValidateShape(nil, value.Info.DataType)
+		_, bytes, shapeErr := validateShape(nil, value.Info.DataType)
 		if shapeErr != nil {
 			return 0
 		}

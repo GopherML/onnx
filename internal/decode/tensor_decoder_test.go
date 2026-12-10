@@ -549,3 +549,134 @@ func TestTensorDecoderExternalCancellation(t *testing.T) {
 		}
 	}
 }
+
+func TestTensorDecoderBool(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name      string
+		wire      *onnxpb.TensorProto
+		wantShape []int64
+		wantBools []bool
+		wantErr   error
+	}{
+		{
+			name: "raw_data_bool",
+			wire: &onnxpb.TensorProto{
+				Name:     proto.String("b_raw"),
+				DataType: proto.Int32(int32(onnxpb.TensorProto_BOOL)),
+				Dims:     []int64{2, 2},
+				RawData:  []byte{0, 1, 2, 255},
+			},
+			wantShape: []int64{2, 2},
+			wantBools: []bool{false, true, true, true},
+		},
+		{
+			name: "int32_data_bool",
+			wire: &onnxpb.TensorProto{
+				Name:      proto.String("b_i32"),
+				DataType:  proto.Int32(int32(onnxpb.TensorProto_BOOL)),
+				Dims:      []int64{4},
+				Int32Data: []int32{0, 1, -1, 42},
+			},
+			wantShape: []int64{4},
+			wantBools: []bool{false, true, true, true},
+		},
+		{
+			name: "scalar_bool",
+			wire: &onnxpb.TensorProto{
+				Name:      proto.String("b_scalar"),
+				DataType:  proto.Int32(int32(onnxpb.TensorProto_BOOL)),
+				Int32Data: []int32{1},
+			},
+			wantShape: []int64{},
+			wantBools: []bool{true},
+		},
+		{
+			name: "empty_bool",
+			wire: &onnxpb.TensorProto{
+				Name:     proto.String("b_empty"),
+				DataType: proto.Int32(int32(onnxpb.TensorProto_BOOL)),
+				Dims:     []int64{0, 3},
+			},
+			wantShape: []int64{0, 3},
+			wantBools: []bool{},
+		},
+		{
+			name: "raw_length_mismatch",
+			wire: &onnxpb.TensorProto{
+				DataType: proto.Int32(int32(onnxpb.TensorProto_BOOL)),
+				Dims:     []int64{3},
+				RawData:  []byte{0, 1},
+			},
+			wantErr: ErrInvalidTensor,
+		},
+		{
+			name: "int32_length_mismatch",
+			wire: &onnxpb.TensorProto{
+				DataType:  proto.Int32(int32(onnxpb.TensorProto_BOOL)),
+				Dims:      []int64{3},
+				Int32Data: []int32{0, 1},
+			},
+			wantErr: ErrInvalidTensor,
+		},
+		{
+			name: "conflicting_raw_and_int32",
+			wire: &onnxpb.TensorProto{
+				DataType:  proto.Int32(int32(onnxpb.TensorProto_BOOL)),
+				Dims:      []int64{1},
+				RawData:   []byte{1},
+				Int32Data: []int32{1},
+			},
+			wantErr: ErrInvalidTensor,
+		},
+		{
+			name: "incompatible_float_data",
+			wire: &onnxpb.TensorProto{
+				DataType:  proto.Int32(int32(onnxpb.TensorProto_BOOL)),
+				Dims:      []int64{1},
+				FloatData: []float32{1},
+			},
+			wantErr: ErrInvalidTensor,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			decoder, err := NewTensorDecoder(ctx, tt.wire, 16, TensorLimits{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			numeric, shape, bools, err := decoder.DecodeValue(ctx, tt.wire)
+			if tt.wantErr != nil {
+				if !errors.Is(err, tt.wantErr) {
+					t.Fatalf("DecodeValue error = %v, want %v", err, tt.wantErr)
+				}
+
+				return
+			}
+
+			if err != nil || numeric != nil {
+				t.Fatalf("DecodeValue = (%v, %v, %v), err = %v", numeric, shape, bools, err)
+			}
+
+			if !reflect.DeepEqual(shape, tt.wantShape) || !reflect.DeepEqual(bools, tt.wantBools) {
+				t.Fatalf("DecodeValue got shape=%v bools=%v, want shape=%v bools=%v", shape, bools, tt.wantShape, tt.wantBools)
+			}
+		})
+	}
+
+	wire := &onnxpb.TensorProto{
+		DataType:  proto.Int32(int32(onnxpb.TensorProto_BOOL)),
+		Dims:      []int64{1},
+		Int32Data: []int32{1},
+	}
+	decoder, err := NewTensorDecoder(ctx, wire, 8, TensorLimits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if numeric, decodeErr := decoder.Decode(ctx, wire); numeric != nil || !errors.Is(decodeErr, ErrUnsupported) {
+		t.Fatalf("Decode(BOOL) = %v, %v; want ErrUnsupported", numeric, decodeErr)
+	}
+}

@@ -27,6 +27,16 @@ func TestTensorInvalidBackend(t *testing.T) {
 		t.Fatalf("invalid backend integer accessor: %v, %v", values, err)
 	}
 
+	if values, err := value.BoolValues(); values != nil || !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("invalid backend bool accessor: %v, %v", values, err)
+	}
+
+	var uninitBool boolTensor
+	badBool := Tensor{bools: &uninitBool}
+	if err := badBool.Validate(); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("invalid bool backend validation: %v", err)
+	}
+
 	if cloned, err := value.Clone(); cloned != nil || !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("invalid backend clone: %v, %v", cloned, err)
 	}
@@ -44,6 +54,8 @@ func TestTensorCloneStorage(t *testing.T) {
 		{name: "int scalar", dataType: Int64},
 		{name: "float empty", dataType: Float32, shape: []int64{0, 3}},
 		{name: "int empty", dataType: Int64, shape: []int64{0, 3}},
+		{name: "bool scalar", dataType: Bool},
+		{name: "bool empty", dataType: Bool, shape: []int64{0, 3}},
 	}
 
 	for _, tt := range tests {
@@ -62,7 +74,7 @@ func TestTensorCloneStorage(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if cloned.value == value.value || cloned.DataType() != tt.dataType || !reflect.DeepEqual(cloned.Shape(), value.Shape()) {
+			if (tt.dataType == Bool && cloned.bools == value.bools) || (tt.dataType != Bool && cloned.value == value.value) || cloned.DataType() != tt.dataType || !reflect.DeepEqual(cloned.Shape(), value.Shape()) {
 				t.Fatal("clone does not own a separate backend value")
 			}
 		})

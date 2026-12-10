@@ -26,6 +26,9 @@ func TestTensorConstruction(t *testing.T) {
 		{name: "int empty", dataType: onnx.Int64, shape: []int64{2, 0, 3}},
 		{name: "matrix", dataType: onnx.Float32, shape: []int64{2, 3}, elements: 6, bytes: 24},
 		{name: "rank four", dataType: onnx.Int64, shape: []int64{1, 2, 2, 3}, elements: 12, bytes: 96},
+		{name: "bool scalar", dataType: onnx.Bool, elements: 1, bytes: 1},
+		{name: "bool empty", dataType: onnx.Bool, shape: []int64{0, 3}},
+		{name: "bool matrix", dataType: onnx.Bool, shape: []int64{2, 3}, elements: 6, bytes: 6},
 	}
 
 	for _, tt := range tests {
@@ -63,6 +66,27 @@ func TestTensorConstruction(t *testing.T) {
 
 				if _, err = value.Int64Values(); !errors.Is(err, onnx.ErrInvalidArgument) {
 					t.Fatalf("integer accessor accepted float storage: %v", err)
+				}
+
+				return
+			}
+
+			if tt.dataType == onnx.Bool {
+				var bools []bool
+				if bools, err = value.BoolValues(); err != nil {
+					t.Fatal(err)
+				}
+
+				if !reflect.DeepEqual(bools, make([]bool, tt.elements)) {
+					t.Fatalf("nonzero initial bool values: %v", bools)
+				}
+
+				if _, err = value.Float32Values(); !errors.Is(err, onnx.ErrInvalidArgument) {
+					t.Fatalf("float accessor accepted bool storage: %v", err)
+				}
+
+				if _, err = value.Int64Values(); !errors.Is(err, onnx.ErrInvalidArgument) {
+					t.Fatalf("integer accessor accepted bool storage: %v", err)
 				}
 
 				return
@@ -183,6 +207,14 @@ func TestTensorTypedValues(t *testing.T) {
 
 	if _, err = integers.Float32Values(); !errors.Is(err, onnx.ErrInvalidArgument) {
 		t.Fatalf("float access to integer tensor: %v", err)
+	}
+
+	if _, err = floats.BoolValues(); !errors.Is(err, onnx.ErrInvalidArgument) {
+		t.Fatalf("bool access to float tensor: %v", err)
+	}
+
+	if _, err = integers.BoolValues(); !errors.Is(err, onnx.ErrInvalidArgument) {
+		t.Fatalf("bool access to integer tensor: %v", err)
 	}
 }
 
@@ -321,6 +353,10 @@ func TestTensorInvalidReceivers(t *testing.T) {
 			t.Fatalf("receiver %d integer access: %v, %v", index, values, err)
 		}
 
+		if values, err := value.BoolValues(); values != nil || err != onnx.ErrInvalidArgument {
+			t.Fatalf("receiver %d bool access: %v, %v", index, values, err)
+		}
+
 		if cloned, err := value.Clone(); cloned != nil || err != onnx.ErrInvalidArgument {
 			t.Fatalf("receiver %d clone: %v, %v", index, cloned, err)
 		}
@@ -355,4 +391,64 @@ func TestTensorConcurrentReaders(t *testing.T) {
 	}
 
 	group.Wait()
+}
+
+func TestTensorBoolTypedAndOwnership(t *testing.T) {
+	shape := []int64{2, 2}
+	input := []bool{true, false, false, true}
+	value, err := onnx.NewBool(shape, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	input[0] = false
+	shape[0] = 99
+	if !reflect.DeepEqual(value.Shape(), []int64{2, 2}) || value.ByteSize() != 4 || value.Len() != 4 {
+		t.Fatalf("bool tensor metadata changed: shape=%v bytes=%d len=%d", value.Shape(), value.ByteSize(), value.Len())
+	}
+
+	got, err := value.BoolValues()
+	if err != nil || !reflect.DeepEqual(got, []bool{true, false, false, true}) {
+		t.Fatalf("BoolValues = %v, %v", got, err)
+	}
+
+	got[0] = false
+	retShape := value.Shape()
+	retShape[0] = 5
+	got2, err := value.BoolValues()
+	if err != nil || !reflect.DeepEqual(got2, []bool{true, false, false, true}) || !reflect.DeepEqual(value.Shape(), []int64{2, 2}) {
+		t.Fatalf("BoolValues/Shape borrowed storage: %v, %v", got2, value.Shape())
+	}
+
+	cloned, err := value.Clone()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	clonedVals, err := cloned.BoolValues()
+	if err != nil || cloned == value || !reflect.DeepEqual(clonedVals, []bool{true, false, false, true}) {
+		t.Fatalf("Clone bool = %v, %v", clonedVals, err)
+	}
+
+	scalar, err := onnx.NewBool(nil, []bool{true})
+	if err != nil || scalar.Rank() != 0 || scalar.Len() != 1 || scalar.ByteSize() != 1 {
+		t.Fatalf("bool scalar = %v, %v", scalar, err)
+	}
+
+	empty, err := onnx.NewBool([]int64{2, 0}, nil)
+	if err != nil || empty.Rank() != 2 || empty.Len() != 0 || empty.ByteSize() != 0 {
+		t.Fatalf("bool empty = %v, %v", empty, err)
+	}
+
+	for _, bad := range []func() (*onnx.Tensor, error){
+		func() (*onnx.Tensor, error) { return onnx.NewBool(nil, nil) },
+		func() (*onnx.Tensor, error) { return onnx.NewBool([]int64{2}, []bool{true}) },
+		func() (*onnx.Tensor, error) { return onnx.NewBool([]int64{0}, []bool{true}) },
+		func() (*onnx.Tensor, error) { return onnx.NewBool([]int64{-1}, nil) },
+		func() (*onnx.Tensor, error) { return onnx.NewTensor(onnx.Bool, []int64{math.MaxInt64, 2}) },
+	} {
+		if badVal, badErr := bad(); badVal != nil || !errors.Is(badErr, onnx.ErrInvalidArgument) {
+			t.Fatalf("invalid bool tensor = %v, %v; want ErrInvalidArgument", badVal, badErr)
+		}
+	}
 }

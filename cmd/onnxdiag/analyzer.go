@@ -651,7 +651,7 @@ func valueInfoDType(vi *onnxpb.ValueInfoProto) (dt int32) {
 }
 
 func isSupportedDType(dt int32) (supported bool) {
-	return dt == int32(onnxpb.TensorProto_FLOAT) || dt == int32(onnxpb.TensorProto_INT64)
+	return dt == int32(onnxpb.TensorProto_FLOAT) || dt == int32(onnxpb.TensorProto_INT64) || dt == int32(onnxpb.TensorProto_BOOL)
 }
 
 func dtypeName(dt int32) (name string) {
@@ -1008,6 +1008,10 @@ func acceptsOperatorInputDType(op string, schemaVersion int64, slot int, allowed
 
 	if (op == "Reshape" || op == "Squeeze" || op == "Unsqueeze" || op == "Gather") && slot == 1 {
 		return dt == int32(onnxpb.TensorProto_INT64)
+	}
+
+	if op == "Where" && slot == 0 {
+		return dt == int32(onnxpb.TensorProto_BOOL)
 	}
 
 	return acceptsOperatorDTypeList(allowed, dt)

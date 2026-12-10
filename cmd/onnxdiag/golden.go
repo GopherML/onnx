@@ -18,6 +18,7 @@ type GoldenTensor struct {
 	Shape       []int64   `json:"shape"`
 	Float32Data []float32 `json:"float32_data,omitempty"`
 	Int64Data   []int64   `json:"int64_data,omitempty"`
+	BoolData    []bool    `json:"bool_data,omitempty"`
 }
 
 // NewGoldenSuite reads and validates a golden reference JSON file.
@@ -124,6 +125,8 @@ func toONNXTensor(entry GoldenTensor) (out *onnx.Tensor, err error) {
 		return onnx.NewFloat32(entry.Shape, entry.Float32Data)
 	case "int64":
 		return onnx.NewInt64(entry.Shape, entry.Int64Data)
+	case "bool":
+		return onnx.NewBool(entry.Shape, entry.BoolData)
 	default:
 		return nil, fmt.Errorf("unsupported golden dtype %q", entry.DType)
 	}
@@ -181,6 +184,20 @@ func compareTensor(expected GoldenTensor, actual *onnx.Tensor) (summary OutputPa
 		}
 
 		return compareFloat32(summary, expected.Float32Data, got)
+	case "bool":
+		if actual.DataType() != onnx.Bool {
+			return summary, fmt.Errorf("dtype mismatch: got %v, want bool", actual.DataType())
+		}
+
+		var got []bool
+		if got, err = actual.BoolValues(); err != nil {
+			return summary, err
+		}
+
+		exact := slices.Equal(got, expected.BoolData)
+		summary.ExactMatch = exact
+		summary.Matched = exact
+		return summary, nil
 	default:
 		return summary, fmt.Errorf("unsupported expected dtype %q", expected.DType)
 	}

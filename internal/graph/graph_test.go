@@ -428,3 +428,68 @@ func TestGraphDefaultContractRemainsSymbolic(t *testing.T) {
 		t.Fatalf("symbolic override was narrowed to default shape: %v", err)
 	}
 }
+
+func TestGraphBoolMetadataAndConstants(t *testing.T) {
+	model := graphFixture()
+	model.Graph.Input[0] = tensorInfo("x", int32(onnxpb.TensorProto_BOOL), fixedDimension(2))
+	model.Graph.Output[0] = tensorInfo("y", int32(onnxpb.TensorProto_BOOL), fixedDimension(2))
+	model.Graph.ValueInfo = []*onnxpb.ValueInfoProto{
+		tensorInfo("y", int32(onnxpb.TensorProto_BOOL), fixedDimension(2)),
+	}
+	model.Graph.Initializer = []*onnxpb.TensorProto{
+		{
+			Name:      proto.String("mask"),
+			DataType:  proto.Int32(int32(onnxpb.TensorProto_BOOL)),
+			Dims:      []int64{2},
+			Int32Data: []int32{1, 0},
+		},
+	}
+	model.Graph.Node = []*onnxpb.NodeProto{
+		{
+			Name:   proto.String("const_bool"),
+			OpType: proto.String("Constant"),
+			Output: []string{"c"},
+			Attribute: []*onnxpb.AttributeProto{
+				{
+					Name: proto.String("value"),
+					Type: onnxpb.AttributeProto_TENSOR.Enum(),
+					T: &onnxpb.TensorProto{
+						DataType: proto.Int32(int32(onnxpb.TensorProto_BOOL)),
+						Dims:     []int64{2},
+						RawData:  []byte{0, 1},
+					},
+				},
+			},
+		},
+		{
+			Name:   proto.String("id"),
+			OpType: proto.String("Identity"),
+			Input:  []string{"x"},
+			Output: []string{"y"},
+		},
+	}
+
+	compiled, err := Build(context.Background(), model, encodedLength(t, model), Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if compiled.Inputs()[0].DataType != Bool || compiled.Outputs()[0].DataType != Bool {
+		t.Fatalf("bool graph IO dtypes = %v, %v", compiled.Inputs()[0].DataType, compiled.Outputs()[0].DataType)
+	}
+
+	maskVal, ok := compiled.Value("mask")
+	if !ok || maskVal.Default == nil || maskVal.Default.DataType() != Bool || maskVal.Default.Len() != 2 || maskVal.Default.ByteSize() != 2 {
+		t.Fatalf("bool initializer metadata = %+v", maskVal)
+	}
+
+	maskBools, err := maskVal.Default.BoolValues()
+	if err != nil || !reflect.DeepEqual(maskBools, []bool{true, false}) {
+		t.Fatalf("bool initializer values = %v, %v", maskBools, err)
+	}
+
+	constBools, err := compiled.Nodes()[0].Attributes[0].Tensor.BoolValues()
+	if err != nil || !reflect.DeepEqual(constBools, []bool{false, true}) {
+		t.Fatalf("Constant bool values = %v, %v", constBools, err)
+	}
+}
