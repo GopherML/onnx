@@ -12,6 +12,10 @@ import (
 func inferNumerical(node graph.Node, step *Step, inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
 	step.Gemm = tensor.GemmConfig{Alpha: 1, Beta: 1}
 	step.Axis = -1
+	if node.Operator == "Softmax" && step.SchemaVersion < 13 {
+		step.Axis = 1
+	}
+
 	if node.Operator == "Gelu" {
 		step.Approximate = "none"
 	}
@@ -311,11 +315,19 @@ func inferSplit(node graph.Node, step *Step, inputs []graph.ValueInfo, splitValu
 			step.Axis = attribute.Int
 		case "num_outputs":
 			step.NumOutputs, step.NumOutputsSet = attribute.Int, true
+		case "split":
+			step.Split, step.SplitSet = slices.Clone(attribute.Ints), true
 		}
 	}
 
 	numOutputs := len(step.Outputs)
 	hasSplit := len(step.Inputs) > 1 && step.Inputs[1] >= 0
+	if step.SchemaVersion < 13 && step.SplitSet {
+		hasSplit = true
+		splitValues = step.Split
+		splitKnown = true
+	}
+
 	if step.SchemaVersion == 18 {
 		if hasSplit && step.NumOutputsSet {
 			return nil, fmt.Errorf("%w: Split-18 forbids setting both split input and num_outputs attribute", graph.ErrInvalidModel)
@@ -326,7 +338,7 @@ func inferSplit(node graph.Node, step *Step, inputs []graph.ValueInfo, splitValu
 		}
 	}
 
-	if hasSplit {
+	if len(step.Inputs) > 1 && step.Inputs[1] >= 0 {
 		if inputs[1].DataType != tensor.Invalid && inputs[1].DataType != tensor.Int64 {
 			return nil, fmt.Errorf("%w: Split split input must be int64", graph.ErrInvalidModel)
 		}

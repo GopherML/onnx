@@ -17,38 +17,63 @@ import (
 
 func TestCapabilitiesCanonicalManifest(t *testing.T) {
 	records := Capabilities()
-	if len(records) != 114 {
+	if len(records) != 88 {
 		t.Fatalf("capability count = %d", len(records))
 	}
 
+	registry, err := operators.NewRegistry(records)
+	if err != nil {
+		t.Fatalf("NewRegistry() error = %v", err)
+	}
+
 	implemented := 0
+	seenOps := make(map[string]int64)
 	for _, record := range records {
-		if record.MinOpset != record.MaxOpset || !profile.Accepts(8, record.Domain, record.MinOpset) {
-			t.Fatalf("untested interval: %+v", record)
+		if record.MinOpset > record.MaxOpset {
+			t.Fatalf("invalid interval: %+v", record)
+		}
+
+		for opset := record.MinOpset; opset <= record.MaxOpset; opset++ {
+			if !profile.Accepts(8, record.Domain, opset) {
+				t.Fatalf("untested opset %d in record: %+v", opset, record)
+			}
+		}
+
+		if prev, exists := seenOps[record.Operator]; !exists || record.MinOpset < prev {
+			seenOps[record.Operator] = record.MinOpset
 		}
 
 		if record.Status == "implemented" {
 			implemented++
-			if record.MinOpset == 20 && record.Task != "ONNX-07" && record.Task != "ONNX-12" && record.Task != "ONNX-15" && record.Task != "ONNX-16" {
-				t.Fatalf("unexpected opset-20 profile task: %+v", record)
-			}
-
-			if record.MinOpset == 17 && record.Task != "RT-17" && record.Task != "ONNX-12" && record.Task != "ONNX-15" && record.Task != "ONNX-16" && !(record.Operator == "LayerNormalization" && record.Task == "RT-19") {
-				t.Fatalf("unexpected profile task: %+v", record)
-			}
-
-			if record.MinOpset == 13 && (record.Operator == "Identity" && record.Task != "RT-07" || record.Operator != "Identity" && record.Task != "RT-09" && record.Task != "RT-12" && record.Task != "RT-13" && record.Task != "ONNX-12" && record.Task != "ONNX-15" && record.Task != "ONNX-16") {
-				t.Fatalf("unexpected implemented operator: %+v", record)
-			}
 		}
 
-		if record.Operator == "Constant" && (len(record.Attributes) != 5 || record.Attributes["value"].Required) {
+		if record.Operator == "Constant" && record.SchemaVersion >= 12 && (len(record.Attributes) != 5 || record.Attributes["value"].Required) {
 			t.Fatalf("Constant forms differ: %+v", record)
 		}
 	}
 
-	if implemented != 114 {
+	if implemented != 88 {
 		t.Fatalf("implemented count = %d", implemented)
+	}
+
+	for op, minOpset := range seenOps {
+		wantMin := int64(11)
+		switch op {
+		case "LayerNormalization":
+			wantMin = 17
+		case "Gelu":
+			wantMin = 20
+		}
+
+		if minOpset != wantMin {
+			t.Fatalf("operator %s minOpset = %d, want %d", op, minOpset, wantMin)
+		}
+
+		for opset := wantMin; opset <= 20; opset++ {
+			if _, resolveErr := registry.Resolve("", op, opset); resolveErr != nil {
+				t.Fatalf("Resolve(%q, %d) error = %v", op, opset, resolveErr)
+			}
+		}
 	}
 
 	data, err := os.ReadFile("capabilities.json")
@@ -81,19 +106,19 @@ func TestCapabilitiesCanonicalManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if len(manifest.Profiles) != 3 {
-		t.Fatal("manifest must list exactly three tested profiles")
+	if len(manifest.Profiles) != 5 {
+		t.Fatal("manifest must list exactly five IR profiles (IR 6..10)")
 	}
 
 	for ir := int64(1); ir <= 12; ir++ {
 		for opset := int64(1); opset <= 25; opset++ {
 			listed := false
 			for _, entry := range manifest.Profiles {
-				if entry.MinOpset != entry.MaxOpset || entry.Domain != "" || entry.Status != "partial_runtime" {
+				if entry.MinOpset > entry.MaxOpset || entry.Domain != "" || entry.Status != "partial_runtime" {
 					t.Fatalf("invalid tested profile: %+v", entry)
 				}
 
-				listed = listed || entry.IRVersion == ir && entry.MinOpset == opset
+				listed = listed || entry.IRVersion == ir && entry.MinOpset <= opset && opset <= entry.MaxOpset
 			}
 			if listed != profile.Accepts(ir, "", opset) || profile.Accepts(ir, "ai.onnx", opset) {
 				t.Fatalf("manifest/version policy differs at IR %d import %d", ir, opset)
@@ -101,8 +126,8 @@ func TestCapabilitiesCanonicalManifest(t *testing.T) {
 		}
 	}
 
-	if manifest.Weights.Status != "implemented" || manifest.Weights.Task != "RT-14" || !slices.Equal(manifest.Weights.Storage, []string{"inline", "external"}) || !slices.Equal(manifest.Weights.DataTypes, []string{"float32", "int64"}) || len(manifest.Weights.Restrictions) == 0 || !slices.Contains(manifest.Unsupported, "external_checksum_metadata") || slices.Contains(manifest.Unsupported, "external_data_until_RT-14") {
-		t.Fatal("external weight manifest status or restrictions differ")
+	if manifest.Weights.Status != "implemented" || manifest.Weights.Task != "RT-14" || !slices.Equal(manifest.Weights.Storage, []string{"inline", "external"}) || !slices.Equal(manifest.Weights.DataTypes, []string{"float32", "int64"}) || len(manifest.Weights.Restrictions) == 0 || !slices.Contains(manifest.Unsupported, "external_checksum_metadata") || slices.Contains(manifest.Unsupported, "external_data_until_RT-14") || slices.Contains(manifest.Unsupported, "dynamic_nonleading_input_dimensions") {
+		t.Fatal("external weight or dynamic-dim manifest status differs")
 	}
 }
 
@@ -130,13 +155,28 @@ func TestCapabilitiesDeepCopies(t *testing.T) {
 	}
 
 	second := Capabilities()
-	if second[0].Operator != "Identity" || second[0].DataTypes[0] != "float32" || second[1].Attributes["value"].Type != "TENSOR" {
+	var constantRecord *Capability
+	for index := range second {
+		if second[index].Operator == "Constant" && second[index].SchemaVersion >= 12 {
+			constantRecord = &second[index]
+			break
+		}
+	}
+
+	if second[0].Operator != "Identity" || second[0].DataTypes[0] != "float32" || constantRecord == nil || constantRecord.Attributes["value"].Type != "TENSOR" {
 		t.Fatal("returned records mutated canonical manifest")
 	}
 
 	for _, record := range second {
-		if record.Operator == "Softmax" && string(record.Attributes["axis"].Default) != "-1" {
-			t.Fatal("returned default shared storage")
+		if record.Operator == "Softmax" {
+			want := "-1"
+			if record.SchemaVersion < 13 {
+				want = "1"
+			}
+
+			if string(record.Attributes["axis"].Default) != want {
+				t.Fatal("returned default shared storage")
+			}
 		}
 	}
 

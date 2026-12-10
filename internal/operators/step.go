@@ -8,7 +8,7 @@ import (
 )
 
 // fixedStepBytes bounds scalar payload, including both CNN configs and version flags.
-const fixedStepBytes int64 = 256
+const fixedStepBytes int64 = 288
 
 // Step identifies a resolved node and value-table slots. Empty optional slots
 // use -1. Gemm coefficients and Softmax axis contain resolved ONNX defaults.
@@ -33,6 +33,7 @@ type Step struct {
 	ShapeEndSet       bool
 	Axis              int64
 	Axes              []int64
+	AxesSet           bool
 	KeepDims          bool
 	NoopWithEmptyAxes bool
 	Alpha             float32
@@ -40,6 +41,8 @@ type Step struct {
 	Approximate       string
 	Permutation       []int64
 	PermutationSet    bool
+	Split             []int64
+	SplitSet          bool
 	NumOutputs        int64
 	NumOutputsSet     bool
 	FillType          tensor.DataType
@@ -57,5 +60,6 @@ func (s Step) clone() (out Step) {
 	out.Outputs = slices.Clone(s.Outputs)
 	out.Axes = slices.Clone(s.Axes)
 	out.Permutation = slices.Clone(s.Permutation)
+	out.Split = slices.Clone(s.Split)
 	return out
 }

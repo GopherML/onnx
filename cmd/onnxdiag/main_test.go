@@ -115,11 +115,11 @@ func Test_Analyzer_GapClassifications(t *testing.T) {
 
 	tests := []testcase{
 		{
-			name: "unsupported op and opset and non-leading dynamic dim",
+			name: "unsupported op and opset with non-leading dynamic dim",
 			model: &onnxpb.ModelProto{
-				IrVersion: proto.Int64(7),
+				IrVersion: proto.Int64(5),
 				OpsetImport: []*onnxpb.OperatorSetIdProto{
-					{Domain: proto.String(""), Version: proto.Int64(14)},
+					{Domain: proto.String(""), Version: proto.Int64(10)},
 				},
 				Graph: &onnxpb.GraphProto{
 					Name: proto.String("gap_probe"),
@@ -148,7 +148,7 @@ func Test_Analyzer_GapClassifications(t *testing.T) {
 				"Identity": ClassUnsupportedOpset,
 			},
 			wantNonLeadingAxis: []int{1},
-			wantLoadErrorSub:   "ir_version 7",
+			wantLoadErrorSub:   "ir_version 5",
 		},
 		{
 			name: "unsupported attr and unsupported dtype at valid profile",

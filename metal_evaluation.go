@@ -380,6 +380,10 @@ func (m *metalEvaluation) trySoftmax(e *evaluation, step operators.Step) (handle
 		return false, nil
 	}
 
+	if step.SchemaVersion < 13 && axis < len(inShape)-1 {
+		return false, nil
+	}
+
 	if err = m.validateAndReserve(e, inShape); err != nil {
 		return true, err
 	}
@@ -1179,7 +1183,16 @@ func (m *metalEvaluation) tryShapeView(e *evaluation, step operators.Step) (hand
 	}
 
 	var axes []int64
-	if len(step.Inputs) > 1 && step.Inputs[1] >= 0 {
+	if step.SchemaVersion < 13 && (step.Operator == "Squeeze" || step.Operator == "Unsqueeze") && step.AxesSet {
+		count := int64(len(step.Axes))
+		if count > int64(e.plan.limits.MaxRank) ||
+			(step.Operator == "Squeeze" && count > int64(len(inShape))) ||
+			(step.Operator == "Unsqueeze" && count > int64(e.plan.limits.MaxRank-len(inShape))) {
+			return false, nil
+		}
+
+		axes = step.Axes
+	} else if len(step.Inputs) > 1 && step.Inputs[1] >= 0 {
 		axesTensor := e.storage.values[step.Inputs[1]]
 		if axesTensor == nil || axesTensor.DataType() != Int64 || axesTensor.Rank() != 1 {
 			return false, nil
@@ -1203,7 +1216,8 @@ func (m *metalEvaluation) tryShapeView(e *evaluation, step operators.Step) (hand
 	case "Flatten":
 		outShape, err = tensor.FlattenShape(inShape, step.Axis)
 	case "Squeeze":
-		if len(step.Inputs) == 1 || step.Inputs[1] < 0 {
+		omitted := (step.SchemaVersion >= 13 && (len(step.Inputs) == 1 || step.Inputs[1] < 0)) || (step.SchemaVersion < 13 && !step.AxesSet)
+		if omitted {
 			for axis, dimension := range inShape {
 				if dimension == 1 {
 					axes = append(axes, int64(axis))
@@ -1967,6 +1981,9 @@ func resolveMetalSplitMeta(e *evaluation, step operators.Step, inShape []int64) 
 		if explicit, err = splitTensor.Int64Values(); err != nil {
 			return 0, nil, nil, false
 		}
+	} else if step.SchemaVersion < 13 && step.SplitSet {
+		hasSplit = true
+		explicit = step.Split
 	} else if step.SchemaVersion == 18 && step.NumOutputsSet {
 		if step.NumOutputs <= 0 || step.NumOutputs != int64(numOutputs) {
 			return 0, nil, nil, false

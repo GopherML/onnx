@@ -167,8 +167,10 @@ func TestLoadRejectsWholeModel(t *testing.T) {
 		want      error
 		node      bool
 	}{
-		{"opset", func(model *onnxpb.ModelProto) { model.OpsetImport[0].Version = proto.Int64(14) }, ErrUnsupported, false},
-		{"ir", func(model *onnxpb.ModelProto) { model.IrVersion = proto.Int64(9) }, ErrUnsupported, false},
+		{"opset low", func(model *onnxpb.ModelProto) { model.OpsetImport[0].Version = proto.Int64(10) }, ErrUnsupported, false},
+		{"opset high", func(model *onnxpb.ModelProto) { model.OpsetImport[0].Version = proto.Int64(21) }, ErrUnsupported, false},
+		{"ir low", func(model *onnxpb.ModelProto) { model.IrVersion = proto.Int64(5) }, ErrUnsupported, false},
+		{"ir high", func(model *onnxpb.ModelProto) { model.IrVersion = proto.Int64(11) }, ErrUnsupported, false},
 		{"missing input reference", func(model *onnxpb.ModelProto) { model.Graph.Node[0].Input[0] = "absent" }, ErrInvalidModel, false},
 		{"unused planned node", func(model *onnxpb.ModelProto) {
 			model.Graph.Node = append(model.Graph.Node, &onnxpb.NodeProto{OpType: proto.String("GlobalAveragePool"), Input: []string{"x"}, Output: []string{"unused"}})
@@ -178,9 +180,6 @@ func TestLoadRejectsWholeModel(t *testing.T) {
 		}, ErrUnsupported, true},
 		{"external tensor", func(model *onnxpb.ModelProto) {
 			model.Graph.Initializer = []*onnxpb.TensorProto{{Name: proto.String("stored"), DataType: proto.Int32(1), DataLocation: onnxpb.TensorProto_EXTERNAL.Enum(), ExternalData: []*onnxpb.StringStringEntryProto{{Key: proto.String("location"), Value: proto.String("weights")}}}}
-		}, ErrUnsupported, false},
-		{"dynamic nonleading input", func(model *onnxpb.ModelProto) {
-			model.Graph.Input[0].Type.GetTensorType().Shape.Dim[1].Value = &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "M"}
 		}, ErrUnsupported, false},
 		{"unknown input rank", func(model *onnxpb.ModelProto) { model.Graph.Input[0].Type.GetTensorType().Shape = nil }, ErrUnsupported, false},
 	}

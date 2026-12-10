@@ -15,8 +15,9 @@ func validateEnvelope(model *onnxpb.ModelProto) (err error) {
 		return fmt.Errorf("model ir_version: %w: required field missing", ErrInvalidModel)
 	}
 
-	if model.GetIrVersion() != 8 {
-		return fmt.Errorf("model ir_version %d: %w: require IR 8", model.GetIrVersion(), ErrUnsupported)
+	ir := model.GetIrVersion()
+	if ir < 6 || ir > 10 {
+		return fmt.Errorf("model ir_version %d: %w: require IR 6..10", ir, ErrUnsupported)
 	}
 
 	if len(model.OpsetImport) == 0 {
@@ -35,8 +36,8 @@ func validateEnvelope(model *onnxpb.ModelProto) (err error) {
 		}
 
 		seen[domain] = true
-		if !profile.Accepts(model.GetIrVersion(), domain, imported.GetVersion()) {
-			return fmt.Errorf("model opset_import[%d] domain %q version %d: %w: require empty domain opset 13, 17, or 20", index, domain, imported.GetVersion(), ErrUnsupported)
+		if !profile.Accepts(ir, domain, imported.GetVersion()) {
+			return fmt.Errorf("model opset_import[%d] domain %q version %d: %w: require empty domain opset 11..20", index, domain, imported.GetVersion(), ErrUnsupported)
 		}
 	}
 

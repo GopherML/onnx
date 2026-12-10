@@ -180,6 +180,15 @@ func newShapeCall(step operators.Step, inputs []*tensor.Tensor, limits Limits) (
 		c.workspace = int64(inputs[0].Rank()) * 8
 	}
 
+	if step.SchemaVersion < 13 && (step.Operator == "Squeeze" || step.Operator == "Unsqueeze") && step.AxesSet {
+		count := int64(len(step.Axes))
+		if count > int64(limits.MaxRank) || step.Operator == "Squeeze" && count > int64(inputs[0].Rank()) || step.Operator == "Unsqueeze" && count > int64(limits.MaxRank-inputs[0].Rank()) {
+			return nil, fmt.Errorf("%w: shape or axes length exceeds applicable rank", ErrLimit)
+		}
+
+		c.axes = slices.Clone(step.Axes)
+	}
+
 	if len(inputs) > 1 && inputs[1] != nil && step.Operator != "Concat" {
 		if inputs[1].DataType() != Int64 {
 			return nil, fmt.Errorf("%w: %s input 1 must be int64", ErrInvalidModel, step.Operator)
@@ -365,7 +374,9 @@ func (c *shapeCall) planShape(ctx context.Context, left []int64) (err error) {
 	case "Reshape":
 		c.shape, err = operators.ResolveReshapeMode(left, c.axes, c.step.AllowZero)
 	case "Squeeze":
-		if len(c.inputs) == 1 || c.inputs[1] == nil {
+		omitted := (c.step.SchemaVersion >= 13 && (len(c.inputs) == 1 || c.inputs[1] == nil)) || (c.step.SchemaVersion < 13 && !c.step.AxesSet)
+		if omitted {
+			c.axes = nil
 			for axis, dimension := range left {
 				if dimension == 1 {
 					c.axes = append(c.axes, int64(axis))

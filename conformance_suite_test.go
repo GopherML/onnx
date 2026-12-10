@@ -110,7 +110,7 @@ func TestConformanceSuite(t *testing.T) {
 			}
 		})
 	}
-	if !maps.Equal(counts, map[string]int{"agreement": 87, "extension": 1, "difference": 4, "unsupported": 4}) {
+	if !maps.Equal(counts, map[string]int{"agreement": 91, "extension": 1, "difference": 4}) {
 		t.Fatalf("case classification counts changed: %v", counts)
 	}
 

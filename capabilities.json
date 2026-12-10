@@ -14,23 +14,37 @@
   },
   "profiles": [
     {
-      "ir_version": 8,
+      "ir_version": 6,
       "domain": "",
-      "min_opset": 13,
-      "max_opset": 13,
+      "min_opset": 11,
+      "max_opset": 20,
+      "status": "partial_runtime"
+    },
+    {
+      "ir_version": 7,
+      "domain": "",
+      "min_opset": 11,
+      "max_opset": 20,
       "status": "partial_runtime"
     },
     {
       "ir_version": 8,
       "domain": "",
-      "min_opset": 17,
-      "max_opset": 17,
+      "min_opset": 11,
+      "max_opset": 20,
       "status": "partial_runtime"
     },
     {
-      "ir_version": 8,
+      "ir_version": 9,
       "domain": "",
-      "min_opset": 20,
+      "min_opset": 11,
+      "max_opset": 20,
+      "status": "partial_runtime"
+    },
+    {
+      "ir_version": 10,
+      "domain": "",
+      "min_opset": 11,
       "max_opset": 20,
       "status": "partial_runtime"
     }
@@ -45,7 +59,6 @@
     "sequence_map_optional_values",
     "unsupported_dtypes",
     "tensor_segments",
-    "dynamic_nonleading_input_dimensions",
     "unknown_input_rank",
     "external_checksum_metadata",
     "unknown_external_metadata_keys"
@@ -75,9 +88,9 @@
     {
       "domain": "",
       "operator": "Identity",
-      "schema_version": 13,
-      "min_opset": 13,
-      "max_opset": 13,
+      "schema_version": 1,
+      "min_opset": 11,
+      "max_opset": 12,
       "status": "implemented",
       "task": "RT-07",
       "data_types": [
@@ -103,12 +116,153 @@
     },
     {
       "domain": "",
+      "operator": "Identity",
+      "schema_version": 13,
+      "min_opset": 13,
+      "max_opset": 15,
+      "status": "implemented",
+      "task": "RT-07",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "static planning and serial execution; session lifecycle implemented by RT-08",
+        "dense float32/int64; arbitrary rank including scalar/empty; output shape/type preserved",
+        "requested outputs own independent copies, including Identity aliases"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Identity",
+      "schema_version": 16,
+      "min_opset": 16,
+      "max_opset": 20,
+      "status": "implemented",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "static planning and serial execution; session lifecycle implemented by RT-08",
+        "dense float32/int64; arbitrary rank including scalar/empty; output shape/type preserved",
+        "requested outputs own independent copies, including Identity aliases"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Constant",
+      "schema_version": 11,
+      "min_opset": 11,
+      "max_opset": 11,
+      "status": "implemented",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 0,
+        "max": 0,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "value": {
+          "type": "TENSOR",
+          "required": false
+        }
+      },
+      "restrictions": [
+        "dense float32/int64 value tensor attribute; arbitrary tensor rank including scalar/empty",
+        "reject sparse/string/other forms; materialization shares aggregate load and initializer budgets"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Constant",
+      "schema_version": 12,
+      "min_opset": 12,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 0,
+        "max": 0,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "value": {
+          "type": "TENSOR",
+          "required": false
+        },
+        "value_float": {
+          "type": "FLOAT",
+          "required": false
+        },
+        "value_floats": {
+          "type": "FLOATS",
+          "required": false
+        },
+        "value_int": {
+          "type": "INT",
+          "required": false
+        },
+        "value_ints": {
+          "type": "INTS",
+          "required": false
+        }
+      },
+      "restrictions": [
+        "exactly one dense float32/int64 tensor, float/int scalar or float/int vector attribute; exact int64 storage",
+        "arbitrary tensor rank including scalar/empty; reject sparse/string/other forms",
+        "scalar/list materialization shares aggregate load and initializer budgets"
+      ]
+    },
+    {
+      "domain": "",
       "operator": "Constant",
       "schema_version": 13,
       "min_opset": 13,
-      "max_opset": 13,
+      "max_opset": 20,
       "status": "implemented",
-      "task": "RT-09",
+      "task": "ONNX-07",
       "data_types": [
         "float32",
         "int64"
@@ -154,9 +308,87 @@
     {
       "domain": "",
       "operator": "Add",
+      "schema_version": 7,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "RT-09",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 multidirectional broadcasting, including scalars/empty dimensions"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Add",
       "schema_version": 13,
       "min_opset": 13,
       "max_opset": 13,
+      "status": "implemented",
+      "task": "RT-09",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 multidirectional broadcasting, including scalars/empty dimensions"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Add",
+      "schema_version": 14,
+      "min_opset": 14,
+      "max_opset": 20,
+      "status": "implemented",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 multidirectional broadcasting, including scalars/empty dimensions"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Sub",
+      "schema_version": 7,
+      "min_opset": 11,
+      "max_opset": 12,
       "status": "implemented",
       "task": "RT-09",
       "data_types": [
@@ -205,6 +437,58 @@
     },
     {
       "domain": "",
+      "operator": "Sub",
+      "schema_version": 14,
+      "min_opset": 14,
+      "max_opset": 20,
+      "status": "implemented",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 multidirectional broadcasting, including scalars/empty dimensions"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Mul",
+      "schema_version": 7,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "RT-09",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 multidirectional broadcasting, including scalars/empty dimensions"
+      ]
+    },
+    {
+      "domain": "",
       "operator": "Mul",
       "schema_version": 13,
       "min_opset": 13,
@@ -227,6 +511,58 @@
       "attributes": {},
       "restrictions": [
         "float32 multidirectional broadcasting, including scalars/empty dimensions"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Mul",
+      "schema_version": 14,
+      "min_opset": 14,
+      "max_opset": 20,
+      "status": "implemented",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 multidirectional broadcasting, including scalars/empty dimensions"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Div",
+      "schema_version": 7,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "RT-09",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 multidirectional broadcasting; IEEE division by zero"
       ]
     },
     {
@@ -257,12 +593,64 @@
     },
     {
       "domain": "",
+      "operator": "Div",
+      "schema_version": 14,
+      "min_opset": 14,
+      "max_opset": 20,
+      "status": "implemented",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 multidirectional broadcasting; IEEE division by zero"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "MatMul",
+      "schema_version": 9,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 rank >= 1; vector promotion and batch broadcasting; empty contractions"
+      ]
+    },
+    {
+      "domain": "",
       "operator": "MatMul",
       "schema_version": 13,
       "min_opset": 13,
-      "max_opset": 13,
+      "max_opset": 20,
       "status": "implemented",
-      "task": "RT-09",
+      "task": "ONNX-07",
       "data_types": [
         "float32"
       ],
@@ -284,11 +672,61 @@
     {
       "domain": "",
       "operator": "Gemm",
+      "schema_version": 11,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 3,
+        "optional_slots": [
+          2
+        ]
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "alpha": {
+          "type": "FLOAT",
+          "required": false,
+          "default": 1.0
+        },
+        "beta": {
+          "type": "FLOAT",
+          "required": false,
+          "default": 1.0
+        },
+        "transA": {
+          "type": "INT",
+          "required": false,
+          "default": 0
+        },
+        "transB": {
+          "type": "INT",
+          "required": false,
+          "default": 0
+        }
+      },
+      "restrictions": [
+        "float32 rank-two A/B; optional scalar/vector/row/column/full C with unidirectional broadcast",
+        "transA/transB restricted to 0/1; alpha/beta default 1, including nonfinite coefficients"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Gemm",
       "schema_version": 13,
       "min_opset": 13,
-      "max_opset": 13,
+      "max_opset": 20,
       "status": "implemented",
-      "task": "RT-09",
+      "task": "ONNX-07",
       "data_types": [
         "float32"
       ],
@@ -334,6 +772,32 @@
     {
       "domain": "",
       "operator": "Relu",
+      "schema_version": 6,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "RT-09",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 arbitrary rank including scalar/empty; propagate NaN; negative zero becomes positive zero"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Relu",
       "schema_version": 13,
       "min_opset": 13,
       "max_opset": 13,
@@ -359,12 +823,90 @@
     },
     {
       "domain": "",
+      "operator": "Relu",
+      "schema_version": 14,
+      "min_opset": 14,
+      "max_opset": 20,
+      "status": "implemented",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 arbitrary rank including scalar/empty; propagate NaN; negative zero becomes positive zero"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Sigmoid",
+      "schema_version": 6,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 arbitrary rank including scalar/empty"
+      ]
+    },
+    {
+      "domain": "",
       "operator": "Sigmoid",
       "schema_version": 13,
       "min_opset": 13,
-      "max_opset": 13,
+      "max_opset": 20,
       "status": "implemented",
-      "task": "RT-09",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 arbitrary rank including scalar/empty"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Tanh",
+      "schema_version": 6,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "ONNX-07",
       "data_types": [
         "float32"
       ],
@@ -388,9 +930,9 @@
       "operator": "Tanh",
       "schema_version": 13,
       "min_opset": 13,
-      "max_opset": 13,
+      "max_opset": 20,
       "status": "implemented",
-      "task": "RT-09",
+      "task": "ONNX-07",
       "data_types": [
         "float32"
       ],
@@ -412,11 +954,44 @@
     {
       "domain": "",
       "operator": "Softmax",
+      "schema_version": 11,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "axis": {
+          "type": "INT",
+          "required": false,
+          "default": 1
+        }
+      },
+      "restrictions": [
+        "float32 rank >= 1; axis default 1; coerces to 2D [prod(dims[:axis]), prod(dims[axis:])] for softmax along axis 1",
+        "empty tensor accepted after axis validation as explicit reference extension; nonfinite slices preserve NaN behavior"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Softmax",
       "schema_version": 13,
       "min_opset": 13,
-      "max_opset": 13,
+      "max_opset": 20,
       "status": "implemented",
-      "task": "RT-09",
+      "task": "ONNX-07",
       "data_types": [
         "float32"
       ],
@@ -445,11 +1020,11 @@
     {
       "domain": "",
       "operator": "Flatten",
-      "schema_version": 13,
-      "min_opset": 13,
-      "max_opset": 13,
+      "schema_version": 11,
+      "min_opset": 11,
+      "max_opset": 12,
       "status": "implemented",
-      "task": "RT-12",
+      "task": "ONNX-07",
       "data_types": [
         "float32",
         "int64"
@@ -474,6 +1049,68 @@
       "restrictions": [
         "type preserving; split axis in [-rank,rank], default 1",
         "explicit concrete products for empty prefixes; documented evaluator rejection difference"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Flatten",
+      "schema_version": 13,
+      "min_opset": 13,
+      "max_opset": 20,
+      "status": "implemented",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "axis": {
+          "type": "INT",
+          "required": false,
+          "default": 1
+        }
+      },
+      "restrictions": [
+        "type preserving; split axis in [-rank,rank], default 1",
+        "explicit concrete products for empty prefixes; documented evaluator rejection difference"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Reshape",
+      "schema_version": 5,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "RT-12",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "int64 rank-one shape input; schema-13 zero/-1 policy",
+        "reject allowzero and ambiguous zero-product inference"
       ]
     },
     {
@@ -506,12 +1143,79 @@
     },
     {
       "domain": "",
+      "operator": "Reshape",
+      "schema_version": 14,
+      "min_opset": 14,
+      "max_opset": 20,
+      "status": "implemented",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "allowzero": {
+          "type": "INT",
+          "required": false,
+          "default": 0
+        }
+      },
+      "restrictions": [
+        "int64 rank-one shape input; at most one inferred -1; equal element counts",
+        "allowzero=0 copies input dimensions; allowzero=1 uses literal zeros and forbids any -1 with zero",
+        "reject ambiguous zero-product inference"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Transpose",
+      "schema_version": 1,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "perm": {
+          "type": "INTS",
+          "required": false
+        }
+      },
+      "restrictions": [
+        "type preserving; perm defaults to reverse; complete unique nonnegative permutation"
+      ]
+    },
+    {
+      "domain": "",
       "operator": "Transpose",
       "schema_version": 13,
       "min_opset": 13,
-      "max_opset": 13,
+      "max_opset": 20,
       "status": "implemented",
-      "task": "RT-12",
+      "task": "ONNX-07",
       "data_types": [
         "float32",
         "int64"
@@ -539,11 +1243,44 @@
     {
       "domain": "",
       "operator": "Squeeze",
+      "schema_version": 11,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "axes": {
+          "type": "INTS",
+          "required": false
+        }
+      },
+      "restrictions": [
+        "optional INTS axes attribute; omitted axes remove all unit dimensions",
+        "explicit axes must be unique and name unit dimensions; explicit empty axes are identity"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Squeeze",
       "schema_version": 13,
       "min_opset": 13,
-      "max_opset": 13,
+      "max_opset": 20,
       "status": "implemented",
-      "task": "RT-12",
+      "task": "ONNX-07",
       "data_types": [
         "float32",
         "int64"
@@ -569,11 +1306,43 @@
     {
       "domain": "",
       "operator": "Unsqueeze",
+      "schema_version": 11,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "axes": {
+          "type": "INTS",
+          "required": true
+        }
+      },
+      "restrictions": [
+        "required INTS axes attribute; unique axes normalized in output rank"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Unsqueeze",
       "schema_version": 13,
       "min_opset": 13,
-      "max_opset": 13,
+      "max_opset": 20,
       "status": "implemented",
-      "task": "RT-12",
+      "task": "ONNX-07",
       "data_types": [
         "float32",
         "int64"
@@ -596,9 +1365,9 @@
     {
       "domain": "",
       "operator": "Shape",
-      "schema_version": 13,
-      "min_opset": 13,
-      "max_opset": 13,
+      "schema_version": 1,
+      "min_opset": 11,
+      "max_opset": 12,
       "status": "implemented",
       "task": "RT-12",
       "data_types": [
@@ -622,12 +1391,111 @@
     },
     {
       "domain": "",
+      "operator": "Shape",
+      "schema_version": 13,
+      "min_opset": 13,
+      "max_opset": 14,
+      "status": "implemented",
+      "task": "RT-12",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "int64 vector output from concrete runtime shape; no start/end attributes"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Shape",
+      "schema_version": 15,
+      "min_opset": 15,
+      "max_opset": 20,
+      "status": "implemented",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "start": {
+          "type": "INT",
+          "required": false,
+          "default": 0
+        },
+        "end": {
+          "type": "INT",
+          "required": false
+        }
+      },
+      "restrictions": [
+        "int64 vector output from concrete runtime shape",
+        "schema-15 start/end clamp to input rank after negative indexing; start >= end yields an empty vector"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Gather",
+      "schema_version": 11,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "axis": {
+          "type": "INT",
+          "required": false,
+          "default": 0
+        }
+      },
+      "restrictions": [
+        "float32/int64 rank >= 1 data; arbitrary-rank int64 indices",
+        "negative indices supported; exact prefix/indices/suffix shape including empties"
+      ]
+    },
+    {
+      "domain": "",
       "operator": "Gather",
       "schema_version": 13,
       "min_opset": 13,
-      "max_opset": 13,
+      "max_opset": 20,
       "status": "implemented",
-      "task": "RT-12",
+      "task": "ONNX-07",
       "data_types": [
         "float32",
         "int64"
@@ -657,11 +1525,44 @@
     {
       "domain": "",
       "operator": "Concat",
+      "schema_version": 11,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 2147483647,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "axis": {
+          "type": "INT",
+          "required": true
+        }
+      },
+      "restrictions": [
+        "float32/int64 inputs of one type with equal rank >= 1 and equal non-axis dimensions; checked axis sum",
+        "required axis; nonempty variadic input list"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Concat",
       "schema_version": 13,
       "min_opset": 13,
-      "max_opset": 13,
+      "max_opset": 20,
       "status": "implemented",
-      "task": "RT-12",
+      "task": "ONNX-07",
       "data_types": [
         "float32",
         "int64"
@@ -691,10 +1592,10 @@
       "domain": "",
       "operator": "Conv",
       "schema_version": 11,
-      "min_opset": 13,
-      "max_opset": 13,
+      "min_opset": 11,
+      "max_opset": 20,
       "status": "implemented",
-      "task": "RT-13",
+      "task": "ONNX-07",
       "data_types": [
         "float32"
       ],
@@ -748,11 +1649,74 @@
     {
       "domain": "",
       "operator": "MaxPool",
-      "schema_version": 12,
-      "min_opset": 13,
-      "max_opset": 13,
+      "schema_version": 11,
+      "min_opset": 11,
+      "max_opset": 11,
       "status": "implemented",
-      "task": "RT-13",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 2,
+        "optional_slots": [
+          1
+        ]
+      },
+      "attributes": {
+        "auto_pad": {
+          "type": "STRING",
+          "required": false,
+          "default": "NOTSET"
+        },
+        "ceil_mode": {
+          "type": "INT",
+          "required": false,
+          "default": 0
+        },
+        "dilations": {
+          "type": "INTS",
+          "required": false
+        },
+        "kernel_shape": {
+          "type": "INTS",
+          "required": true
+        },
+        "pads": {
+          "type": "INTS",
+          "required": false
+        },
+        "storage_order": {
+          "type": "INT",
+          "required": false,
+          "default": 0
+        },
+        "strides": {
+          "type": "INTS",
+          "required": false
+        }
+      },
+      "restrictions": [
+        "float32 NCHW rank four; positive 2D kernel/strides/dilations; nonnegative pads",
+        "values output only; second empty slot allowed, nonempty indices unsupported",
+        "storage_order must be 0; ceil_mode must be 0/1; documented empty/nonfinite differences",
+        "auto_pad NOTSET/VALID/SAME_UPPER/SAME_LOWER; reject conflicting pads; ceil mode trims starts in right padded region"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "MaxPool",
+      "schema_version": 12,
+      "min_opset": 12,
+      "max_opset": 20,
+      "status": "implemented",
+      "task": "ONNX-07",
       "data_types": [
         "float32"
       ],
@@ -812,10 +1776,10 @@
       "domain": "",
       "operator": "AveragePool",
       "schema_version": 11,
-      "min_opset": 13,
-      "max_opset": 13,
+      "min_opset": 11,
+      "max_opset": 20,
       "status": "implemented",
-      "task": "RT-13",
+      "task": "ONNX-07",
       "data_types": [
         "float32"
       ],
@@ -868,10 +1832,10 @@
       "domain": "",
       "operator": "GlobalAveragePool",
       "schema_version": 1,
-      "min_opset": 13,
-      "max_opset": 13,
+      "min_opset": 11,
+      "max_opset": 20,
       "status": "implemented",
-      "task": "RT-13",
+      "task": "ONNX-07",
       "data_types": [
         "float32"
       ],
@@ -894,7 +1858,7 @@
       "domain": "",
       "operator": "BatchNormalization",
       "schema_version": 9,
-      "min_opset": 13,
+      "min_opset": 11,
       "max_opset": 13,
       "status": "implemented",
       "task": "RT-13",
@@ -932,10 +1896,132 @@
     },
     {
       "domain": "",
+      "operator": "BatchNormalization",
+      "schema_version": 14,
+      "min_opset": 14,
+      "max_opset": 14,
+      "status": "implemented",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 5,
+        "max": 5,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "epsilon": {
+          "type": "FLOAT",
+          "required": false,
+          "default": 9.999999747378752e-06
+        },
+        "momentum": {
+          "type": "FLOAT",
+          "required": false,
+          "default": 0.8999999761581421
+        },
+        "training_mode": {
+          "type": "INT",
+          "required": false,
+          "default": 0
+        }
+      },
+      "restrictions": [
+        "float32 rank-two or NCHW rank-four input and [C] parameters",
+        "exactly one inference output slot; reject all additional output slots and nonzero training_mode",
+        "finite nonnegative epsilon; finite momentum in [0,1] accepted but no statistics update",
+        "independent stored-statistics reference; documented evaluator/ORT differences",
+        "schema-15 inference only: training_mode=0, all five inputs float32, exactly one output slot"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "BatchNormalization",
+      "schema_version": 15,
+      "min_opset": 15,
+      "max_opset": 20,
+      "status": "implemented",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 5,
+        "max": 5,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "epsilon": {
+          "type": "FLOAT",
+          "required": false,
+          "default": 9.999999747378752e-06
+        },
+        "momentum": {
+          "type": "FLOAT",
+          "required": false,
+          "default": 0.8999999761581421
+        },
+        "training_mode": {
+          "type": "INT",
+          "required": false,
+          "default": 0
+        }
+      },
+      "restrictions": [
+        "float32 rank-two or NCHW rank-four input and [C] parameters",
+        "exactly one inference output slot; reject all additional output slots and nonzero training_mode",
+        "finite nonnegative epsilon; finite momentum in [0,1] accepted but no statistics update",
+        "independent stored-statistics reference; documented evaluator/ORT differences",
+        "schema-15 inference only: training_mode=0, all five inputs float32, exactly one output slot"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Clip",
+      "schema_version": 11,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "ONNX-12",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 3,
+        "optional_slots": [
+          1,
+          2
+        ]
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 arbitrary rank including scalar/empty; optional scalar float32 min and max inputs",
+        "omitted or empty-name bound slots leave that bound unbounded; clamps min then max; propagates NaN"
+      ]
+    },
+    {
+      "domain": "",
       "operator": "Clip",
       "schema_version": 13,
       "min_opset": 13,
-      "max_opset": 13,
+      "max_opset": 20,
       "status": "implemented",
       "task": "ONNX-12",
       "data_types": [
@@ -964,8 +2050,40 @@
       "domain": "",
       "operator": "LeakyRelu",
       "schema_version": 6,
-      "min_opset": 13,
-      "max_opset": 13,
+      "min_opset": 11,
+      "max_opset": 15,
+      "status": "implemented",
+      "task": "ONNX-12",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "alpha": {
+          "type": "FLOAT",
+          "required": false,
+          "default": 0.009999999776482582
+        }
+      },
+      "restrictions": [
+        "float32 arbitrary rank including scalar/empty; alpha defaults to float32 0.01; propagates NaN"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "LeakyRelu",
+      "schema_version": 16,
+      "min_opset": 16,
+      "max_opset": 20,
       "status": "implemented",
       "task": "ONNX-12",
       "data_types": [
@@ -995,9 +2113,35 @@
     {
       "domain": "",
       "operator": "Erf",
+      "schema_version": 9,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "ONNX-12",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 arbitrary rank including scalar/empty; propagates NaN; +Inf maps to +1 and -Inf maps to -1"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Erf",
       "schema_version": 13,
       "min_opset": 13,
-      "max_opset": 13,
+      "max_opset": 20,
       "status": "implemented",
       "task": "ONNX-12",
       "data_types": [
@@ -1021,9 +2165,35 @@
     {
       "domain": "",
       "operator": "Sqrt",
+      "schema_version": 6,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "ONNX-12",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 arbitrary rank including scalar/empty; IEEE-754 sqrt (negative maps to NaN, -0 preserved)"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Sqrt",
       "schema_version": 13,
       "min_opset": 13,
-      "max_opset": 13,
+      "max_opset": 20,
       "status": "implemented",
       "task": "ONNX-12",
       "data_types": [
@@ -1047,9 +2217,87 @@
     {
       "domain": "",
       "operator": "Pow",
+      "schema_version": 7,
+      "min_opset": 11,
+      "max_opset": 11,
+      "status": "implemented",
+      "task": "ONNX-12",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 multidirectional broadcasting, including scalars/empty dimensions; IEEE-754 pow"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Pow",
+      "schema_version": 12,
+      "min_opset": 12,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "ONNX-12",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 multidirectional broadcasting, including scalars/empty dimensions; IEEE-754 pow"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Pow",
       "schema_version": 13,
       "min_opset": 13,
-      "max_opset": 13,
+      "max_opset": 14,
+      "status": "implemented",
+      "task": "ONNX-12",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 multidirectional broadcasting, including scalars/empty dimensions; IEEE-754 pow"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Pow",
+      "schema_version": 15,
+      "min_opset": 15,
+      "max_opset": 20,
       "status": "implemented",
       "task": "ONNX-12",
       "data_types": [
@@ -1073,9 +2321,9 @@
     {
       "domain": "",
       "operator": "ReduceMean",
-      "schema_version": 13,
-      "min_opset": 13,
-      "max_opset": 13,
+      "schema_version": 11,
+      "min_opset": 11,
+      "max_opset": 12,
       "status": "implemented",
       "task": "ONNX-12",
       "data_types": [
@@ -1109,1284 +2357,9 @@
     },
     {
       "domain": "",
-      "operator": "Slice",
-      "schema_version": 13,
-      "min_opset": 13,
-      "max_opset": 13,
-      "status": "implemented",
-      "task": "ONNX-15",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 3,
-        "max": 5,
-        "optional_slots": [
-          3,
-          4
-        ]
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32/int64 rank >= 1 data; rank-one int64 starts, ends, optional axes and steps",
-        "axes normalized in [-rank, rank-1] and unique; step nonzero; exact Slice-13 clamping and negative-step reversal",
-        "arbitrary rank including empty dimensions; preserves float32 bit patterns and exact int64 values"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Split",
-      "schema_version": 13,
-      "min_opset": 13,
-      "max_opset": 13,
-      "status": "implemented",
-      "task": "ONNX-15",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 2,
-        "optional_slots": [
-          1
-        ]
-      },
-      "outputs": {
-        "min": 1,
-        "max": 2147483647,
-        "optional_slots": []
-      },
-      "attributes": {
-        "axis": {
-          "type": "INT",
-          "required": false,
-          "default": 0
-        }
-      },
-      "restrictions": [
-        "float32/int64 rank >= 1 input; axis normalized in [-rank, rank-1] (default 0); nonempty output slots",
-        "optional rank-one int64 split input with nonnegative entries summing to dim[axis]; omitted split requires even division"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "ConstantOfShape",
-      "schema_version": 9,
-      "min_opset": 13,
-      "max_opset": 13,
-      "status": "implemented",
-      "task": "ONNX-15",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "value": {
-          "type": "TENSOR",
-          "required": false,
-          "default": [
-            0.0
-          ]
-        }
-      },
-      "restrictions": [
-        "rank-one nonnegative int64 shape input; empty [0] input produces rank-0 scalar output",
-        "optional single-element dense float32/int64 value tensor attribute (default float32 [0.0]); enforces rank/dim/byte limits"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Cast",
-      "schema_version": 13,
-      "min_opset": 13,
-      "max_opset": 13,
-      "status": "implemented",
-      "task": "ONNX-16",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "to": {
-          "type": "INT",
-          "required": true
-        }
-      },
-      "restrictions": [
-        "float32/int64 arbitrary rank including scalar/empty; to restricted to TensorProto.DataType 1 (FLOAT) or 7 (INT64)",
-        "preserves input shape and float32 bit patterns on same-dtype copy; int64->float32 uses IEEE-754 float32(v) and float32->int64 truncates toward zero"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Pad",
-      "schema_version": 13,
-      "min_opset": 13,
-      "max_opset": 13,
-      "status": "implemented",
-      "task": "ONNX-16",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 3,
-        "optional_slots": [
-          2
-        ]
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "mode": {
-          "type": "STRING",
-          "required": false,
-          "default": "constant"
-        }
-      },
-      "restrictions": [
-        "float32/int64 arbitrary rank including scalar/empty; rank-one int64 pads of length 2*rank; optional rank-0 constant_value matching data dtype",
-        "mode restricted to constant (default), reflect, or edge (wrap unsupported); negative pads supported; preserves float32 bit patterns and exact int64 values"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Expand",
-      "schema_version": 13,
-      "min_opset": 13,
-      "max_opset": 13,
-      "status": "implemented",
-      "task": "ONNX-16",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 2,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32/int64 arbitrary rank including scalar/empty; rank-one nonnegative int64 shape input",
-        "multidirectional NumPy-style broadcasting with input shape; preserves float32 bit patterns and exact int64 values"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Identity",
-      "schema_version": 16,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-17",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "static planning and serial execution; session lifecycle implemented by RT-08",
-        "dense float32/int64; arbitrary rank including scalar/empty; output shape/type preserved",
-        "requested outputs own independent copies, including Identity aliases"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Constant",
-      "schema_version": 13,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-17",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 0,
-        "max": 0,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "value": {
-          "type": "TENSOR",
-          "required": false
-        },
-        "value_float": {
-          "type": "FLOAT",
-          "required": false
-        },
-        "value_floats": {
-          "type": "FLOATS",
-          "required": false
-        },
-        "value_int": {
-          "type": "INT",
-          "required": false
-        },
-        "value_ints": {
-          "type": "INTS",
-          "required": false
-        }
-      },
-      "restrictions": [
-        "exactly one dense float32/int64 tensor, float/int scalar or float/int vector attribute; exact int64 storage",
-        "arbitrary tensor rank including scalar/empty; reject sparse/string/other forms",
-        "scalar/list materialization shares aggregate load and initializer budgets"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Add",
-      "schema_version": 14,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-17",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 2,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 multidirectional broadcasting, including scalars/empty dimensions"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Sub",
-      "schema_version": 14,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-17",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 2,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 multidirectional broadcasting, including scalars/empty dimensions"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Mul",
-      "schema_version": 14,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-17",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 2,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 multidirectional broadcasting, including scalars/empty dimensions"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Div",
-      "schema_version": 14,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-17",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 2,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 multidirectional broadcasting; IEEE division by zero"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "MatMul",
-      "schema_version": 13,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-17",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 2,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 rank >= 1; vector promotion and batch broadcasting; empty contractions"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Gemm",
-      "schema_version": 13,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-17",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 3,
-        "optional_slots": [
-          2
-        ]
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "alpha": {
-          "type": "FLOAT",
-          "required": false,
-          "default": 1.0
-        },
-        "beta": {
-          "type": "FLOAT",
-          "required": false,
-          "default": 1.0
-        },
-        "transA": {
-          "type": "INT",
-          "required": false,
-          "default": 0
-        },
-        "transB": {
-          "type": "INT",
-          "required": false,
-          "default": 0
-        }
-      },
-      "restrictions": [
-        "float32 rank-two A/B; optional scalar/vector/row/column/full C with unidirectional broadcast",
-        "transA/transB restricted to 0/1; alpha/beta default 1, including nonfinite coefficients"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Relu",
-      "schema_version": 14,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-17",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 arbitrary rank including scalar/empty; propagate NaN; negative zero becomes positive zero"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Sigmoid",
-      "schema_version": 13,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-17",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 arbitrary rank including scalar/empty"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Tanh",
-      "schema_version": 13,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-17",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 arbitrary rank including scalar/empty"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Softmax",
-      "schema_version": 13,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-17",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "axis": {
-          "type": "INT",
-          "required": false,
-          "default": -1
-        }
-      },
-      "restrictions": [
-        "float32 rank >= 1; axis default -1",
-        "empty tensor accepted after axis validation as explicit reference extension; nonfinite slices preserve NaN behavior"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Flatten",
-      "schema_version": 13,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-17",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "axis": {
-          "type": "INT",
-          "required": false,
-          "default": 1
-        }
-      },
-      "restrictions": [
-        "type preserving; split axis in [-rank,rank], default 1",
-        "explicit concrete products for empty prefixes; documented evaluator rejection difference"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Reshape",
-      "schema_version": 14,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-17",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 2,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "allowzero": {
-          "type": "INT",
-          "required": false,
-          "default": 0
-        }
-      },
-      "restrictions": [
-        "int64 rank-one shape input; at most one inferred -1; equal element counts",
-        "allowzero=0 copies input dimensions; allowzero=1 uses literal zeros and forbids any -1 with zero",
-        "reject ambiguous zero-product inference"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Transpose",
-      "schema_version": 13,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-17",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "perm": {
-          "type": "INTS",
-          "required": false
-        }
-      },
-      "restrictions": [
-        "type preserving; perm defaults to reverse; complete unique nonnegative permutation"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Squeeze",
-      "schema_version": 13,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-17",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 2,
-        "optional_slots": [
-          1
-        ]
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "optional int64 rank-one axes input; omitted axes remove all unit dimensions",
-        "explicit axes must be unique and name unit dimensions; explicit empty axes are identity"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Unsqueeze",
-      "schema_version": 13,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-17",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 2,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "required int64 rank-one axes input; unique axes normalized in output rank"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Shape",
-      "schema_version": 15,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-17",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "start": {
-          "type": "INT",
-          "required": false,
-          "default": 0
-        },
-        "end": {
-          "type": "INT",
-          "required": false
-        }
-      },
-      "restrictions": [
-        "int64 vector output from concrete runtime shape",
-        "schema-15 start/end clamp to input rank after negative indexing; start >= end yields an empty vector"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Gather",
-      "schema_version": 13,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-17",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 2,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "axis": {
-          "type": "INT",
-          "required": false,
-          "default": 0
-        }
-      },
-      "restrictions": [
-        "float32/int64 rank >= 1 data; arbitrary-rank int64 indices",
-        "negative indices supported; exact prefix/indices/suffix shape including empties"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Concat",
-      "schema_version": 13,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-17",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 2147483647,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "axis": {
-          "type": "INT",
-          "required": true
-        }
-      },
-      "restrictions": [
-        "float32/int64 inputs of one type with equal rank >= 1 and equal non-axis dimensions; checked axis sum",
-        "required axis; nonempty variadic input list"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Conv",
-      "schema_version": 11,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-17",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 3,
-        "optional_slots": [
-          2
-        ]
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "auto_pad": {
-          "type": "STRING",
-          "required": false,
-          "default": "NOTSET"
-        },
-        "dilations": {
-          "type": "INTS",
-          "required": false
-        },
-        "group": {
-          "type": "INT",
-          "required": false,
-          "default": 1
-        },
-        "kernel_shape": {
-          "type": "INTS",
-          "required": false
-        },
-        "pads": {
-          "type": "INTS",
-          "required": false
-        },
-        "strides": {
-          "type": "INTS",
-          "required": false
-        }
-      },
-      "restrictions": [
-        "float32 NCHW rank four; ONNX [M,C/group,kH,kW] weights",
-        "positive channels/filters/kernels/strides/dilations; group divides input/output channels; optional [M] bias",
-        "auto_pad NOTSET/VALID/SAME_UPPER/SAME_LOWER; reject conflicting pads",
-        "kernel_shape must match weights when present; dynamic weights/bias; nonpositive floor spatial extents clamp to zero"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "MaxPool",
-      "schema_version": 12,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-17",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 2,
-        "optional_slots": [
-          1
-        ]
-      },
-      "attributes": {
-        "auto_pad": {
-          "type": "STRING",
-          "required": false,
-          "default": "NOTSET"
-        },
-        "ceil_mode": {
-          "type": "INT",
-          "required": false,
-          "default": 0
-        },
-        "dilations": {
-          "type": "INTS",
-          "required": false
-        },
-        "kernel_shape": {
-          "type": "INTS",
-          "required": true
-        },
-        "pads": {
-          "type": "INTS",
-          "required": false
-        },
-        "storage_order": {
-          "type": "INT",
-          "required": false,
-          "default": 0
-        },
-        "strides": {
-          "type": "INTS",
-          "required": false
-        }
-      },
-      "restrictions": [
-        "float32 NCHW rank four; positive 2D kernel/strides/dilations; nonnegative pads",
-        "values output only; second empty slot allowed, nonempty indices unsupported",
-        "storage_order must be 0; ceil_mode must be 0/1; documented empty/nonfinite differences",
-        "auto_pad NOTSET/VALID/SAME_UPPER/SAME_LOWER; reject conflicting pads; ceil mode trims starts in right padded region"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "AveragePool",
-      "schema_version": 11,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-17",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "auto_pad": {
-          "type": "STRING",
-          "required": false,
-          "default": "NOTSET"
-        },
-        "ceil_mode": {
-          "type": "INT",
-          "required": false,
-          "default": 0
-        },
-        "count_include_pad": {
-          "type": "INT",
-          "required": false,
-          "default": 0
-        },
-        "kernel_shape": {
-          "type": "INTS",
-          "required": true
-        },
-        "pads": {
-          "type": "INTS",
-          "required": false
-        },
-        "strides": {
-          "type": "INTS",
-          "required": false
-        }
-      },
-      "restrictions": [
-        "float32 NCHW rank four; positive 2D kernel/strides; nonnegative pads; no dilation attribute",
-        "ceil_mode/count_include_pad must be 0/1; full-kernel divisor when including pad",
-        "auto_pad NOTSET/VALID/SAME_UPPER/SAME_LOWER; reject conflicting pads; ceil mode trims starts in right padded region"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "GlobalAveragePool",
-      "schema_version": 1,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-17",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 NCHW rank four; output [N,C,1,1]; empty spatial reduction NaN"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "BatchNormalization",
-      "schema_version": 15,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-17",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 5,
-        "max": 5,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "epsilon": {
-          "type": "FLOAT",
-          "required": false,
-          "default": 9.999999747378752e-06
-        },
-        "momentum": {
-          "type": "FLOAT",
-          "required": false,
-          "default": 0.8999999761581421
-        },
-        "training_mode": {
-          "type": "INT",
-          "required": false,
-          "default": 0
-        }
-      },
-      "restrictions": [
-        "float32 rank-two or NCHW rank-four input and [C] parameters",
-        "exactly one inference output slot; reject all additional output slots and nonzero training_mode",
-        "finite nonnegative epsilon; finite momentum in [0,1] accepted but no statistics update",
-        "independent stored-statistics reference; documented evaluator/ORT differences",
-        "schema-15 inference only: training_mode=0, all five inputs float32, exactly one output slot"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "LayerNormalization",
-      "schema_version": 17,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "RT-19",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 3,
-        "optional_slots": [
-          2
-        ]
-      },
-      "outputs": {
-        "min": 1,
-        "max": 3,
-        "optional_slots": [
-          1,
-          2
-        ]
-      },
-      "attributes": {
-        "axis": {
-          "type": "INT",
-          "required": false,
-          "default": -1
-        },
-        "epsilon": {
-          "type": "FLOAT",
-          "required": false,
-          "default": 9.999999747378752e-06
-        },
-        "stash_type": {
-          "type": "INT",
-          "required": false,
-          "default": 1
-        }
-      },
-      "restrictions": [
-        "IR 8/import 17 only; schema 17; dense float32 inputs and all outputs; stash_type=1 only",
-        "rank >=1; axis defaults to -1 and selects the trailing normalized dimensions; nonempty normalized dimensions required",
-        "epsilon defaults to float32 1e-5; finite nonnegative values only",
-        "Scale and optional B must be unidirectionally broadcastable to X; Y preserves X shape",
-        "optional Mean/InvStdDev slots preserve position; reduced dimensions retained as 1",
-        "NN-12 ReduceMean/Sqrt/arithmetic composition; synchronous cancellation between kernels; conservative workspace reservations"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Clip",
-      "schema_version": 13,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "ONNX-12",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 3,
-        "optional_slots": [
-          1,
-          2
-        ]
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 arbitrary rank including scalar/empty; optional scalar float32 min and max inputs",
-        "omitted or empty-name bound slots leave that bound unbounded; clamps min then max; propagates NaN"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "LeakyRelu",
-      "schema_version": 16,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "ONNX-12",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "alpha": {
-          "type": "FLOAT",
-          "required": false,
-          "default": 0.009999999776482582
-        }
-      },
-      "restrictions": [
-        "float32 arbitrary rank including scalar/empty; alpha defaults to float32 0.01; propagates NaN"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Erf",
-      "schema_version": 13,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "ONNX-12",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 arbitrary rank including scalar/empty; propagates NaN; +Inf maps to +1 and -Inf maps to -1"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Sqrt",
-      "schema_version": 13,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "ONNX-12",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 arbitrary rank including scalar/empty; IEEE-754 sqrt (negative maps to NaN, -0 preserved)"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Pow",
-      "schema_version": 15,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "ONNX-12",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 2,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 multidirectional broadcasting, including scalars/empty dimensions; IEEE-754 pow"
-      ]
-    },
-    {
-      "domain": "",
       "operator": "ReduceMean",
       "schema_version": 13,
-      "min_opset": 17,
+      "min_opset": 13,
       "max_opset": 17,
       "status": "implemented",
       "task": "ONNX-12",
@@ -2417,1322 +2390,13 @@
       "restrictions": [
         "float32 arbitrary rank including scalar/empty; negative axes normalized; duplicate or out-of-range axes rejected",
         "omitted or empty axes reduce all axes; keepdims restricted to 0/1 (default 1); FP64 accumulation; empty reduction yields NaN"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Slice",
-      "schema_version": 13,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "ONNX-15",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 3,
-        "max": 5,
-        "optional_slots": [
-          3,
-          4
-        ]
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32/int64 rank >= 1 data; rank-one int64 starts, ends, optional axes and steps",
-        "axes normalized in [-rank, rank-1] and unique; step nonzero; exact Slice-13 clamping and negative-step reversal",
-        "arbitrary rank including empty dimensions; preserves float32 bit patterns and exact int64 values"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Split",
-      "schema_version": 13,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "ONNX-15",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 2,
-        "optional_slots": [
-          1
-        ]
-      },
-      "outputs": {
-        "min": 1,
-        "max": 2147483647,
-        "optional_slots": []
-      },
-      "attributes": {
-        "axis": {
-          "type": "INT",
-          "required": false,
-          "default": 0
-        }
-      },
-      "restrictions": [
-        "float32/int64 rank >= 1 input; axis normalized in [-rank, rank-1] (default 0); nonempty output slots",
-        "optional rank-one int64 split input with nonnegative entries summing to dim[axis]; omitted split requires even division"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "ConstantOfShape",
-      "schema_version": 9,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "ONNX-15",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "value": {
-          "type": "TENSOR",
-          "required": false,
-          "default": [
-            0.0
-          ]
-        }
-      },
-      "restrictions": [
-        "rank-one nonnegative int64 shape input; empty [0] input produces rank-0 scalar output",
-        "optional single-element dense float32/int64 value tensor attribute (default float32 [0.0]); enforces rank/dim/byte limits"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Cast",
-      "schema_version": 13,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "ONNX-16",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "to": {
-          "type": "INT",
-          "required": true
-        }
-      },
-      "restrictions": [
-        "float32/int64 arbitrary rank including scalar/empty; to restricted to TensorProto.DataType 1 (FLOAT) or 7 (INT64)",
-        "preserves input shape and float32 bit patterns on same-dtype copy; int64->float32 uses IEEE-754 float32(v) and float32->int64 truncates toward zero"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Pad",
-      "schema_version": 13,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "ONNX-16",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 3,
-        "optional_slots": [
-          2
-        ]
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "mode": {
-          "type": "STRING",
-          "required": false,
-          "default": "constant"
-        }
-      },
-      "restrictions": [
-        "float32/int64 arbitrary rank including scalar/empty; rank-one int64 pads of length 2*rank; optional rank-0 constant_value matching data dtype",
-        "mode restricted to constant (default), reflect, or edge (wrap unsupported); negative pads supported; preserves float32 bit patterns and exact int64 values"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Expand",
-      "schema_version": 13,
-      "min_opset": 17,
-      "max_opset": 17,
-      "status": "implemented",
-      "task": "ONNX-16",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 2,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32/int64 arbitrary rank including scalar/empty; rank-one nonnegative int64 shape input",
-        "multidirectional NumPy-style broadcasting with input shape; preserves float32 bit patterns and exact int64 values"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Identity",
-      "schema_version": 16,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "static planning and serial execution; session lifecycle implemented by RT-08",
-        "dense float32/int64; arbitrary rank including scalar/empty; output shape/type preserved",
-        "requested outputs own independent copies, including Identity aliases"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Constant",
-      "schema_version": 13,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 0,
-        "max": 0,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "value": {
-          "type": "TENSOR",
-          "required": false
-        },
-        "value_float": {
-          "type": "FLOAT",
-          "required": false
-        },
-        "value_floats": {
-          "type": "FLOATS",
-          "required": false
-        },
-        "value_int": {
-          "type": "INT",
-          "required": false
-        },
-        "value_ints": {
-          "type": "INTS",
-          "required": false
-        }
-      },
-      "restrictions": [
-        "exactly one dense float32/int64 tensor, float/int scalar or float/int vector attribute; exact int64 storage",
-        "arbitrary tensor rank including scalar/empty; reject sparse/string/other forms",
-        "scalar/list materialization shares aggregate load and initializer budgets"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Add",
-      "schema_version": 14,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 2,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 multidirectional broadcasting, including scalars/empty dimensions"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Sub",
-      "schema_version": 14,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 2,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 multidirectional broadcasting, including scalars/empty dimensions"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Mul",
-      "schema_version": 14,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 2,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 multidirectional broadcasting, including scalars/empty dimensions"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Div",
-      "schema_version": 14,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 2,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 multidirectional broadcasting; IEEE division by zero"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "MatMul",
-      "schema_version": 13,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 2,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 rank >= 1; vector promotion and batch broadcasting; empty contractions"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Gemm",
-      "schema_version": 13,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 3,
-        "optional_slots": [
-          2
-        ]
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "alpha": {
-          "type": "FLOAT",
-          "required": false,
-          "default": 1.0
-        },
-        "beta": {
-          "type": "FLOAT",
-          "required": false,
-          "default": 1.0
-        },
-        "transA": {
-          "type": "INT",
-          "required": false,
-          "default": 0
-        },
-        "transB": {
-          "type": "INT",
-          "required": false,
-          "default": 0
-        }
-      },
-      "restrictions": [
-        "float32 rank-two A/B; optional scalar/vector/row/column/full C with unidirectional broadcast",
-        "transA/transB restricted to 0/1; alpha/beta default 1, including nonfinite coefficients"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Relu",
-      "schema_version": 14,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 arbitrary rank including scalar/empty; propagate NaN; negative zero becomes positive zero"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Sigmoid",
-      "schema_version": 13,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 arbitrary rank including scalar/empty"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Tanh",
-      "schema_version": 13,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 arbitrary rank including scalar/empty"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Softmax",
-      "schema_version": 13,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "axis": {
-          "type": "INT",
-          "required": false,
-          "default": -1
-        }
-      },
-      "restrictions": [
-        "float32 rank >= 1; axis default -1",
-        "empty tensor accepted after axis validation as explicit reference extension; nonfinite slices preserve NaN behavior"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Flatten",
-      "schema_version": 13,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "axis": {
-          "type": "INT",
-          "required": false,
-          "default": 1
-        }
-      },
-      "restrictions": [
-        "type preserving; split axis in [-rank,rank], default 1",
-        "explicit concrete products for empty prefixes; documented evaluator rejection difference"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Reshape",
-      "schema_version": 14,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 2,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "allowzero": {
-          "type": "INT",
-          "required": false,
-          "default": 0
-        }
-      },
-      "restrictions": [
-        "int64 rank-one shape input; at most one inferred -1; equal element counts",
-        "allowzero=0 copies input dimensions; allowzero=1 uses literal zeros and forbids any -1 with zero",
-        "reject ambiguous zero-product inference"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Transpose",
-      "schema_version": 13,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "perm": {
-          "type": "INTS",
-          "required": false
-        }
-      },
-      "restrictions": [
-        "type preserving; perm defaults to reverse; complete unique nonnegative permutation"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Squeeze",
-      "schema_version": 13,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 2,
-        "optional_slots": [
-          1
-        ]
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "optional int64 rank-one axes input; omitted axes remove all unit dimensions",
-        "explicit axes must be unique and name unit dimensions; explicit empty axes are identity"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Unsqueeze",
-      "schema_version": 13,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 2,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "required int64 rank-one axes input; unique axes normalized in output rank"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Shape",
-      "schema_version": 15,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "start": {
-          "type": "INT",
-          "required": false,
-          "default": 0
-        },
-        "end": {
-          "type": "INT",
-          "required": false
-        }
-      },
-      "restrictions": [
-        "int64 vector output from concrete runtime shape",
-        "schema-15 start/end clamp to input rank after negative indexing; start >= end yields an empty vector"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Gather",
-      "schema_version": 13,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 2,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "axis": {
-          "type": "INT",
-          "required": false,
-          "default": 0
-        }
-      },
-      "restrictions": [
-        "float32/int64 rank >= 1 data; arbitrary-rank int64 indices",
-        "negative indices supported; exact prefix/indices/suffix shape including empties"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Concat",
-      "schema_version": 13,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32",
-        "int64"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 2147483647,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "axis": {
-          "type": "INT",
-          "required": true
-        }
-      },
-      "restrictions": [
-        "float32/int64 inputs of one type with equal rank >= 1 and equal non-axis dimensions; checked axis sum",
-        "required axis; nonempty variadic input list"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Conv",
-      "schema_version": 11,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 3,
-        "optional_slots": [
-          2
-        ]
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "auto_pad": {
-          "type": "STRING",
-          "required": false,
-          "default": "NOTSET"
-        },
-        "dilations": {
-          "type": "INTS",
-          "required": false
-        },
-        "group": {
-          "type": "INT",
-          "required": false,
-          "default": 1
-        },
-        "kernel_shape": {
-          "type": "INTS",
-          "required": false
-        },
-        "pads": {
-          "type": "INTS",
-          "required": false
-        },
-        "strides": {
-          "type": "INTS",
-          "required": false
-        }
-      },
-      "restrictions": [
-        "float32 NCHW rank four; ONNX [M,C/group,kH,kW] weights",
-        "positive channels/filters/kernels/strides/dilations; group divides input/output channels; optional [M] bias",
-        "auto_pad NOTSET/VALID/SAME_UPPER/SAME_LOWER; reject conflicting pads",
-        "kernel_shape must match weights when present; dynamic weights/bias; nonpositive floor spatial extents clamp to zero"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "MaxPool",
-      "schema_version": 12,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 2,
-        "optional_slots": [
-          1
-        ]
-      },
-      "attributes": {
-        "auto_pad": {
-          "type": "STRING",
-          "required": false,
-          "default": "NOTSET"
-        },
-        "ceil_mode": {
-          "type": "INT",
-          "required": false,
-          "default": 0
-        },
-        "dilations": {
-          "type": "INTS",
-          "required": false
-        },
-        "kernel_shape": {
-          "type": "INTS",
-          "required": true
-        },
-        "pads": {
-          "type": "INTS",
-          "required": false
-        },
-        "storage_order": {
-          "type": "INT",
-          "required": false,
-          "default": 0
-        },
-        "strides": {
-          "type": "INTS",
-          "required": false
-        }
-      },
-      "restrictions": [
-        "float32 NCHW rank four; positive 2D kernel/strides/dilations; nonnegative pads",
-        "values output only; second empty slot allowed, nonempty indices unsupported",
-        "storage_order must be 0; ceil_mode must be 0/1; documented empty/nonfinite differences",
-        "auto_pad NOTSET/VALID/SAME_UPPER/SAME_LOWER; reject conflicting pads; ceil mode trims starts in right padded region"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "AveragePool",
-      "schema_version": 11,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "auto_pad": {
-          "type": "STRING",
-          "required": false,
-          "default": "NOTSET"
-        },
-        "ceil_mode": {
-          "type": "INT",
-          "required": false,
-          "default": 0
-        },
-        "count_include_pad": {
-          "type": "INT",
-          "required": false,
-          "default": 0
-        },
-        "kernel_shape": {
-          "type": "INTS",
-          "required": true
-        },
-        "pads": {
-          "type": "INTS",
-          "required": false
-        },
-        "strides": {
-          "type": "INTS",
-          "required": false
-        }
-      },
-      "restrictions": [
-        "float32 NCHW rank four; positive 2D kernel/strides; nonnegative pads; no dilation attribute",
-        "ceil_mode/count_include_pad must be 0/1; full-kernel divisor when including pad",
-        "auto_pad NOTSET/VALID/SAME_UPPER/SAME_LOWER; reject conflicting pads; ceil mode trims starts in right padded region"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "GlobalAveragePool",
-      "schema_version": 1,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 NCHW rank four; output [N,C,1,1]; empty spatial reduction NaN"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "BatchNormalization",
-      "schema_version": 15,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 5,
-        "max": 5,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "epsilon": {
-          "type": "FLOAT",
-          "required": false,
-          "default": 9.999999747378752e-06
-        },
-        "momentum": {
-          "type": "FLOAT",
-          "required": false,
-          "default": 0.8999999761581421
-        },
-        "training_mode": {
-          "type": "INT",
-          "required": false,
-          "default": 0
-        }
-      },
-      "restrictions": [
-        "float32 rank-two or NCHW rank-four input and [C] parameters",
-        "exactly one inference output slot; reject all additional output slots and nonzero training_mode",
-        "finite nonnegative epsilon; finite momentum in [0,1] accepted but no statistics update",
-        "independent stored-statistics reference; documented evaluator/ORT differences",
-        "schema-15 inference only: training_mode=0, all five inputs float32, exactly one output slot"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "LayerNormalization",
-      "schema_version": 17,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 3,
-        "optional_slots": [
-          2
-        ]
-      },
-      "outputs": {
-        "min": 1,
-        "max": 3,
-        "optional_slots": [
-          1,
-          2
-        ]
-      },
-      "attributes": {
-        "axis": {
-          "type": "INT",
-          "required": false,
-          "default": -1
-        },
-        "epsilon": {
-          "type": "FLOAT",
-          "required": false,
-          "default": 9.999999747378752e-06
-        },
-        "stash_type": {
-          "type": "INT",
-          "required": false,
-          "default": 1
-        }
-      },
-      "restrictions": [
-        "IR 8/import 20; schema 17; dense float32 inputs and all outputs; stash_type=1 only",
-        "rank >=1; axis defaults to -1 and selects the trailing normalized dimensions; nonempty normalized dimensions required",
-        "epsilon defaults to float32 1e-5; finite nonnegative values only",
-        "Scale and optional B must be unidirectionally broadcastable to X; Y preserves X shape",
-        "optional Mean/InvStdDev slots preserve position; reduced dimensions retained as 1",
-        "NN-12 ReduceMean/Sqrt/arithmetic composition; synchronous cancellation between kernels; conservative workspace reservations"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Gelu",
-      "schema_version": 20,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-07",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "approximate": {
-          "type": "STRING",
-          "required": false,
-          "default": "none"
-        }
-      },
-      "restrictions": [
-        "float32 arbitrary rank including scalar/empty",
-        "approximate defaults to none (exact erf) or tanh; unknown values rejected",
-        "propagates NaN; +Inf maps to +Inf and -Inf maps to 0"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Clip",
-      "schema_version": 13,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-12",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 3,
-        "optional_slots": [
-          1,
-          2
-        ]
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 arbitrary rank including scalar/empty; optional scalar float32 min and max inputs",
-        "omitted or empty-name bound slots leave that bound unbounded; clamps min then max; propagates NaN"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "LeakyRelu",
-      "schema_version": 16,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-12",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {
-        "alpha": {
-          "type": "FLOAT",
-          "required": false,
-          "default": 0.009999999776482582
-        }
-      },
-      "restrictions": [
-        "float32 arbitrary rank including scalar/empty; alpha defaults to float32 0.01; propagates NaN"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Erf",
-      "schema_version": 13,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-12",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 arbitrary rank including scalar/empty; propagates NaN; +Inf maps to +1 and -Inf maps to -1"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Sqrt",
-      "schema_version": 13,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-12",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 arbitrary rank including scalar/empty; IEEE-754 sqrt (negative maps to NaN, -0 preserved)"
-      ]
-    },
-    {
-      "domain": "",
-      "operator": "Pow",
-      "schema_version": 15,
-      "min_opset": 20,
-      "max_opset": 20,
-      "status": "implemented",
-      "task": "ONNX-12",
-      "data_types": [
-        "float32"
-      ],
-      "inputs": {
-        "min": 2,
-        "max": 2,
-        "optional_slots": []
-      },
-      "outputs": {
-        "min": 1,
-        "max": 1,
-        "optional_slots": []
-      },
-      "attributes": {},
-      "restrictions": [
-        "float32 multidirectional broadcasting, including scalars/empty dimensions; IEEE-754 pow"
       ]
     },
     {
       "domain": "",
       "operator": "ReduceMean",
       "schema_version": 18,
-      "min_opset": 20,
+      "min_opset": 18,
       "max_opset": 20,
       "status": "implemented",
       "task": "ONNX-12",
@@ -3772,8 +2436,40 @@
     {
       "domain": "",
       "operator": "Slice",
+      "schema_version": 11,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "ONNX-15",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 3,
+        "max": 5,
+        "optional_slots": [
+          3,
+          4
+        ]
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32/int64 rank >= 1 data; rank-one int64 starts, ends, optional axes and steps",
+        "axes normalized in [-rank, rank-1] and unique; step nonzero; exact Slice-13 clamping and negative-step reversal",
+        "arbitrary rank including empty dimensions; preserves float32 bit patterns and exact int64 values"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Slice",
       "schema_version": 13,
-      "min_opset": 20,
+      "min_opset": 13,
       "max_opset": 20,
       "status": "implemented",
       "task": "ONNX-15",
@@ -3804,8 +2500,82 @@
     {
       "domain": "",
       "operator": "Split",
+      "schema_version": 11,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "ONNX-15",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 2147483647,
+        "optional_slots": []
+      },
+      "attributes": {
+        "axis": {
+          "type": "INT",
+          "required": false,
+          "default": 0
+        },
+        "split": {
+          "type": "INTS",
+          "required": false
+        }
+      },
+      "restrictions": [
+        "float32/int64 rank >= 1 input; axis normalized in [-rank, rank-1] (default 0); nonempty output slots",
+        "optional INTS split attribute with nonnegative entries summing to dim[axis]; omitted split requires even division"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Split",
+      "schema_version": 13,
+      "min_opset": 13,
+      "max_opset": 17,
+      "status": "implemented",
+      "task": "ONNX-15",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 2,
+        "optional_slots": [
+          1
+        ]
+      },
+      "outputs": {
+        "min": 1,
+        "max": 2147483647,
+        "optional_slots": []
+      },
+      "attributes": {
+        "axis": {
+          "type": "INT",
+          "required": false,
+          "default": 0
+        }
+      },
+      "restrictions": [
+        "float32/int64 rank >= 1 input; axis normalized in [-rank, rank-1] (default 0); nonempty output slots",
+        "optional rank-one int64 split input with nonnegative entries summing to dim[axis]; omitted split requires even division"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Split",
       "schema_version": 18,
-      "min_opset": 20,
+      "min_opset": 18,
       "max_opset": 20,
       "status": "implemented",
       "task": "ONNX-15",
@@ -3845,7 +2615,7 @@
       "domain": "",
       "operator": "ConstantOfShape",
       "schema_version": 9,
-      "min_opset": 20,
+      "min_opset": 11,
       "max_opset": 20,
       "status": "implemented",
       "task": "ONNX-15",
@@ -3880,8 +2650,74 @@
     {
       "domain": "",
       "operator": "Cast",
+      "schema_version": 9,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "ONNX-16",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "to": {
+          "type": "INT",
+          "required": true
+        }
+      },
+      "restrictions": [
+        "float32/int64 arbitrary rank including scalar/empty; to restricted to TensorProto.DataType 1 (FLOAT) or 7 (INT64)",
+        "preserves input shape and float32 bit patterns on same-dtype copy; int64->float32 uses IEEE-754 float32(v) and float32->int64 truncates toward zero"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Cast",
+      "schema_version": 13,
+      "min_opset": 13,
+      "max_opset": 18,
+      "status": "implemented",
+      "task": "ONNX-16",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "to": {
+          "type": "INT",
+          "required": true
+        }
+      },
+      "restrictions": [
+        "float32/int64 arbitrary rank including scalar/empty; to restricted to TensorProto.DataType 1 (FLOAT) or 7 (INT64)",
+        "preserves input shape and float32 bit patterns on same-dtype copy; int64->float32 uses IEEE-754 float32(v) and float32->int64 truncates toward zero"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Cast",
       "schema_version": 19,
-      "min_opset": 20,
+      "min_opset": 19,
       "max_opset": 20,
       "status": "implemented",
       "task": "ONNX-16",
@@ -3918,8 +2754,80 @@
     {
       "domain": "",
       "operator": "Pad",
+      "schema_version": 11,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "ONNX-16",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 3,
+        "optional_slots": [
+          2
+        ]
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "mode": {
+          "type": "STRING",
+          "required": false,
+          "default": "constant"
+        }
+      },
+      "restrictions": [
+        "float32/int64 arbitrary rank including scalar/empty; rank-one int64 pads of length 2*rank; optional rank-0 constant_value matching data dtype",
+        "mode restricted to constant (default), reflect, or edge (wrap unsupported); negative pads supported; preserves float32 bit patterns and exact int64 values"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Pad",
+      "schema_version": 13,
+      "min_opset": 13,
+      "max_opset": 17,
+      "status": "implemented",
+      "task": "ONNX-16",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 3,
+        "optional_slots": [
+          2
+        ]
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "mode": {
+          "type": "STRING",
+          "required": false,
+          "default": "constant"
+        }
+      },
+      "restrictions": [
+        "float32/int64 arbitrary rank including scalar/empty; rank-one int64 pads of length 2*rank; optional rank-0 constant_value matching data dtype",
+        "mode restricted to constant (default), reflect, or edge (wrap unsupported); negative pads supported; preserves float32 bit patterns and exact int64 values"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Pad",
       "schema_version": 18,
-      "min_opset": 20,
+      "min_opset": 18,
       "max_opset": 20,
       "status": "implemented",
       "task": "ONNX-16",
@@ -3955,8 +2863,36 @@
     {
       "domain": "",
       "operator": "Expand",
+      "schema_version": 8,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "ONNX-16",
+      "data_types": [
+        "float32",
+        "int64"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32/int64 arbitrary rank including scalar/empty; rank-one nonnegative int64 shape input",
+        "multidirectional NumPy-style broadcasting with input shape; preserves float32 bit patterns and exact int64 values"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Expand",
       "schema_version": 13,
-      "min_opset": 20,
+      "min_opset": 13,
       "max_opset": 20,
       "status": "implemented",
       "task": "ONNX-16",
@@ -3978,6 +2914,91 @@
       "restrictions": [
         "float32/int64 arbitrary rank including scalar/empty; rank-one nonnegative int64 shape input",
         "multidirectional NumPy-style broadcasting with input shape; preserves float32 bit patterns and exact int64 values"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "LayerNormalization",
+      "schema_version": 17,
+      "min_opset": 17,
+      "max_opset": 20,
+      "status": "implemented",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 3,
+        "optional_slots": [
+          2
+        ]
+      },
+      "outputs": {
+        "min": 1,
+        "max": 3,
+        "optional_slots": [
+          1,
+          2
+        ]
+      },
+      "attributes": {
+        "axis": {
+          "type": "INT",
+          "required": false,
+          "default": -1
+        },
+        "epsilon": {
+          "type": "FLOAT",
+          "required": false,
+          "default": 9.999999747378752e-06
+        },
+        "stash_type": {
+          "type": "INT",
+          "required": false,
+          "default": 1
+        }
+      },
+      "restrictions": [
+        "IR 6..10/import 17..20; schema 17; dense float32 inputs and all outputs; stash_type=1 only",
+        "rank >=1; axis defaults to -1 and selects the trailing normalized dimensions; nonempty normalized dimensions required",
+        "epsilon defaults to float32 1e-5; finite nonnegative values only; Scale and optional B must be unidirectionally broadcastable to X",
+        "Y preserves X shape; optional Mean/InvStdDev slots preserve position; reduced dimensions retained as 1",
+        "NN-12 ReduceMean/Sqrt/arithmetic composition; synchronous cancellation between kernels; conservative workspace reservations"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Gelu",
+      "schema_version": 20,
+      "min_opset": 20,
+      "max_opset": 20,
+      "status": "implemented",
+      "task": "ONNX-07",
+      "data_types": [
+        "float32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "approximate": {
+          "type": "STRING",
+          "required": false,
+          "default": "none"
+        }
+      },
+      "restrictions": [
+        "float32 arbitrary rank including scalar/empty",
+        "approximate defaults to none (exact erf) or tanh; unknown values rejected",
+        "propagates NaN; +Inf maps to +Inf and -Inf maps to 0"
       ]
     }
   ]
