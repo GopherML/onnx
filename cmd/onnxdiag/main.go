@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
+
+	"github.com/GopherML/onnx"
 )
 
 func main() {
@@ -22,10 +25,12 @@ func run(args []string, stdout, stderr io.Writer) (err error) {
 	var (
 		modelPath  string
 		goldenPath string
+		deviceName string
 	)
 
 	flags.StringVar(&modelPath, "model", "", "path to ONNX model file")
 	flags.StringVar(&goldenPath, "golden", "", "optional path to golden reference JSON file")
+	flags.StringVar(&deviceName, "device", "cpu", "execution device: cpu or metal")
 	if err = flags.Parse(args); err != nil {
 		return err
 	}
@@ -34,15 +39,31 @@ func run(args []string, stdout, stderr io.Writer) (err error) {
 		return fmt.Errorf("-model flag is required")
 	}
 
+	var device onnx.Device
+	if device, err = parseDevice(deviceName); err != nil {
+		return err
+	}
+
 	var analyzer *Analyzer
 	if analyzer, err = NewAnalyzer(); err != nil {
 		return err
 	}
 
 	var report *Report
-	if report, err = analyzer.AnalyzeFile(context.Background(), modelPath, goldenPath); err != nil {
+	if report, err = analyzer.AnalyzeFileWithDevice(context.Background(), modelPath, goldenPath, device); err != nil {
 		return err
 	}
 
 	return report.Render(stdout)
+}
+
+func parseDevice(name string) (device onnx.Device, err error) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "", "cpu":
+		return onnx.DeviceCPU, nil
+	case "metal":
+		return onnx.DeviceMetal, nil
+	default:
+		return device, fmt.Errorf("unsupported -device %q (expected cpu or metal)", name)
+	}
 }

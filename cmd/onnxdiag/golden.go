@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"slices"
+	"time"
 
 	"github.com/GopherML/onnx"
 )
@@ -51,11 +52,12 @@ type GoldenSuite struct {
 }
 
 // Verify runs model on the golden inputs and compares outputs against expected values.
-func (g *GoldenSuite) Verify(ctx context.Context, model *onnx.Model, loadMode string) (report *ParityReport) {
+func (g *GoldenSuite) Verify(ctx context.Context, model *onnx.Model, loadMode, device string) (report *ParityReport) {
 	var out ParityReport
 	out.CasePath = g.path
 	out.CaseName = g.Case
 	out.LoadMode = loadMode
+	out.Device = device
 	if model == nil {
 		out.Error = "model is nil"
 		return &out
@@ -83,11 +85,14 @@ func (g *GoldenSuite) Verify(ctx context.Context, model *onnx.Model, loadMode st
 		feed[entry.Name] = t
 	}
 
+	start := time.Now()
 	var results []onnx.NamedTensor
 	if results, err = session.Run(ctx, feed, onnx.RunOptions{}); err != nil {
 		out.Error = fmt.Sprintf("session.Run: %v", err)
 		return &out
 	}
+
+	out.RunDuration = time.Since(start)
 
 	byName := make(map[string]*onnx.Tensor, len(results))
 	for _, named := range results {
