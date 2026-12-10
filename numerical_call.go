@@ -106,6 +106,7 @@ type numericalCall struct {
 	inputs         []*tensor.Tensor
 	preparedWeight *tensor.PreparedRightTranspose
 	reducedAxes    []bool
+	softmaxAxis    int
 	shape          []int64
 	bytes          int64
 	workspace      int64
@@ -151,7 +152,7 @@ func (c *numericalCall) plan(left, right, bias []int64, hasRight, hasBias bool, 
 		}
 	case "Softmax":
 		c.shape = left
-		_, err = tensor.NormalizeAxis(c.step.Axis, len(left))
+		c.softmaxAxis, err = tensor.NormalizeAxis(c.step.Axis, len(left))
 	default:
 		return fmt.Errorf("%w: missing numerical handler", ErrUnsupported)
 	}
@@ -221,6 +222,12 @@ func (c *numericalCall) scratch(left, right []int64) (bytes int64, err error) {
 		return 0, nil
 	case "Gemm":
 		return c.bytes, nil
+	case "Softmax":
+		if c.step.SchemaVersion < 13 && c.softmaxAxis < len(left)-1 {
+			return checkedScratch(c.bytes, 2)
+		}
+
+		return 0, nil
 	case "MatMul":
 		if left[len(left)-1] == 0 {
 			return 0, nil
@@ -300,7 +307,11 @@ func (c *numericalCall) run(ctx context.Context, destination *tensor.Tensor) (ou
 	case "Tanh":
 		err = tensor.TanhInto(left, out)
 	case "Softmax":
-		err = tensor.SoftmaxInto(left, out, c.step.Axis)
+		if c.step.SchemaVersion < 13 && c.softmaxAxis < left.Rank()-1 {
+			err = runSoftmax2DCoerced(left, out, c.softmaxAxis)
+		} else {
+			err = tensor.SoftmaxInto(left, out, int64(c.softmaxAxis))
+		}
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: kernel: %w", ErrInvalidModel, err)
@@ -311,6 +322,46 @@ func (c *numericalCall) run(ctx context.Context, destination *tensor.Tensor) (ou
 	}
 
 	return out, nil
+}
+
+func runSoftmax2DCoerced(left, out *tensor.Tensor, axis int) (err error) {
+	if left.Len() == 0 {
+		return nil
+	}
+
+	shape := left.Shape()
+	outer := int64(1)
+	for _, dim := range shape[:axis] {
+		outer *= dim
+	}
+
+	inner := int64(1)
+	for _, dim := range shape[axis:] {
+		inner *= dim
+	}
+
+	var (
+		flatIn  *tensor.Tensor
+		flatOut *tensor.Tensor
+	)
+
+	if flatIn, err = tensor.New(Float32, []int64{outer, inner}); err != nil {
+		return err
+	}
+
+	if err = tensor.ReshapeInto(left, flatIn); err != nil {
+		return err
+	}
+
+	if flatOut, err = tensor.New(Float32, []int64{outer, inner}); err != nil {
+		return err
+	}
+
+	if err = tensor.SoftmaxInto(flatIn, flatOut, 1); err != nil {
+		return err
+	}
+
+	return tensor.ReshapeInto(flatOut, out)
 }
 
 func (c *numericalCall) runPreparedMatMul(left, out *tensor.Tensor) (err error) {

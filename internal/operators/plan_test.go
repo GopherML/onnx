@@ -645,7 +645,7 @@ func TestPlanSnapshotCountsCNNFixedMetadata(t *testing.T) {
 	var plan Plan
 	plan.steps = []Step{{Inputs: []int{0, 1, -1}, Outputs: []int{2, -1}}}
 	bytes, err := plan.SnapshotBytes(context.Background())
-	if err != nil || bytes != 32+256+5*8 {
+	if err != nil || bytes != 32+fixedStepBytes+5*8 {
 		t.Fatalf("CNN fixed config/index snapshot = %d, %v", bytes, err)
 	}
 }

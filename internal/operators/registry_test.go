@@ -184,3 +184,67 @@ func TestRegistryDisjointProfiles(t *testing.T) {
 		t.Fatalf("overlapping same-schema intervals = %v", err)
 	}
 }
+
+func TestRegistryOpset11To20Schemas(t *testing.T) {
+	records := []capability.Record{
+		{Operator: "Unsqueeze", SchemaVersion: 11, MinOpset: 11, MaxOpset: 12, Status: "implemented", Inputs: capability.Arity{Min: 1, Max: 1}, Outputs: capability.Arity{Min: 1, Max: 1}, Attributes: map[string]capability.Attribute{"axes": {Type: "INTS", Required: true}}},
+		{Operator: "Unsqueeze", SchemaVersion: 13, MinOpset: 13, MaxOpset: 20, Status: "implemented", Inputs: capability.Arity{Min: 2, Max: 2}, Outputs: capability.Arity{Min: 1, Max: 1}},
+		{Operator: "Reshape", SchemaVersion: 5, MinOpset: 11, MaxOpset: 12, Status: "implemented", Inputs: capability.Arity{Min: 2, Max: 2}, Outputs: capability.Arity{Min: 1, Max: 1}},
+		{Operator: "Reshape", SchemaVersion: 13, MinOpset: 13, MaxOpset: 13, Status: "implemented", Inputs: capability.Arity{Min: 2, Max: 2}, Outputs: capability.Arity{Min: 1, Max: 1}},
+		{Operator: "Reshape", SchemaVersion: 14, MinOpset: 14, MaxOpset: 20, Status: "implemented", Inputs: capability.Arity{Min: 2, Max: 2}, Outputs: capability.Arity{Min: 1, Max: 1}, Attributes: map[string]capability.Attribute{"allowzero": {Type: "INT", Default: json.RawMessage("0")}}},
+		{Operator: "ReduceMean", SchemaVersion: 11, MinOpset: 11, MaxOpset: 12, Status: "implemented", Inputs: capability.Arity{Min: 1, Max: 1}, Outputs: capability.Arity{Min: 1, Max: 1}, Attributes: map[string]capability.Attribute{"axes": {Type: "INTS"}, "keepdims": {Type: "INT", Default: json.RawMessage("1")}}},
+		{Operator: "ReduceMean", SchemaVersion: 13, MinOpset: 13, MaxOpset: 17, Status: "implemented", Inputs: capability.Arity{Min: 1, Max: 1}, Outputs: capability.Arity{Min: 1, Max: 1}, Attributes: map[string]capability.Attribute{"axes": {Type: "INTS"}, "keepdims": {Type: "INT", Default: json.RawMessage("1")}}},
+		{Operator: "ReduceMean", SchemaVersion: 18, MinOpset: 18, MaxOpset: 20, Status: "implemented", Inputs: capability.Arity{Min: 1, Max: 2, OptionalSlots: []int{1}}, Outputs: capability.Arity{Min: 1, Max: 1}, Attributes: map[string]capability.Attribute{"keepdims": {Type: "INT", Default: json.RawMessage("1")}, "noop_with_empty_axes": {Type: "INT", Default: json.RawMessage("0")}}},
+		{Operator: "LayerNormalization", SchemaVersion: 17, MinOpset: 17, MaxOpset: 20, Status: "implemented"},
+		{Operator: "Gelu", SchemaVersion: 20, MinOpset: 20, MaxOpset: 20, Status: "implemented"},
+	}
+	registry, err := NewRegistry(records)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		operator string
+		opset    int64
+		want     int64
+	}{
+		{"Unsqueeze", 11, 11},
+		{"Unsqueeze", 12, 11},
+		{"Unsqueeze", 13, 13},
+		{"Unsqueeze", 20, 13},
+		{"Reshape", 11, 5},
+		{"Reshape", 13, 13},
+		{"Reshape", 14, 14},
+		{"Reshape", 16, 14},
+		{"Reshape", 20, 14},
+		{"ReduceMean", 11, 11},
+		{"ReduceMean", 13, 13},
+		{"ReduceMean", 17, 13},
+		{"ReduceMean", 18, 18},
+		{"ReduceMean", 20, 18},
+		{"LayerNormalization", 17, 17},
+		{"LayerNormalization", 20, 17},
+		{"Gelu", 20, 20},
+	}
+
+	for _, tt := range tests {
+		rec, resolveErr := registry.Resolve("", tt.operator, tt.opset)
+		if resolveErr != nil || rec.SchemaVersion != tt.want {
+			t.Fatalf("Resolve(%s, %d) = schema %d, %v; want %d", tt.operator, tt.opset, rec.SchemaVersion, resolveErr, tt.want)
+		}
+	}
+
+	for _, tt := range []struct {
+		operator string
+		opset    int64
+	}{
+		{"LayerNormalization", 16},
+		{"Gelu", 19},
+		{"Unsqueeze", 10},
+		{"Unsqueeze", 21},
+	} {
+		if _, resolveErr := registry.Resolve("", tt.operator, tt.opset); !errors.Is(resolveErr, graph.ErrUnsupported) {
+			t.Fatalf("Resolve(%s, %d) = %v; want ErrUnsupported", tt.operator, tt.opset, resolveErr)
+		}
+	}
+}

@@ -62,6 +62,9 @@ func newSplitCall(step operators.Step, inputs []*tensor.Tensor, limits Limits) (
 		if splitSizes, err = inputs[1].Int64Values(); err != nil {
 			return nil, fmt.Errorf("%w: read Split sizes: %w", ErrInvalidModel, err)
 		}
+	} else if step.SchemaVersion < 13 && step.SplitSet {
+		hasSplit = true
+		splitSizes = step.Split
 	} else if step.SchemaVersion == 18 && step.NumOutputsSet {
 		if step.NumOutputs <= 0 || step.NumOutputs != int64(numOutputs) {
 			return nil, fmt.Errorf("%w: Split-18 num_outputs %d must be positive and equal output count %d", ErrInvalidModel, step.NumOutputs, numOutputs)

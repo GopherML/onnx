@@ -6189,3 +6189,89 @@ func TestMetalONNX20SingleScopeChain(t *testing.T) {
 		})
 	}
 }
+
+func TestMetalOpset11SoftmaxAndDynamicNonLeading(t *testing.T) {
+	requireMetal(t)
+
+	t.Run("opset11_softmax_and_unsqueeze_squeeze", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(6),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(11)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("metal_opset11"),
+				Input: []*onnxpb.ValueInfoProto{
+					{
+						Name: proto.String("x"),
+						Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{
+							ElemType: proto.Int32(1),
+							Shape: &onnxpb.TensorShapeProto{Dim: []*onnxpb.TensorShapeProto_Dimension{
+								{Value: &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "B"}},
+								{Value: &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "S"}},
+								{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 4}},
+							}},
+						}}},
+					},
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					{
+						Name: proto.String("y"),
+						Type: &onnxpb.TypeProto{Value: &onnxpb.TypeProto_TensorType{TensorType: &onnxpb.TypeProto_Tensor{
+							ElemType: proto.Int32(1),
+							Shape: &onnxpb.TensorShapeProto{Dim: []*onnxpb.TensorShapeProto_Dimension{
+								{Value: &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "B"}},
+								{Value: &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "S"}},
+								{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 4}},
+							}},
+						}}},
+					},
+				},
+				Node: []*onnxpb.NodeProto{
+					{
+						OpType:    proto.String("Unsqueeze"),
+						Input:     []string{"x"},
+						Output:    []string{"u"},
+						Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axes"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1}}},
+					},
+					{
+						OpType:    proto.String("Softmax"),
+						Input:     []string{"u"},
+						Output:    []string{"s"},
+						Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(3)}},
+					},
+					{
+						OpType:    proto.String("Squeeze"),
+						Input:     []string{"s"},
+						Output:    []string{"y"},
+						Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axes"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1}}},
+					},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		cpuSess := modelSession(t, loadedModel(t, data, Options{}))
+		gpuSess := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+
+		for _, shape := range [][]int64{{1, 2, 4}, {2, 3, 4}} {
+			vals := deterministicFloats(int(shape[0]*shape[1]*shape[2]), 1101)
+			inputs := map[string]*Tensor{"x": floatTensor(t, shape, vals)}
+
+			cpuOut, err := cpuSess.Run(context.Background(), inputs, RunOptions{})
+			if err != nil {
+				t.Fatalf("CPU shape %v err = %v", shape, err)
+			}
+
+			gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+			if err != nil {
+				t.Fatalf("GPU shape %v err = %v", shape, err)
+			}
+
+			compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-5)
+		}
+
+		stats, err := gpuSess.GPUStats()
+		if err != nil || stats.HostFallbackOps != 0 || stats.DeviceOps == 0 {
+			t.Fatalf("unexpected Metal opset 11 stats: %+v err=%v", stats, err)
+		}
+	})
+}

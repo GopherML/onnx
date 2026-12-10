@@ -6627,8 +6627,8 @@
       "name": "deferred_reduction18",
       "origin": "tools/check_conformance.py; original graph and independently calculated expectations",
       "license": "No repository LICENSE is present; original fixtures have no separately declared license.",
-      "status": "unsupported",
-      "reason": "NN-12 reduction contract uses opset18; no opset13 reduction adapter/coverage is implied.",
+      "status": "agreement",
+      "reason": "",
       "ir_version": 8,
       "opsets": {
         "": 18
@@ -6690,8 +6690,8 @@
       "name": "upstream_test_softmax_axis_0",
       "origin": "https://github.com/onnx/onnx/tree/3bf92c03a9f27eba3bda1e5b9e63ea20ec213557/onnx/backend/test/data/node/test_softmax_axis_0/",
       "license": "Apache-2.0; third_party/onnx/LICENSE; pinned source has no root NOTICE.",
-      "status": "unsupported",
-      "reason": "Unmodified upstream case has IR7; runtime accepts exactly IR8 (opset13 is compatible).",
+      "status": "agreement",
+      "reason": "",
       "ir_version": 7,
       "opsets": {
         "": 13
@@ -6812,8 +6812,8 @@
       "name": "upstream_test_gemm_default_no_bias",
       "origin": "https://github.com/onnx/onnx/tree/3bf92c03a9f27eba3bda1e5b9e63ea20ec213557/onnx/backend/test/data/node/test_gemm_default_no_bias/",
       "license": "Apache-2.0; third_party/onnx/LICENSE; pinned source has no root NOTICE.",
-      "status": "unsupported",
-      "reason": "Unmodified upstream case has IR7; runtime accepts exactly IR8 (opset13 is compatible).",
+      "status": "agreement",
+      "reason": "",
       "ir_version": 7,
       "opsets": {
         "": 13
@@ -6886,8 +6886,8 @@
       "name": "upstream_test_tanh",
       "origin": "https://github.com/onnx/onnx/tree/3bf92c03a9f27eba3bda1e5b9e63ea20ec213557/onnx/backend/test/data/node/test_tanh/",
       "license": "Apache-2.0; third_party/onnx/LICENSE; pinned source has no root NOTICE.",
-      "status": "unsupported",
-      "reason": "Unmodified upstream case has IR7; runtime accepts exactly IR8 (opset13 is compatible).",
+      "status": "agreement",
+      "reason": "",
       "ir_version": 7,
       "opsets": {
         "": 13

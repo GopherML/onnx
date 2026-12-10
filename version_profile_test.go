@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
+	"math"
 	"os"
 	"slices"
 	"strings"
@@ -231,14 +233,14 @@ func TestVersionProfileRejections(t *testing.T) {
 			}
 		})
 	}
-	for _, imported := range []int64{1, 12, 14, 15, 16, 18, 19, 21, 99} {
+	for _, imported := range []int64{1, 10, 21, 99} {
 		wire := modelWire(t, "profiles/models/opset17_identity")
 		wire.OpsetImport[0].Version = proto.Int64(imported)
 		if model, err := LoadBytes(context.Background(), modelBytes(t, wire), Options{}); model != nil || !errors.Is(err, ErrUnsupported) {
 			t.Fatalf("untested import %d = %v, %v", imported, model, err)
 		}
 	}
-	for _, ir := range []int64{7, 9, 10, 11} {
+	for _, ir := range []int64{1, 5, 11, 12} {
 		wire := modelWire(t, "profiles/models/opset17_identity")
 		wire.IrVersion = proto.Int64(ir)
 		if model, err := LoadBytes(context.Background(), modelBytes(t, wire), Options{}); model != nil || !errors.Is(err, ErrUnsupported) {
@@ -365,5 +367,382 @@ func TestVersionProfileProvenanceRejectsWrongSchema(t *testing.T) {
 	fixture.Schemas[0].Version = 12
 	if err = fixture.validateEnvelope(data); err == nil {
 		t.Fatal("plausible older schema incorrectly accepted as the applicable schema")
+	}
+}
+
+func TestExpandedEnvelopeIR6To10AndOpsets11To20(t *testing.T) {
+	for _, ir := range []int64{6, 7, 8, 9, 10} {
+		for _, opset := range []int64{11, 12, 14, 15, 16, 18, 19, 20} {
+			t.Run(fmt.Sprintf("ir%d_opset%d", ir, opset), func(t *testing.T) {
+				wire := &onnxpb.ModelProto{
+					IrVersion: proto.Int64(ir),
+					OpsetImport: []*onnxpb.OperatorSetIdProto{
+						{Domain: proto.String(""), Version: proto.Int64(opset)},
+					},
+					Graph: &onnxpb.GraphProto{
+						Name: proto.String("envelope_test"),
+						Input: []*onnxpb.ValueInfoProto{
+							tensorValueInfoFixedProto("x", onnxpb.TensorProto_FLOAT, []int64{2, 3}),
+						},
+						Output: []*onnxpb.ValueInfoProto{
+							tensorValueInfoFixedProto("y", onnxpb.TensorProto_FLOAT, []int64{2, 3}),
+						},
+						Node: []*onnxpb.NodeProto{
+							{OpType: proto.String("Relu"), Input: []string{"x"}, Output: []string{"r"}},
+							{OpType: proto.String("Add"), Input: []string{"r", "bias"}, Output: []string{"y"}},
+						},
+						Initializer: []*onnxpb.TensorProto{
+							{Name: proto.String("bias"), DataType: proto.Int32(1), Dims: []int64{3}, FloatData: []float32{1, 2, 3}},
+						},
+					},
+				}
+				model := loadedModel(t, modelBytes(t, wire), Options{})
+				session := modelSession(t, model)
+				outputs, err := session.Run(context.Background(), map[string]*Tensor{
+					"x": floatTensor(t, []int64{2, 3}, []float32{-1, 2, 0, 3, -4, 5}),
+				}, RunOptions{})
+				if err != nil {
+					t.Fatalf("Run() error = %v", err)
+				}
+
+				assertFloats(t, outputs[0].Tensor, []int64{2, 3}, []float32{1, 4, 3, 4, 2, 8})
+			})
+		}
+	}
+
+	// Reshape-14 allowzero=1 must work at opset 14..16 and fail at opset 11..13.
+	for _, opset := range []int64{11, 13, 14, 15, 16} {
+		wire := &onnxpb.ModelProto{
+			IrVersion: proto.Int64(7),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{
+				{Domain: proto.String(""), Version: proto.Int64(opset)},
+			},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("reshape_allowzero"),
+				Input: []*onnxpb.ValueInfoProto{
+					tensorValueInfoFixedProto("x", onnxpb.TensorProto_FLOAT, []int64{0, 2}),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					tensorValueInfoFixedProto("y", onnxpb.TensorProto_FLOAT, []int64{0, 4}),
+				},
+				Node: []*onnxpb.NodeProto{
+					{
+						OpType:    proto.String("Reshape"),
+						Input:     []string{"x", "target"},
+						Output:    []string{"y"},
+						Attribute: []*onnxpb.AttributeProto{m3Attribute("allowzero", 1)},
+					},
+				},
+				Initializer: []*onnxpb.TensorProto{
+					{Name: proto.String("target"), DataType: proto.Int32(7), Dims: []int64{2}, Int64Data: []int64{0, 4}},
+				},
+			},
+		}
+		model, err := LoadBytes(context.Background(), modelBytes(t, wire), Options{})
+		if opset < 14 {
+			if model != nil || !errors.Is(err, ErrUnsupported) {
+				t.Fatalf("opset %d allowzero = %v, %v; want ErrUnsupported", opset, model, err)
+			}
+
+			continue
+		}
+
+		if err != nil {
+			t.Fatalf("opset %d allowzero load error = %v", opset, err)
+		}
+
+		session := modelSession(t, model)
+		outputs, runErr := session.Run(context.Background(), map[string]*Tensor{
+			"x": floatTensor(t, []int64{0, 2}, nil),
+		}, RunOptions{})
+		if runErr != nil || !slices.Equal(outputs[0].Tensor.Shape(), []int64{0, 4}) {
+			t.Fatalf("opset %d allowzero run = %v, %v", opset, outputs, runErr)
+		}
+
+		_ = model.Close()
+	}
+
+	// ReduceMean axes attribute works at opsets 11..17 and axes input works at 18..20.
+	for _, opset := range []int64{11, 14, 17, 18, 20} {
+		node := &onnxpb.NodeProto{
+			OpType: proto.String("ReduceMean"),
+			Input:  []string{"x"},
+			Output: []string{"y"},
+			Attribute: []*onnxpb.AttributeProto{
+				m3Attribute("keepdims", 1),
+			},
+		}
+		var initializers []*onnxpb.TensorProto
+		if opset >= 18 {
+			node.Input = append(node.Input, "axes")
+			initializers = append(initializers, &onnxpb.TensorProto{
+				Name: proto.String("axes"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{1},
+			})
+		} else {
+			node.Attribute = append(node.Attribute, &onnxpb.AttributeProto{
+				Name: proto.String("axes"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1},
+			})
+		}
+
+		wire := &onnxpb.ModelProto{
+			IrVersion: proto.Int64(7),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{
+				{Domain: proto.String(""), Version: proto.Int64(opset)},
+			},
+			Graph: &onnxpb.GraphProto{
+				Name:        proto.String("reducemean_versions"),
+				Input:       []*onnxpb.ValueInfoProto{tensorValueInfoFixedProto("x", onnxpb.TensorProto_FLOAT, []int64{2, 2})},
+				Output:      []*onnxpb.ValueInfoProto{tensorValueInfoFixedProto("y", onnxpb.TensorProto_FLOAT, []int64{2, 1})},
+				Node:        []*onnxpb.NodeProto{node},
+				Initializer: initializers,
+			},
+		}
+		model := loadedModel(t, modelBytes(t, wire), Options{})
+		session := modelSession(t, model)
+		outputs, err := session.Run(context.Background(), map[string]*Tensor{
+			"x": floatTensor(t, []int64{2, 2}, []float32{1, 3, 2, 6}),
+		}, RunOptions{})
+		if err != nil {
+			t.Fatalf("ReduceMean opset %d run error = %v", opset, err)
+		}
+
+		assertFloats(t, outputs[0].Tensor, []int64{2, 1}, []float32{2, 4})
+	}
+}
+
+func TestOpset11UnsqueezeSqueezeSplit(t *testing.T) {
+	t.Run("unsqueeze_axes_attr", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(6),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(11)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("unsqueeze11"),
+				Input:  []*onnxpb.ValueInfoProto{tensorValueInfoFixedProto("x", onnxpb.TensorProto_FLOAT, []int64{2, 3})},
+				Output: []*onnxpb.ValueInfoProto{tensorValueInfoFixedProto("y", onnxpb.TensorProto_FLOAT, []int64{1, 2, 1, 3})},
+				Node: []*onnxpb.NodeProto{{
+					OpType:    proto.String("Unsqueeze"),
+					Input:     []string{"x"},
+					Output:    []string{"y"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axes"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{0, 2}}},
+				}},
+			},
+		}
+		model := loadedModel(t, modelBytes(t, wire), Options{})
+		session := modelSession(t, model)
+		outputs, err := session.Run(context.Background(), map[string]*Tensor{
+			"x": floatTensor(t, []int64{2, 3}, []float32{1, 2, 3, 4, 5, 6}),
+		}, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assertFloats(t, outputs[0].Tensor, []int64{1, 2, 1, 3}, []float32{1, 2, 3, 4, 5, 6})
+
+		// Missing required axes attribute in opset 11 must fail.
+		wire.Graph.Node[0].Attribute = nil
+		if bad, loadErr := LoadBytes(context.Background(), modelBytes(t, wire), Options{}); bad != nil || !errors.Is(loadErr, ErrInvalidModel) {
+			t.Fatalf("missing axes attr = %v, %v; want ErrInvalidModel", bad, loadErr)
+		}
+	})
+
+	t.Run("squeeze_axes_attr_and_omitted", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			attrs     []*onnxpb.AttributeProto
+			wantShape []int64
+		}{
+			{
+				name:      "explicit_axes",
+				attrs:     []*onnxpb.AttributeProto{{Name: proto.String("axes"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{0, -1}}},
+				wantShape: []int64{2, 1, 3},
+			},
+			{
+				name:      "omitted_axes",
+				attrs:     nil,
+				wantShape: []int64{2, 3},
+			},
+			{
+				name:      "empty_axes",
+				attrs:     []*onnxpb.AttributeProto{{Name: proto.String("axes"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: nil}},
+				wantShape: []int64{1, 2, 1, 3, 1},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				wire := &onnxpb.ModelProto{
+					IrVersion:   proto.Int64(6),
+					OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(12)}},
+					Graph: &onnxpb.GraphProto{
+						Name:   proto.String("squeeze11"),
+						Input:  []*onnxpb.ValueInfoProto{tensorValueInfoFixedProto("x", onnxpb.TensorProto_INT64, []int64{1, 2, 1, 3, 1})},
+						Output: []*onnxpb.ValueInfoProto{tensorValueInfoFixedProto("y", onnxpb.TensorProto_INT64, tc.wantShape)},
+						Node: []*onnxpb.NodeProto{{
+							OpType:    proto.String("Squeeze"),
+							Input:     []string{"x"},
+							Output:    []string{"y"},
+							Attribute: tc.attrs,
+						}},
+					},
+				}
+				model := loadedModel(t, modelBytes(t, wire), Options{})
+				session := modelSession(t, model)
+				outputs, err := session.Run(context.Background(), map[string]*Tensor{
+					"x": intTensor(t, []int64{1, 2, 1, 3, 1}, []int64{10, 20, 30, 40, 50, 60}),
+				}, RunOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				got, err := outputs[0].Tensor.Int64Values()
+				if err != nil || !slices.Equal(outputs[0].Tensor.Shape(), tc.wantShape) || !slices.Equal(got, []int64{10, 20, 30, 40, 50, 60}) {
+					t.Fatalf("got shape=%v vals=%v err=%v", outputs[0].Tensor.Shape(), got, err)
+				}
+			})
+		}
+	})
+
+	t.Run("split11_attr_and_omitted", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(6),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(11)}},
+			Graph: &onnxpb.GraphProto{
+				Name:  proto.String("split11"),
+				Input: []*onnxpb.ValueInfoProto{tensorValueInfoFixedProto("x", onnxpb.TensorProto_FLOAT, []int64{2, 5})},
+				Output: []*onnxpb.ValueInfoProto{
+					tensorValueInfoFixedProto("a", onnxpb.TensorProto_FLOAT, []int64{2, 2}),
+					tensorValueInfoFixedProto("b", onnxpb.TensorProto_FLOAT, []int64{2, 3}),
+				},
+				Node: []*onnxpb.NodeProto{{
+					OpType: proto.String("Split"),
+					Input:  []string{"x"},
+					Output: []string{"a", "b"},
+					Attribute: []*onnxpb.AttributeProto{
+						m3Attribute("axis", 1),
+						{Name: proto.String("split"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{2, 3}},
+					},
+				}},
+			},
+		}
+		model := loadedModel(t, modelBytes(t, wire), Options{})
+		session := modelSession(t, model)
+		outputs, err := session.Run(context.Background(), map[string]*Tensor{
+			"x": floatTensor(t, []int64{2, 5}, []float32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}),
+		}, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assertFloats(t, outputs[0].Tensor, []int64{2, 2}, []float32{1, 2, 6, 7})
+		assertFloats(t, outputs[1].Tensor, []int64{2, 3}, []float32{3, 4, 5, 8, 9, 10})
+	})
+}
+
+func TestOpset11SoftmaxSemantics(t *testing.T) {
+	softmax2DReference := func(input []float32, shape []int64, axis int) []float32 {
+		outer := 1
+		for _, dim := range shape[:axis] {
+			outer *= int(dim)
+		}
+
+		inner := 1
+		for _, dim := range shape[axis:] {
+			inner *= int(dim)
+		}
+
+		out := make([]float32, len(input))
+		for row := 0; row < outer; row++ {
+			base := row * inner
+			maxVal := float64(input[base])
+			for col := 1; col < inner; col++ {
+				if v := float64(input[base+col]); v > maxVal {
+					maxVal = v
+				}
+			}
+
+			var sum float64
+			for col := 0; col < inner; col++ {
+				e := math.Exp(float64(input[base+col]) - maxVal)
+				out[base+col] = float32(e)
+				sum += e
+			}
+
+			for col := 0; col < inner; col++ {
+				out[base+col] = float32(float64(out[base+col]) / sum)
+			}
+		}
+
+		return out
+	}
+
+	inputVals := []float32{1, 2, 3, 4, 5, 6, -1, 0, 1, 2, 3, 4}
+	shape := []int64{2, 2, 3}
+
+	for _, tc := range []struct {
+		name     string
+		attrs    []*onnxpb.AttributeProto
+		normAxis int
+	}{
+		{"default_axis_1", nil, 1},
+		{"explicit_axis_0", []*onnxpb.AttributeProto{m3Attribute("axis", 0)}, 0},
+		{"explicit_axis_2", []*onnxpb.AttributeProto{m3Attribute("axis", 2)}, 2},
+		{"explicit_axis_neg1", []*onnxpb.AttributeProto{m3Attribute("axis", -1)}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := &onnxpb.ModelProto{
+				IrVersion:   proto.Int64(6),
+				OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(11)}},
+				Graph: &onnxpb.GraphProto{
+					Name:   proto.String("softmax11"),
+					Input:  []*onnxpb.ValueInfoProto{tensorValueInfoFixedProto("x", onnxpb.TensorProto_FLOAT, shape)},
+					Output: []*onnxpb.ValueInfoProto{tensorValueInfoFixedProto("y", onnxpb.TensorProto_FLOAT, shape)},
+					Node: []*onnxpb.NodeProto{{
+						OpType:    proto.String("Softmax"),
+						Input:     []string{"x"},
+						Output:    []string{"y"},
+						Attribute: tc.attrs,
+					}},
+				},
+			}
+			model := loadedModel(t, modelBytes(t, wire), Options{})
+			session := modelSession(t, model)
+			outputs, err := session.Run(context.Background(), map[string]*Tensor{
+				"x": floatTensor(t, shape, inputVals),
+			}, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			want := softmax2DReference(inputVals, shape, tc.normAxis)
+			got, err := outputs[0].Tensor.Float32Values()
+			if err != nil || !slices.Equal(outputs[0].Tensor.Shape(), shape) || len(got) != len(want) {
+				t.Fatalf("got shape=%v err=%v", outputs[0].Tensor.Shape(), err)
+			}
+
+			for i := range want {
+				if diff := math.Abs(float64(got[i] - want[i])); diff > 1e-6 {
+					t.Fatalf("index %d got %g, want %g (diff=%g)", i, got[i], want[i], diff)
+				}
+			}
+		})
+	}
+}
+
+func tensorValueInfoFixedProto(name string, elemType onnxpb.TensorProto_DataType, dims []int64) (out *onnxpb.ValueInfoProto) {
+	shapeDims := make([]*onnxpb.TensorShapeProto_Dimension, len(dims))
+	for i, d := range dims {
+		shapeDims[i] = &onnxpb.TensorShapeProto_Dimension{
+			Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: d},
+		}
+	}
+
+	return &onnxpb.ValueInfoProto{
+		Name: proto.String(name),
+		Type: &onnxpb.TypeProto{
+			Value: &onnxpb.TypeProto_TensorType{
+				TensorType: &onnxpb.TypeProto_Tensor{
+					ElemType: proto.Int32(int32(elemType)),
+					Shape:    &onnxpb.TensorShapeProto{Dim: shapeDims},
+				},
+			},
+		},
 	}
 }

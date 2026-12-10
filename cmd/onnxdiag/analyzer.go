@@ -434,10 +434,10 @@ func (a *Analyzer) classifyNode(node *onnxpb.NodeProto, opset int64, inTypes, ou
 }
 
 func (a *Analyzer) collectBlockingGaps(report *Report) {
-	if report.IRVersion != 8 {
+	if report.IRVersion < 6 || report.IRVersion > 10 {
 		report.BlockingGaps = append(report.BlockingGaps, BlockingGap{
 			Category: "ENVELOPE",
-			Detail:   fmt.Sprintf("IR version %d unsupported (runtime requires IR 8)", report.IRVersion),
+			Detail:   fmt.Sprintf("IR version %d unsupported (runtime requires IR 6..10)", report.IRVersion),
 		})
 	}
 
@@ -445,7 +445,7 @@ func (a *Analyzer) collectBlockingGaps(report *Report) {
 		if !imp.ProfileAccepted {
 			report.BlockingGaps = append(report.BlockingGaps, BlockingGap{
 				Category: "ENVELOPE",
-				Detail:   fmt.Sprintf("opset import domain=%q version=%d rejected by profile (requires empty domain opset 13, 17, or 20)", imp.Domain, imp.Version),
+				Detail:   fmt.Sprintf("opset import domain=%q version=%d rejected by profile (requires empty domain opset 11..20)", imp.Domain, imp.Version),
 			})
 		}
 	}
@@ -497,13 +497,6 @@ func (a *Analyzer) collectBlockingGaps(report *Report) {
 			report.BlockingGaps = append(report.BlockingGaps, BlockingGap{
 				Category: "INPUT_CONTRACT",
 				Detail:   fmt.Sprintf("input %q has unknown rank", in.Name),
-			})
-		}
-
-		if len(in.NonLeadingDynamicAxes) > 0 {
-			report.BlockingGaps = append(report.BlockingGaps, BlockingGap{
-				Category: "INPUT_CONTRACT",
-				Detail:   fmt.Sprintf("input %q has dynamic non-leading axes %v (shape %s)", in.Name, in.NonLeadingDynamicAxes, formatShape(in)),
 			})
 		}
 	}

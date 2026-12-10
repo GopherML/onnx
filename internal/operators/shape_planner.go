@@ -68,6 +68,8 @@ func (p *shapePlanner) infer(node graph.Node) (info graph.ValueInfo, err error) 
 			p.step.ShapeEnd, p.step.ShapeEndSet = attribute.Int, true
 		case "perm":
 			p.step.Permutation, p.step.PermutationSet = slices.Clone(attribute.Ints), true
+		case "axes":
+			p.step.Axes, p.step.AxesSet = slices.Clone(attribute.Ints), true
 		}
 	}
 	info.DataType = p.inputs[0].DataType
@@ -262,9 +264,17 @@ func (p *shapePlanner) reshape(info graph.ValueInfo) (out graph.ValueInfo, err e
 
 func (p *shapePlanner) squeeze(info graph.ValueInfo) (out graph.ValueInfo, err error) {
 	omitted := len(p.step.Inputs) == 1 || p.step.Inputs[1] < 0
+	axesValues := p.values
+	axesKnown := p.known
+	if p.step.SchemaVersion < 13 {
+		omitted = !p.step.AxesSet
+		axesValues = p.step.Axes
+		axesKnown = p.step.AxesSet
+	}
+
 	if !p.inputs[0].ShapeKnown {
-		if p.known {
-			if err = validateRawAxes(p.values); err != nil {
+		if axesKnown {
+			if err = validateRawAxes(axesValues); err != nil {
 				return info, err
 			}
 		}
@@ -287,17 +297,17 @@ func (p *shapePlanner) squeeze(info graph.ValueInfo) (out graph.ValueInfo, err e
 		return info, nil
 	}
 
-	if !p.known {
+	if !axesKnown {
 		return info, nil
 	}
 
 	rank := len(dimensions)
 	if p.step.Operator == "Unsqueeze" {
-		rank += len(p.values)
+		rank += len(axesValues)
 	}
 
 	var axes []int
-	if axes, err = NormalizeAxes(p.values, rank); err != nil {
+	if axes, err = NormalizeAxes(axesValues, rank); err != nil {
 		return info, err
 	}
 

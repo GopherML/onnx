@@ -342,6 +342,25 @@ func (c *compiler) inferShape(node graph.Node, step *Step, inputs []graph.ValueI
 				return info, err
 			}
 		}
+
+		if attribute.Name == "axes" {
+			count := int64(len(attribute.Ints))
+			if count > c.limits.MaxLoadBytes/128 {
+				return info, fmt.Errorf("%w: shape metadata payload", graph.ErrLimit)
+			}
+
+			if err = c.reserve(count * 128); err != nil {
+				return info, err
+			}
+
+			if count > int64(c.limits.MaxRank) || node.Operator == "Unsqueeze" && inputs[0].ShapeKnown && count > int64(c.limits.MaxRank-len(inputs[0].Dimensions)) {
+				return info, fmt.Errorf("%w: shape or axes length exceeds rank limit", graph.ErrLimit)
+			}
+
+			if node.Operator == "Squeeze" && inputs[0].ShapeKnown && count > int64(len(inputs[0].Dimensions)) {
+				return info, fmt.Errorf("%w: Squeeze axes exceed input rank", graph.ErrInvalidModel)
+			}
+		}
 	}
 	if len(inputs) > 1 && step.Inputs[1] >= 0 && node.Operator != "Gather" && node.Operator != "Concat" && inputs[1].ShapeKnown && len(inputs[1].Dimensions) == 1 && inputs[1].Dimensions[0].Kind == graph.FixedDimension {
 		count := inputs[1].Dimensions[0].Value
@@ -607,6 +626,19 @@ func (c *compiler) inferSplit(node graph.Node, step *Step, inputs []graph.ValueI
 		splitValues []int64
 		splitKnown  bool
 	)
+
+	for _, attribute := range node.Attributes {
+		if attribute.Name == "split" {
+			count := int64(len(attribute.Ints))
+			if count != numOutputs {
+				return nil, fmt.Errorf("%w: Split split length %d differs from outputs %d", graph.ErrInvalidModel, count, numOutputs)
+			}
+
+			if err = c.reserve(count * 8); err != nil {
+				return nil, err
+			}
+		}
+	}
 
 	if len(step.Inputs) > 1 && step.Inputs[1] >= 0 {
 		if inputs[1].ShapeKnown && len(inputs[1].Dimensions) == 1 && inputs[1].Dimensions[0].Kind == graph.FixedDimension {

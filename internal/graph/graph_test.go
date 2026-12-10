@@ -206,13 +206,14 @@ func TestGraphInvalidStructure(t *testing.T) {
 		text      string
 	}{
 		{"missing IR", func(m *onnxpb.ModelProto) { m.IrVersion = nil }, ErrInvalidModel, "ir_version"},
-		{"unsupported IR", func(m *onnxpb.ModelProto) { m.IrVersion = proto.Int64(9) }, ErrUnsupported, "IR 8"},
+		{"unsupported IR low", func(m *onnxpb.ModelProto) { m.IrVersion = proto.Int64(5) }, ErrUnsupported, "IR 6..10"},
+		{"unsupported IR high", func(m *onnxpb.ModelProto) { m.IrVersion = proto.Int64(11) }, ErrUnsupported, "IR 6..10"},
 		{"missing import", func(m *onnxpb.ModelProto) { m.OpsetImport = nil }, ErrInvalidModel, "opset_import"},
 		{"nil import", func(m *onnxpb.ModelProto) { m.OpsetImport[0] = nil }, ErrInvalidModel, "opset_import[0]"},
 		{"missing import version", func(m *onnxpb.ModelProto) { m.OpsetImport[0].Version = nil }, ErrInvalidModel, "version"},
 		{"duplicate import", func(m *onnxpb.ModelProto) { m.OpsetImport = append(m.OpsetImport, m.OpsetImport[0]) }, ErrInvalidModel, "duplicate import"},
-		{"later opset", func(m *onnxpb.ModelProto) { m.OpsetImport[0].Version = proto.Int64(14) }, ErrUnsupported, "version 14"},
-		{"older opset", func(m *onnxpb.ModelProto) { m.OpsetImport[0].Version = proto.Int64(12) }, ErrUnsupported, "version 12"},
+		{"later opset", func(m *onnxpb.ModelProto) { m.OpsetImport[0].Version = proto.Int64(21) }, ErrUnsupported, "version 21"},
+		{"older opset", func(m *onnxpb.ModelProto) { m.OpsetImport[0].Version = proto.Int64(10) }, ErrUnsupported, "version 10"},
 		{"custom import", func(m *onnxpb.ModelProto) { m.OpsetImport[0].Domain = proto.String("custom") }, ErrUnsupported, "custom"},
 		{"literal ai.onnx", func(m *onnxpb.ModelProto) { m.OpsetImport[0].Domain = proto.String("ai.onnx") }, ErrUnsupported, "ai.onnx"},
 		{"additional custom import", func(m *onnxpb.ModelProto) {
@@ -233,12 +234,6 @@ func TestGraphInvalidStructure(t *testing.T) {
 		{"negative dimension", func(m *onnxpb.ModelProto) { m.Graph.Input[0].Type.GetTensorType().Shape.Dim[1] = fixedDimension(-1) }, ErrInvalidModel, "axis 1"},
 		{"nil dimension", func(m *onnxpb.ModelProto) { m.Graph.Input[0].Type.GetTensorType().Shape.Dim[1] = nil }, ErrInvalidModel, "axis 1"},
 		{"empty symbol", func(m *onnxpb.ModelProto) { m.Graph.Input[0].Type.GetTensorType().Shape.Dim[0] = symbolicDimension("") }, ErrInvalidModel, "dimension symbol"},
-		{"nonleading symbol", func(m *onnxpb.ModelProto) {
-			m.Graph.Input[0].Type.GetTensorType().Shape.Dim[1] = symbolicDimension("features")
-		}, ErrUnsupported, "axis 1"},
-		{"nonleading unknown", func(m *onnxpb.ModelProto) {
-			m.Graph.Input[0].Type.GetTensorType().Shape.Dim[1] = &onnxpb.TensorShapeProto_Dimension{}
-		}, ErrUnsupported, "axis 1"},
 		{"nil output", func(m *onnxpb.ModelProto) { m.Graph.Output[0] = nil }, ErrInvalidModel, "value[0]"},
 		{"duplicate graph output", func(m *onnxpb.ModelProto) { m.Graph.Output = append(m.Graph.Output, m.Graph.Output[0]) }, ErrInvalidModel, "output value \"y\""},
 		{"output missing type", func(m *onnxpb.ModelProto) { m.Graph.Output[0].Type = nil }, ErrInvalidModel, "value \"y\""},

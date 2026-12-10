@@ -91,6 +91,18 @@ func (m corpusModel) check(t *testing.T) {
 		return
 	}
 
+	if m.Name == "test_slice" || m.Name == "test_expand_dim_changed" {
+		if loadErr != nil || model == nil {
+			t.Fatalf("expanded-envelope corpus model %q = %v, %v", m.Name, model, loadErr)
+		}
+
+		if err = model.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		return
+	}
+
 	if model != nil || !errors.Is(loadErr, ErrUnsupported) || m.Status != "unsupported" || m.After.Count == 0 {
 		t.Fatalf("corpus negative = %v, %v; report = %+v", model, loadErr, m.After)
 	}

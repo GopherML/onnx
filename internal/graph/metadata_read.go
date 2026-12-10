@@ -111,10 +111,6 @@ func readInfo(wire *onnxpb.ValueInfoProto, required, input bool, limits Limits) 
 			return info, fmt.Errorf("axis %d: %w", axis, err)
 		}
 
-		if input && axis > 0 && dimension.Kind != FixedDimension {
-			return info, fmt.Errorf("%w: dynamic nonleading input axis %d", ErrUnsupported, axis)
-		}
-
 		info.Dimensions = append(info.Dimensions, dimension)
 	}
 	return info, nil

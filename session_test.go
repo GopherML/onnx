@@ -913,3 +913,173 @@ func TestSessionMNISTRetainedConstantsStayBitwiseUnchanged(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionDynamicNonLeadingDimensions(t *testing.T) {
+	symbolicTensorInfo := func(name string, elemType onnxpb.TensorProto_DataType, dims []string) *onnxpb.ValueInfoProto {
+		shapeDims := make([]*onnxpb.TensorShapeProto_Dimension, len(dims))
+		for i, d := range dims {
+			if d == "" {
+				shapeDims[i] = &onnxpb.TensorShapeProto_Dimension{}
+			} else {
+				shapeDims[i] = &onnxpb.TensorShapeProto_Dimension{
+					Value: &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: d},
+				}
+			}
+		}
+
+		return &onnxpb.ValueInfoProto{
+			Name: proto.String(name),
+			Type: &onnxpb.TypeProto{
+				Value: &onnxpb.TypeProto_TensorType{
+					TensorType: &onnxpb.TypeProto_Tensor{
+						ElemType: proto.Int32(int32(elemType)),
+						Shape:    &onnxpb.TensorShapeProto{Dim: shapeDims},
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("batch_seq_len_two_shapes_same_session", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(7),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(14)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("dynamic_seq"),
+				Input: []*onnxpb.ValueInfoProto{
+					symbolicTensorInfo("a", onnxpb.TensorProto_FLOAT, []string{"batch", "seq_len"}),
+					symbolicTensorInfo("b", onnxpb.TensorProto_FLOAT, []string{"batch", "seq_len"}),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					symbolicTensorInfo("y", onnxpb.TensorProto_FLOAT, []string{"batch", "seq_len"}),
+					symbolicTensorInfo("shape_y", onnxpb.TensorProto_INT64, []string{"rank"}),
+				},
+				Node: []*onnxpb.NodeProto{
+					{OpType: proto.String("Add"), Input: []string{"a", "b"}, Output: []string{"sum"}},
+					{OpType: proto.String("Relu"), Input: []string{"sum"}, Output: []string{"y"}},
+					{OpType: proto.String("Shape"), Input: []string{"y"}, Output: []string{"shape_y"}},
+				},
+			},
+		}
+
+		model := loadedModel(t, modelBytes(t, wire), Options{})
+		session := modelSession(t, model)
+
+		// Run 1: [1, 8]
+		a1 := make([]float32, 8)
+		b1 := make([]float32, 8)
+		want1 := make([]float32, 8)
+		for i := range a1 {
+			a1[i] = float32(i) - 3
+			b1[i] = 1.5
+			if v := a1[i] + b1[i]; v > 0 {
+				want1[i] = v
+			}
+		}
+
+		out1, err := session.Run(context.Background(), map[string]*Tensor{
+			"a": floatTensor(t, []int64{1, 8}, a1),
+			"b": floatTensor(t, []int64{1, 8}, b1),
+		}, RunOptions{})
+		if err != nil {
+			t.Fatalf("Run 1 [1,8] failed: %v", err)
+		}
+
+		assertFloats(t, out1[0].Tensor, []int64{1, 8}, want1)
+		s1, err := out1[1].Tensor.Int64Values()
+		if err != nil || !slices.Equal(s1, []int64{1, 8}) {
+			t.Fatalf("Run 1 shape = %v, %v", s1, err)
+		}
+
+		// Run 2: [2, 12] on the same Session
+		a2 := make([]float32, 24)
+		b2 := make([]float32, 24)
+		want2 := make([]float32, 24)
+		for i := range a2 {
+			a2[i] = float32(i%7) - 2
+			b2[i] = 0.5
+			if v := a2[i] + b2[i]; v > 0 {
+				want2[i] = v
+			}
+		}
+
+		out2, err := session.Run(context.Background(), map[string]*Tensor{
+			"a": floatTensor(t, []int64{2, 12}, a2),
+			"b": floatTensor(t, []int64{2, 12}, b2),
+		}, RunOptions{})
+		if err != nil {
+			t.Fatalf("Run 2 [2,12] failed: %v", err)
+		}
+
+		assertFloats(t, out2[0].Tensor, []int64{2, 12}, want2)
+		s2, err := out2[1].Tensor.Int64Values()
+		if err != nil || !slices.Equal(s2, []int64{2, 12}) {
+			t.Fatalf("Run 2 shape = %v, %v", s2, err)
+		}
+
+		// Run 3: mismatched shared symbolic non-leading dim within same Run must fail.
+		badOut, badErr := session.Run(context.Background(), map[string]*Tensor{
+			"a": floatTensor(t, []int64{1, 8}, a1),
+			"b": floatTensor(t, []int64{1, 4}, a1[:4]),
+		}, RunOptions{})
+		if badOut != nil || !errors.Is(badErr, ErrInvalidArgument) {
+			t.Fatalf("mismatched symbolic seq_len = %v, %v; want ErrInvalidArgument", badOut, badErr)
+		}
+	})
+
+	t.Run("batch_c_h_w_two_shapes_same_session", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(6),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(11)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("dynamic_nchw"),
+				Input: []*onnxpb.ValueInfoProto{
+					symbolicTensorInfo("pixel_values", onnxpb.TensorProto_FLOAT, []string{"batch", "C", "", "W"}),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					symbolicTensorInfo("pooled", onnxpb.TensorProto_FLOAT, []string{"batch", "C", "1", "1"}),
+				},
+				Node: []*onnxpb.NodeProto{
+					{OpType: proto.String("Relu"), Input: []string{"pixel_values"}, Output: []string{"act"}},
+					{OpType: proto.String("GlobalAveragePool"), Input: []string{"act"}, Output: []string{"pooled"}},
+				},
+			},
+		}
+		// Ensure output dims 2 and 3 are fixed 1.
+		wire.Graph.Output[0].Type.GetTensorType().Shape.Dim[2].Value = &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 1}
+		wire.Graph.Output[0].Type.GetTensorType().Shape.Dim[3].Value = &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 1}
+
+		model := loadedModel(t, modelBytes(t, wire), Options{})
+		session := modelSession(t, model)
+
+		// Run 1: [1, 2, 4, 4]
+		in1 := make([]float32, 1*2*4*4)
+		for i := range in1 {
+			in1[i] = float32(i)
+		}
+
+		out1, err := session.Run(context.Background(), map[string]*Tensor{
+			"pixel_values": floatTensor(t, []int64{1, 2, 4, 4}, in1),
+		}, RunOptions{})
+		if err != nil {
+			t.Fatalf("Run 1 [1,2,4,4] failed: %v", err)
+		}
+
+		assertFloats(t, out1[0].Tensor, []int64{1, 2, 1, 1}, []float32{7.5, 23.5})
+
+		// Run 2: [2, 3, 2, 2] on the same Session
+		in2 := make([]float32, 2*3*2*2)
+		for i := range in2 {
+			in2[i] = float32(i + 1)
+		}
+
+		out2, err := session.Run(context.Background(), map[string]*Tensor{
+			"pixel_values": floatTensor(t, []int64{2, 3, 2, 2}, in2),
+		}, RunOptions{})
+		if err != nil {
+			t.Fatalf("Run 2 [2,3,2,2] failed: %v", err)
+		}
+
+		assertFloats(t, out2[0].Tensor, []int64{2, 3, 1, 1}, []float32{2.5, 6.5, 10.5, 14.5, 18.5, 22.5})
+	})
+}

@@ -78,51 +78,58 @@ func hasPlanner(record capability.Record) (supported bool) {
 		return false
 	}
 
-	if record.Operator == "LayerNormalization" {
-		return record.SchemaVersion == 17 && ((record.MinOpset == 17 && record.MaxOpset == 17) || (record.MinOpset == 20 && record.MaxOpset == 20))
-	}
-
-	if record.Operator == "Gelu" {
-		return record.SchemaVersion == 20 && record.MinOpset == 20 && record.MaxOpset == 20
-	}
-
-	if record.Operator == "LeakyRelu" {
-		return record.SchemaVersion == 6 && record.MinOpset == 13 && record.MaxOpset == 13 ||
-			record.SchemaVersion == 16 && ((record.MinOpset == 17 && record.MaxOpset == 17) || (record.MinOpset == 20 && record.MaxOpset == 20))
-	}
-
-	if record.Operator == "ReduceMean" || record.Operator == "Split" {
-		return record.SchemaVersion == 13 && ((record.MinOpset == 13 && record.MaxOpset == 13) || (record.MinOpset == 17 && record.MaxOpset == 17)) ||
-			record.SchemaVersion == 18 && record.MinOpset == 20 && record.MaxOpset == 20
-	}
-
-	if record.Operator == "ConstantOfShape" {
-		return record.SchemaVersion == 9
-	}
-
-	if record.Operator == "Cast" {
-		return record.SchemaVersion == 13 && ((record.MinOpset == 13 && record.MaxOpset == 13) || (record.MinOpset == 17 && record.MaxOpset == 17)) ||
-			record.SchemaVersion == 19 && record.MinOpset == 20 && record.MaxOpset == 20
-	}
-
-	if record.Operator == "Pad" {
-		return record.SchemaVersion == 13 && ((record.MinOpset == 13 && record.MaxOpset == 13) || (record.MinOpset == 17 && record.MaxOpset == 17)) ||
-			record.SchemaVersion == 18 && record.MinOpset == 20 && record.MaxOpset == 20
-	}
-
-	if IsCNNOperator(record.Operator) {
-		versions := map[string]int64{"Conv": 11, "MaxPool": 12, "AveragePool": 11, "GlobalAveragePool": 1, "BatchNormalization": 9}
-		return record.SchemaVersion == versions[record.Operator] || record.Operator == "BatchNormalization" && record.SchemaVersion == 15
-	}
-
-	versions := map[string]int64{"Identity": 16, "Add": 14, "Sub": 14, "Mul": 14, "Div": 14, "Relu": 14, "Reshape": 14, "Shape": 15, "Pow": 15}
-	if record.SchemaVersion != 13 && record.SchemaVersion != versions[record.Operator] {
-		return false
-	}
-
 	switch record.Operator {
-	case "Identity", "Constant", "Add", "Sub", "Mul", "Div", "Pow", "MatMul", "Gemm", "Relu", "Sigmoid", "Tanh", "Clip", "LeakyRelu", "Erf", "Sqrt", "Softmax", "Shape", "Flatten", "Transpose", "Reshape", "Squeeze", "Unsqueeze", "Gather", "Concat", "Slice", "Expand":
-		return true
+	case "Identity":
+		return record.SchemaVersion == 1 || record.SchemaVersion == 13 || record.SchemaVersion == 16
+	case "Constant":
+		return record.SchemaVersion == 11 || record.SchemaVersion == 12 || record.SchemaVersion == 13
+	case "Add", "Sub", "Mul", "Div":
+		return record.SchemaVersion == 7 || record.SchemaVersion == 13 || record.SchemaVersion == 14
+	case "MatMul":
+		return record.SchemaVersion == 9 || record.SchemaVersion == 13
+	case "Gemm":
+		return record.SchemaVersion == 11 || record.SchemaVersion == 13
+	case "Relu":
+		return record.SchemaVersion == 6 || record.SchemaVersion == 13 || record.SchemaVersion == 14
+	case "Sigmoid", "Tanh", "Sqrt":
+		return record.SchemaVersion == 6 || record.SchemaVersion == 13
+	case "Softmax", "Flatten", "Squeeze", "Unsqueeze", "Gather", "Concat", "Slice":
+		return record.SchemaVersion == 11 || record.SchemaVersion == 13
+	case "Reshape":
+		return record.SchemaVersion == 5 || record.SchemaVersion == 13 || record.SchemaVersion == 14
+	case "Transpose":
+		return record.SchemaVersion == 1 || record.SchemaVersion == 13
+	case "Shape":
+		return record.SchemaVersion == 1 || record.SchemaVersion == 13 || record.SchemaVersion == 15
+	case "Conv", "AveragePool":
+		return record.SchemaVersion == 11
+	case "MaxPool":
+		return record.SchemaVersion == 11 || record.SchemaVersion == 12
+	case "GlobalAveragePool":
+		return record.SchemaVersion == 1
+	case "BatchNormalization":
+		return record.SchemaVersion == 9 || record.SchemaVersion == 14 || record.SchemaVersion == 15
+	case "LayerNormalization":
+		return record.SchemaVersion == 17
+	case "Gelu":
+		return record.SchemaVersion == 20
+	case "Clip":
+		return record.SchemaVersion == 11 || record.SchemaVersion == 13
+	case "LeakyRelu":
+		return record.SchemaVersion == 6 || record.SchemaVersion == 16
+	case "Erf":
+		return record.SchemaVersion == 9 || record.SchemaVersion == 13
+	case "Pow":
+		return record.SchemaVersion == 7 || record.SchemaVersion == 12 || record.SchemaVersion == 13 || record.SchemaVersion == 15
+	case "ReduceMean", "Split", "Pad":
+		return record.SchemaVersion == 11 || record.SchemaVersion == 13 || record.SchemaVersion == 18
+	case "ConstantOfShape":
+		return record.SchemaVersion == 9
+	case "Cast":
+		return record.SchemaVersion == 9 || record.SchemaVersion == 13 || record.SchemaVersion == 19
+	case "Expand":
+		return record.SchemaVersion == 8 || record.SchemaVersion == 13
 	}
+
 	return false
 }
