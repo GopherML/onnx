@@ -197,6 +197,11 @@ func TestRegistryOpset11To20Schemas(t *testing.T) {
 		{Operator: "ReduceMean", SchemaVersion: 18, MinOpset: 18, MaxOpset: 20, Status: "implemented", Inputs: capability.Arity{Min: 1, Max: 2, OptionalSlots: []int{1}}, Outputs: capability.Arity{Min: 1, Max: 1}, Attributes: map[string]capability.Attribute{"keepdims": {Type: "INT", Default: json.RawMessage("1")}, "noop_with_empty_axes": {Type: "INT", Default: json.RawMessage("0")}}},
 		{Operator: "LayerNormalization", SchemaVersion: 17, MinOpset: 17, MaxOpset: 20, Status: "implemented"},
 		{Operator: "Gelu", SchemaVersion: 20, MinOpset: 20, MaxOpset: 20, Status: "implemented"},
+		{Operator: "Equal", SchemaVersion: 11, MinOpset: 11, MaxOpset: 12, Status: "implemented", Inputs: capability.Arity{Min: 2, Max: 2}, Outputs: capability.Arity{Min: 1, Max: 1}},
+		{Operator: "Equal", SchemaVersion: 13, MinOpset: 13, MaxOpset: 18, Status: "implemented", Inputs: capability.Arity{Min: 2, Max: 2}, Outputs: capability.Arity{Min: 1, Max: 1}},
+		{Operator: "Equal", SchemaVersion: 19, MinOpset: 19, MaxOpset: 20, Status: "implemented", Inputs: capability.Arity{Min: 2, Max: 2}, Outputs: capability.Arity{Min: 1, Max: 1}},
+		{Operator: "Where", SchemaVersion: 9, MinOpset: 11, MaxOpset: 15, Status: "implemented", Inputs: capability.Arity{Min: 3, Max: 3}, Outputs: capability.Arity{Min: 1, Max: 1}},
+		{Operator: "Where", SchemaVersion: 16, MinOpset: 16, MaxOpset: 20, Status: "implemented", Inputs: capability.Arity{Min: 3, Max: 3}, Outputs: capability.Arity{Min: 1, Max: 1}},
 	}
 	registry, err := NewRegistry(records)
 	if err != nil {
@@ -225,6 +230,16 @@ func TestRegistryOpset11To20Schemas(t *testing.T) {
 		{"LayerNormalization", 17, 17},
 		{"LayerNormalization", 20, 17},
 		{"Gelu", 20, 20},
+		{"Equal", 11, 11},
+		{"Equal", 12, 11},
+		{"Equal", 13, 13},
+		{"Equal", 18, 13},
+		{"Equal", 19, 19},
+		{"Equal", 20, 19},
+		{"Where", 11, 9},
+		{"Where", 15, 9},
+		{"Where", 16, 16},
+		{"Where", 20, 16},
 	}
 
 	for _, tt := range tests {
@@ -240,6 +255,10 @@ func TestRegistryOpset11To20Schemas(t *testing.T) {
 	}{
 		{"LayerNormalization", 16},
 		{"Gelu", 19},
+		{"Equal", 10},
+		{"Equal", 21},
+		{"Where", 10},
+		{"Where", 21},
 		{"Unsqueeze", 10},
 		{"Unsqueeze", 21},
 	} {

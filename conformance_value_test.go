@@ -37,8 +37,19 @@ func (v conformanceValue) read() (out NamedTensor, err error) {
 		return out, fmt.Errorf("prepare value %q: %w", v.Name, err)
 	}
 
-	if value.value, err = decoder.Decode(context.Background(), wire); err != nil {
+	var (
+		shape []int64
+		bools []bool
+	)
+
+	if value.value, shape, bools, err = decoder.DecodeValue(context.Background(), wire); err != nil {
 		return out, fmt.Errorf("decode value %q: %w", v.Name, err)
+	}
+
+	if value.value == nil {
+		if value.bools, err = newBoolTensor(shape, bools); err != nil {
+			return out, fmt.Errorf("decode bool value %q: %w", v.Name, err)
+		}
 	}
 
 	return NamedTensor{Name: v.Name, Tensor: &value}, nil

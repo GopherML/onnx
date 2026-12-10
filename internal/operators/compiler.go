@@ -447,8 +447,8 @@ func (c *compiler) inferPad(node graph.Node, step *Step, inputs []graph.ValueInf
 			return info, fmt.Errorf("%w: Pad pads input must have rank one", graph.ErrInvalidModel)
 		}
 
-		if constantPads.Borrow().Len()%2 != 0 {
-			return info, fmt.Errorf("%w: Pad pads length %d must be even", graph.ErrInvalidModel, constantPads.Borrow().Len())
+		if constantPads.Len()%2 != 0 {
+			return info, fmt.Errorf("%w: Pad pads length %d must be even", graph.ErrInvalidModel, constantPads.Len())
 		}
 
 		if err = c.reserve(constantPads.ByteSize()); err != nil {
@@ -535,8 +535,8 @@ func (c *compiler) inferConstantOfShape(node graph.Node, step *Step, inputs []gr
 			return info, fmt.Errorf("%w: ConstantOfShape input must have rank one", graph.ErrInvalidModel)
 		}
 
-		if constantInput.Borrow().Len() > int64(c.limits.MaxRank) {
-			return info, fmt.Errorf("%w: ConstantOfShape output rank %d exceeds limit %d", graph.ErrLimit, constantInput.Borrow().Len(), c.limits.MaxRank)
+		if constantInput.Len() > int64(c.limits.MaxRank) {
+			return info, fmt.Errorf("%w: ConstantOfShape output rank %d exceeds limit %d", graph.ErrLimit, constantInput.Len(), c.limits.MaxRank)
 		}
 
 		if err = c.reserve(constantInput.ByteSize()); err != nil {
@@ -658,8 +658,8 @@ func (c *compiler) inferSplit(node graph.Node, step *Step, inputs []graph.ValueI
 				return nil, fmt.Errorf("%w: Split split input must have rank one", graph.ErrInvalidModel)
 			}
 
-			if constantInput.Borrow().Len() != numOutputs {
-				return nil, fmt.Errorf("%w: Split split length %d differs from outputs %d", graph.ErrInvalidModel, constantInput.Borrow().Len(), numOutputs)
+			if constantInput.Len() != numOutputs {
+				return nil, fmt.Errorf("%w: Split split length %d differs from outputs %d", graph.ErrInvalidModel, constantInput.Len(), numOutputs)
 			}
 
 			if err = c.reserve(constantInput.ByteSize()); err != nil {
@@ -838,7 +838,7 @@ func (c *compiler) checkInfo(info graph.ValueInfo) (err error) {
 	}
 
 	var bytes int64
-	if _, bytes, err = tensor.ValidateShape(shape, info.DataType); err != nil {
+	if _, bytes, err = ValidateShape(shape, info.DataType); err != nil {
 		return fmt.Errorf("%w: planned shape: %w", graph.ErrLimit, err)
 	}
 
@@ -887,6 +887,14 @@ func acceptsInputType(operator string, schemaVersion int64, slot int, names []st
 		return dataType == tensor.Invalid || dataType == tensor.Int64
 	}
 
+	if (operator == "Reshape" || operator == "Squeeze" || operator == "Unsqueeze" || operator == "Gather") && slot == 1 {
+		return dataType == tensor.Invalid || dataType == tensor.Int64
+	}
+
+	if operator == "Where" && slot == 0 {
+		return dataType == tensor.Invalid || dataType == Bool
+	}
+
 	return acceptsType(names, dataType)
 }
 
@@ -895,10 +903,15 @@ func acceptsType(names []string, dataType tensor.DataType) (accepted bool) {
 		return true
 	}
 
-	name := "int64"
-	if dataType == tensor.Float32 {
+	var name string
+	switch dataType {
+	case tensor.Float32:
 		name = "float32"
-	} else if dataType != tensor.Int64 {
+	case tensor.Int64:
+		name = "int64"
+	case Bool:
+		name = "bool"
+	default:
 		return false
 	}
 

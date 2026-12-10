@@ -129,6 +129,10 @@ func hasPlanner(record capability.Record) (supported bool) {
 		return record.SchemaVersion == 9 || record.SchemaVersion == 13 || record.SchemaVersion == 19
 	case "Expand":
 		return record.SchemaVersion == 8 || record.SchemaVersion == 13
+	case "Equal":
+		return record.SchemaVersion == 11 || record.SchemaVersion == 13 || record.SchemaVersion == 19
+	case "Where":
+		return record.SchemaVersion == 9 || record.SchemaVersion == 16
 	}
 
 	return false

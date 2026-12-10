@@ -131,19 +131,28 @@ func (e *evaluation) bind(inputs map[string]*Tensor) (err error) {
 			continue
 		}
 
-		var backend *tensor.Tensor
+		var (
+			backend     *tensor.Tensor
+			boolBackend *boolTensor
+		)
 
 		if provided, exists := inputs[value.Name]; value.Input && exists {
 			if err = provided.Validate(); err != nil {
 				return operationError("run", err, value.Name)
 			}
 
-			backend = provided.value
-			if err = e.storage.reserve(backend.ByteSize(), 0); err != nil {
+			if err = e.storage.reserve(provided.ByteSize(), 0); err != nil {
 				return operationError("run", err, value.Name)
 			}
+
+			backend = provided.value
+			boolBackend = provided.bools
 		} else if value.Default != nil {
-			if backend, err = e.constantValue(value.Default); err != nil {
+			if value.Default.DataType() == Bool {
+				if boolBackend, err = e.constantBoolValue(value.Default); err != nil {
+					return operationError("run", err, value.Name)
+				}
+			} else if backend, err = e.constantValue(value.Default); err != nil {
 				return operationError("run", err, value.Name)
 			}
 		} else {
@@ -153,6 +162,15 @@ func (e *evaluation) bind(inputs map[string]*Tensor) (err error) {
 		kind := ErrInvalidModel
 		if value.Input {
 			kind = ErrInvalidArgument
+		}
+
+		if boolBackend != nil {
+			if err = e.checkValueShape(value, Bool, boolBackend.shape, kind); err != nil {
+				return operationError("run", err, value.Name)
+			}
+
+			e.storage.setBool(index, boolBackend)
+			continue
 		}
 
 		if err = e.checkValue(value, backend, kind); err != nil {
@@ -225,29 +243,40 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 		return e.split(step)
 	}
 
-	var backend *tensor.Tensor
+	if step.Operator == "Equal" {
+		return e.evalEqual(step)
+	}
+
+	if step.Operator == "Where" {
+		return e.evalWhere(step)
+	}
+
+	var (
+		backend     *tensor.Tensor
+		boolBackend *boolTensor
+	)
+
 	e.storage.slot, e.storage.fresh = -1, false
 
 	switch step.Operator {
 	case "Identity":
-		backend = e.storage.values[step.Inputs[0]]
+		if e.storage.bools != nil && e.storage.bools[step.Inputs[0]] != nil {
+			boolBackend = e.storage.bools[step.Inputs[0]]
+		} else {
+			backend = e.storage.values[step.Inputs[0]]
+		}
 	case "Constant":
-		if backend, err = e.constantValue(step.Constant); err != nil {
+		if step.Constant.DataType() == Bool {
+			if boolBackend, err = e.constantBoolValue(step.Constant); err != nil {
+				return err
+			}
+		} else if backend, err = e.constantValue(step.Constant); err != nil {
 			return err
 		}
 	default:
 		var call *numericalCall
-		inputs := e.nodeArguments(len(step.Inputs))
-		for slot, valueIndex := range step.Inputs {
-			if err = e.ctx.Err(); err != nil {
-				return err
-			}
-
-			if valueIndex >= 0 {
-				inputs[slot] = e.storage.values[valueIndex]
-			}
-		}
-		if position >= 0 && position < len(e.plan.calls) && e.plan.calls[position] != nil {
+		inputs, boolInputs := e.nodeSlotArguments(step.Inputs)
+		if position >= 0 && position < len(e.plan.calls) && e.plan.calls[position] != nil && boolInputs == nil {
 			e.storage.slot = position
 			if backend, err = e.plan.calls[position].run(e, inputs); err != nil {
 				return err
@@ -276,7 +305,7 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 
 		if operators.IsShapeOperator(step.Operator) {
 			var shape *shapeCall
-			if shape, err = newShapeCall(step, inputs, e.plan.limits); err != nil {
+			if shape, err = newShapeCallWithBools(step, inputs, boolInputs, e.plan.limits); err != nil {
 				return err
 			}
 
@@ -290,8 +319,9 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 			}
 
 			var destination *tensor.Tensor
-			if shape.step.Operator == "Shape" || shape.step.Operator == "Slice" || shape.step.Operator == "ConstantOfShape" ||
-				shape.step.Operator == "Cast" || shape.step.Operator == "Pad" || shape.step.Operator == "Expand" {
+			if shape.dataType == Bool || shape.step.Operator == "Shape" || shape.step.Operator == "Slice" ||
+				shape.step.Operator == "ConstantOfShape" || shape.step.Operator == "Cast" ||
+				shape.step.Operator == "Pad" || shape.step.Operator == "Expand" {
 				err = e.storage.reserve(shape.bytes, 0)
 			} else {
 				destination, err = e.storage.destination(shape.dataType, shape.shape, shape.bytes, 0)
@@ -301,7 +331,7 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 				return err
 			}
 
-			if backend, err = shape.run(e.ctx, destination); err != nil {
+			if backend, boolBackend, err = shape.runValue(e.ctx, destination); err != nil {
 				return err
 			}
 
@@ -314,7 +344,7 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 
 		call.preparedWeight = e.plan.preparedWeight(position)
 		var destination *tensor.Tensor
-		if destination, err = e.storage.destination(Float32, call.shape, call.bytes, call.workspace); err != nil {
+		if destination, err = e.storage.destination(call.dataType, call.shape, call.bytes, call.workspace); err != nil {
 			return err
 		}
 
@@ -325,6 +355,15 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 	}
 
 	index := step.Outputs[0]
+	if boolBackend != nil {
+		if err = e.checkValueShape(e.plan.values[index], Bool, boolBackend.shape, ErrInvalidModel); err != nil {
+			return operationError("run", err, e.plan.values[index].Name)
+		}
+
+		e.storage.setBool(index, boolBackend)
+		return nil
+	}
+
 	if err = e.checkValue(e.plan.values[index], backend, ErrInvalidModel); err != nil {
 		return operationError("run", err, e.plan.values[index].Name)
 	}
@@ -498,15 +537,9 @@ func (e *evaluation) normalize(step operators.Step) (err error) {
 }
 
 func (e *evaluation) split(step operators.Step) (err error) {
-	inputs := e.nodeArguments(len(step.Inputs))
-	for slot, index := range step.Inputs {
-		if index >= 0 {
-			inputs[slot] = e.storage.values[index]
-		}
-	}
-
+	inputs, boolInputs := e.nodeSlotArguments(step.Inputs)
 	var call *splitCall
-	if call, err = newSplitCall(step, inputs, e.plan.limits); err != nil {
+	if call, err = newSplitCallWithBools(step, inputs, boolInputs, e.plan.limits); err != nil {
 		return err
 	}
 
@@ -521,13 +554,26 @@ func (e *evaluation) split(step operators.Step) (err error) {
 		}
 	}
 
-	var outputs []*tensor.Tensor
-	if outputs, err = call.run(e.ctx); err != nil {
+	var (
+		outputs     []*tensor.Tensor
+		boolOutputs []*boolTensor
+	)
+
+	if outputs, boolOutputs, err = call.runValues(e.ctx); err != nil {
 		return err
 	}
 
 	for slot, index := range step.Outputs {
 		if index < 0 {
+			continue
+		}
+
+		if len(boolOutputs) > 0 {
+			if err = e.checkValueShape(e.plan.values[index], Bool, boolOutputs[slot].shape, ErrInvalidModel); err != nil {
+				return operationError("run", err, e.plan.values[index].Name)
+			}
+
+			e.storage.setBool(index, boolOutputs[slot])
 			continue
 		}
 
@@ -539,6 +585,101 @@ func (e *evaluation) split(step operators.Step) (err error) {
 	}
 
 	return nil
+}
+
+func (e *evaluation) evalEqual(step operators.Step) (err error) {
+	inputs, boolInputs := e.nodeSlotArguments(step.Inputs)
+	var call *equalCall
+	if call, err = newEqualCall(step, inputs, boolInputs, e.plan.limits); err != nil {
+		return err
+	}
+
+	if err = e.storage.reserve(0, call.workspace); err != nil {
+		return err
+	}
+
+	defer e.budget.releaseWorkspace()
+	if err = e.storage.reserve(call.bytes, 0); err != nil {
+		return err
+	}
+
+	var outBool *boolTensor
+	if outBool, err = call.run(e.ctx); err != nil {
+		return err
+	}
+
+	index := step.Outputs[0]
+	if err = e.checkValueShape(e.plan.values[index], Bool, outBool.shape, ErrInvalidModel); err != nil {
+		return operationError("run", err, e.plan.values[index].Name)
+	}
+
+	e.storage.setBool(index, outBool)
+	return nil
+}
+
+func (e *evaluation) evalWhere(step operators.Step) (err error) {
+	inputs, boolInputs := e.nodeSlotArguments(step.Inputs)
+	var call *whereCall
+	if call, err = newWhereCall(step, inputs, boolInputs, e.plan.limits); err != nil {
+		return err
+	}
+
+	if err = e.storage.reserve(0, call.workspace); err != nil {
+		return err
+	}
+
+	defer e.budget.releaseWorkspace()
+	if err = e.storage.reserve(call.bytes, 0); err != nil {
+		return err
+	}
+
+	var (
+		outNumeric *tensor.Tensor
+		outBool    *boolTensor
+	)
+
+	if outNumeric, outBool, err = call.run(e.ctx); err != nil {
+		return err
+	}
+
+	index := step.Outputs[0]
+	if outBool != nil {
+		if err = e.checkValueShape(e.plan.values[index], Bool, outBool.shape, ErrInvalidModel); err != nil {
+			return operationError("run", err, e.plan.values[index].Name)
+		}
+
+		e.storage.setBool(index, outBool)
+		return nil
+	}
+
+	if err = e.checkValue(e.plan.values[index], outNumeric, ErrInvalidModel); err != nil {
+		return operationError("run", err, e.plan.values[index].Name)
+	}
+
+	e.storage.values[index] = outNumeric
+	return nil
+}
+
+func (e *evaluation) nodeSlotArguments(indices []int) (inputs []*tensor.Tensor, boolInputs []*boolTensor) {
+	inputs = e.nodeArguments(len(indices))
+	for slot, valueIndex := range indices {
+		if valueIndex < 0 {
+			continue
+		}
+
+		if e.storage.bools != nil && e.storage.bools[valueIndex] != nil {
+			if boolInputs == nil {
+				boolInputs = make([]*boolTensor, len(indices))
+			}
+
+			boolInputs[slot] = e.storage.bools[valueIndex]
+			continue
+		}
+
+		inputs[slot] = e.storage.values[valueIndex]
+	}
+
+	return inputs, boolInputs
 }
 
 // nodeArguments reuses invocation-local storage while handlers run synchronously.
@@ -645,6 +786,32 @@ func (e *evaluation) constantValue(constant *graph.Constant) (out *tensor.Tensor
 	return out, nil
 }
 
+func (e *evaluation) constantBoolValue(constant *graph.Constant) (out *boolTensor, err error) {
+	if err = e.ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if err = e.storage.reserve(constant.ByteSize(), 0); err != nil {
+		return nil, err
+	}
+
+	defer e.budget.releaseWorkspace()
+	var values []bool
+	if values, err = constant.BoolValues(); err != nil {
+		return nil, err
+	}
+
+	if out, err = newBoolTensor(constant.Shape(), values); err != nil {
+		return nil, err
+	}
+
+	if err = e.ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	return out, nil
+}
+
 func (e *evaluation) publish(indices []int) (outputs []NamedTensor, err error) {
 	if e.metal != nil {
 		if err = e.metal.flush(); err != nil {
@@ -659,6 +826,16 @@ func (e *evaluation) publish(indices []int) (outputs []NamedTensor, err error) {
 		}
 
 		name := e.plan.values[valueIndex].Name
+		if e.storage.bools != nil && e.storage.bools[valueIndex] != nil {
+			var value *Tensor
+			if value, err = e.cloneBoolOutput(e.storage.bools[valueIndex]); err != nil {
+				return nil, operationError("run", err, name)
+			}
+
+			outputs[index] = NamedTensor{Name: name, Tensor: value}
+			continue
+		}
+
 		var source *tensor.Tensor
 		if e.metal != nil && e.storage.values[valueIndex] == nil && e.metal.values[valueIndex] != nil {
 			if source, err = e.metal.materialize(e, valueIndex); err != nil {
@@ -681,6 +858,24 @@ func (e *evaluation) publish(indices []int) (outputs []NamedTensor, err error) {
 	}
 
 	return outputs, nil
+}
+
+func (e *evaluation) cloneBoolOutput(source *boolTensor) (out *Tensor, err error) {
+	if err = e.storage.reserve(source.byteSize(), 0); err != nil {
+		return nil, err
+	}
+
+	defer e.budget.releaseWorkspace()
+	var value Tensor
+	if value.bools, err = source.clone(); err != nil {
+		return nil, fmt.Errorf("clone requested bool output: %w", err)
+	}
+
+	if err = e.ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	return &value, nil
 }
 
 func (e *evaluation) cloneOutput(source *tensor.Tensor) (out *Tensor, err error) {
@@ -710,6 +905,8 @@ func (e *evaluation) nodeError(step operators.Step, cause error) (out *Error) {
 		if index >= 0 {
 			if e.storage.values[index] != nil {
 				shape = e.storage.values[index].Shape()
+			} else if e.storage.bools != nil && e.storage.bools[index] != nil {
+				shape = e.storage.bools[index].shapeCopy()
 			} else if e.metal != nil {
 				shape = e.metal.shapeOf(index)
 			}

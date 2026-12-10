@@ -73,7 +73,16 @@ func inferNumerical(node graph.Node, step *Step, inputs []graph.ValueInfo) (info
 
 		info.ShapeKnown, info.Dimensions = inputs[0].ShapeKnown, inputs[0].Dimensions
 		return info, nil
-	case "Add", "Sub", "Mul", "Div", "Pow":
+	case "Add", "Sub", "Mul", "Div":
+		if inputs[0].DataType != tensor.Invalid && inputs[1].DataType != tensor.Invalid && inputs[0].DataType != inputs[1].DataType {
+			return info, fmt.Errorf("%w: %s input types differ (%v vs %v)", graph.ErrInvalidModel, node.Operator, inputs[0].DataType, inputs[1].DataType)
+		}
+
+		info.DataType = inputs[0].DataType
+		if info.DataType == tensor.Invalid {
+			info.DataType = inputs[1].DataType
+		}
+
 		if !inputs[0].ShapeKnown || !inputs[1].ShapeKnown {
 			return info, nil
 		}
@@ -81,11 +90,80 @@ func inferNumerical(node graph.Node, step *Step, inputs []graph.ValueInfo) (info
 		info.ShapeKnown = true
 		info.Dimensions, err = broadcastDimensions(inputs[0].Dimensions, inputs[1].Dimensions)
 		return info, err
+	case "Pow":
+		if !inputs[0].ShapeKnown || !inputs[1].ShapeKnown {
+			return info, nil
+		}
+
+		info.ShapeKnown = true
+		info.Dimensions, err = broadcastDimensions(inputs[0].Dimensions, inputs[1].Dimensions)
+		return info, err
+	case "Equal":
+		return inferEqual(inputs)
+	case "Where":
+		return inferWhere(inputs)
 	case "MatMul", "Gemm":
 		return inferProduct(*step, inputs)
 	default:
 		return info, fmt.Errorf("%w: no numerical inference handler", graph.ErrUnsupported)
 	}
+}
+
+func inferEqual(inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
+	if inputs[0].DataType != tensor.Invalid && inputs[1].DataType != tensor.Invalid && inputs[0].DataType != inputs[1].DataType {
+		return info, fmt.Errorf("%w: Equal input types differ (%v vs %v)", graph.ErrInvalidModel, inputs[0].DataType, inputs[1].DataType)
+	}
+
+	info.DataType = Bool
+	if !inputs[0].ShapeKnown || !inputs[1].ShapeKnown {
+		return info, nil
+	}
+
+	info.ShapeKnown = true
+	info.Dimensions, err = broadcastDimensions(inputs[0].Dimensions, inputs[1].Dimensions)
+	return info, err
+}
+
+func inferWhere(inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
+	if inputs[0].DataType != tensor.Invalid && inputs[0].DataType != Bool {
+		return info, fmt.Errorf("%w: Where condition input must be bool", graph.ErrInvalidModel)
+	}
+
+	if inputs[1].DataType != tensor.Invalid && inputs[2].DataType != tensor.Invalid && inputs[1].DataType != inputs[2].DataType {
+		return info, fmt.Errorf("%w: Where X and Y input types differ (%v vs %v)", graph.ErrInvalidModel, inputs[1].DataType, inputs[2].DataType)
+	}
+
+	info.DataType = inputs[1].DataType
+	if info.DataType == tensor.Invalid {
+		info.DataType = inputs[2].DataType
+	}
+
+	if inputs[0].ShapeKnown && inputs[1].ShapeKnown {
+		var ab []graph.Dimension
+		if ab, err = broadcastDimensions(inputs[0].Dimensions, inputs[1].Dimensions); err != nil {
+			return info, err
+		}
+
+		if inputs[2].ShapeKnown {
+			info.ShapeKnown = true
+			info.Dimensions, err = broadcastDimensions(ab, inputs[2].Dimensions)
+			return info, err
+		}
+	}
+
+	if inputs[0].ShapeKnown && inputs[2].ShapeKnown {
+		if _, err = broadcastDimensions(inputs[0].Dimensions, inputs[2].Dimensions); err != nil {
+			return info, err
+		}
+	}
+
+	if inputs[1].ShapeKnown && inputs[2].ShapeKnown {
+		if _, err = broadcastDimensions(inputs[1].Dimensions, inputs[2].Dimensions); err != nil {
+			return info, err
+		}
+	}
+
+	return info, nil
 }
 
 func inferReduceMean(node graph.Node, step *Step, inputs []graph.ValueInfo, axesValues []int64, axesKnown bool) (info graph.ValueInfo, err error) {

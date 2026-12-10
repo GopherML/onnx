@@ -449,6 +449,7 @@ func (p *shapePlanner) constantOfShape(node graph.Node) (out graph.ValueInfo, er
 	p.step.FillType = tensor.Float32
 	p.step.FillFloat32 = 0
 	p.step.FillInt64 = 0
+	p.step.FillBool = false
 	for _, attribute := range node.Attributes {
 		if attribute.Name != "value" {
 			continue
@@ -459,29 +460,37 @@ func (p *shapePlanner) constantOfShape(node graph.Node) (out graph.ValueInfo, er
 		}
 
 		dt := attribute.Tensor.DataType()
-		if dt != tensor.Float32 && dt != tensor.Int64 {
+		if dt != tensor.Float32 && dt != tensor.Int64 && dt != Bool {
 			return out, fmt.Errorf("%w: ConstantOfShape value type %v unsupported", graph.ErrInvalidModel, dt)
 		}
 
-		if attribute.Tensor.Borrow().Len() != 1 {
+		if attribute.Tensor.Len() != 1 {
 			return out, fmt.Errorf("%w: ConstantOfShape value tensor must have length 1", graph.ErrInvalidModel)
 		}
 
 		p.step.FillType = dt
-		if dt == tensor.Float32 {
+		switch dt {
+		case tensor.Float32:
 			var vals []float32
 			if vals, err = attribute.Tensor.Float32Values(); err != nil {
 				return out, err
 			}
 
 			p.step.FillFloat32 = vals[0]
-		} else {
+		case tensor.Int64:
 			var vals []int64
 			if vals, err = attribute.Tensor.Int64Values(); err != nil {
 				return out, err
 			}
 
 			p.step.FillInt64 = vals[0]
+		case Bool:
+			var vals []bool
+			if vals, err = attribute.Tensor.BoolValues(); err != nil {
+				return out, err
+			}
+
+			p.step.FillBool = vals[0]
 		}
 	}
 
@@ -680,6 +689,8 @@ func (p *shapePlanner) cast(node graph.Node) (info graph.ValueInfo, err error) {
 		p.step.CastTo = tensor.Float32
 	case 7:
 		p.step.CastTo = tensor.Int64
+	case 9:
+		p.step.CastTo = Bool
 	default:
 		if to <= 0 {
 			return info, fmt.Errorf("%w: Cast to %d must be positive TensorProto.DataType", graph.ErrInvalidModel, to)

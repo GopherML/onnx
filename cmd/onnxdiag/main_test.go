@@ -131,7 +131,7 @@ func Test_Analyzer_GapClassifications(t *testing.T) {
 					},
 					Node: []*onnxpb.NodeProto{
 						{
-							OpType: proto.String("Equal"),
+							OpType: proto.String("Less"),
 							Input:  []string{"ids", "ids"},
 							Output: []string{"out"},
 						},
@@ -144,7 +144,7 @@ func Test_Analyzer_GapClassifications(t *testing.T) {
 				},
 			},
 			wantClassByOp: map[string]string{
-				"Equal":    ClassUnsupportedOp,
+				"Less":     ClassUnsupportedOp,
 				"Identity": ClassUnsupportedOpset,
 			},
 			wantNonLeadingAxis: []int{1},
@@ -160,20 +160,20 @@ func Test_Analyzer_GapClassifications(t *testing.T) {
 				Graph: &onnxpb.GraphProto{
 					Name: proto.String("attr_dtype_probe"),
 					Input: []*onnxpb.ValueInfoProto{
-						tensorValueInfoFixed("x_i64", onnxpb.TensorProto_INT64, []int64{1, 4}),
+						tensorValueInfoFixed("x_i32", onnxpb.TensorProto_INT32, []int64{1, 4}),
 					},
 					Output: []*onnxpb.ValueInfoProto{
-						tensorValueInfoFixed("z", onnxpb.TensorProto_INT64, []int64{1, 4}),
+						tensorValueInfoFixed("z", onnxpb.TensorProto_INT32, []int64{1, 4}),
 					},
 					Node: []*onnxpb.NodeProto{
 						{
 							OpType: proto.String("Add"),
-							Input:  []string{"x_i64", "x_i64"},
-							Output: []string{"sum_i64"},
+							Input:  []string{"x_i32", "x_i32"},
+							Output: []string{"sum_i32"},
 						},
 						{
 							OpType: proto.String("Reshape"),
-							Input:  []string{"sum_i64", "shape_const"},
+							Input:  []string{"sum_i32", "shape_const"},
 							Output: []string{"z"},
 							Attribute: []*onnxpb.AttributeProto{
 								{

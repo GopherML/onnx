@@ -1274,3 +1274,161 @@ func fixedShapeProto(shape []int64) (out *onnxpb.TensorShapeProto) {
 
 	return &onnxpb.TensorShapeProto{Dim: dims}
 }
+
+func TestBoolCastAndShapeOperators(t *testing.T) {
+	t.Run("cast_bool_conversions", func(t *testing.T) {
+		runCast := func(inElem, outElem int32, in *Tensor) (out *Tensor) {
+			t.Helper()
+			wire := makeONNX12Model(
+				19,
+				[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("x", inElem, in.Shape(), true)},
+				[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", outElem, in.Shape(), true)},
+				nil,
+				[]*onnxpb.NodeProto{{
+					Name:   proto.String("cast"),
+					OpType: proto.String("Cast"),
+					Input:  []string{"x"},
+					Output: []string{"y"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(int64(outElem))},
+					},
+				}},
+			)
+			sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+			outputs, err := sess.Run(context.Background(), map[string]*Tensor{"x": in}, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			return outputs[0].Tensor
+		}
+
+		// float32 -> bool: +0.0 and -0.0 -> false; nonzero, NaN, +Inf, -Inf -> true.
+		fIn := floatTensor(t, []int64{6}, []float32{0.0, float32(math.Copysign(0, -1)), 1.5, float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1))})
+		assertBools(t, runCast(1, 9, fIn), []int64{6}, []bool{false, false, true, true, true, true})
+
+		// int64 -> bool: 0 -> false; nonzero -> true.
+		iIn := intTensor(t, []int64{4}, []int64{0, 1, -5, math.MaxInt64})
+		assertBools(t, runCast(7, 9, iIn), []int64{4}, []bool{false, true, true, true})
+
+		// bool -> float32: false -> 0.0, true -> 1.0.
+		bIn := boolTensorFixture(t, []int64{3}, []bool{false, true, false})
+		assertFloats(t, runCast(9, 1, bIn), []int64{3}, []float32{0, 1, 0})
+
+		// bool -> int64: false -> 0, true -> 1.
+		assertInt64s(t, runCast(9, 7, bIn), []int64{3}, []int64{0, 1, 0})
+
+		// bool -> bool: identity copy.
+		assertBools(t, runCast(9, 9, bIn), []int64{3}, []bool{false, true, false})
+
+		// empty bool cast.
+		assertFloats(t, runCast(9, 1, boolTensorFixture(t, []int64{0, 2}, nil)), []int64{0, 2}, []float32{})
+	})
+
+	t.Run("bool_shape_and_constant_ops", func(t *testing.T) {
+		// Graph exercises Constant(bool), Identity(bool), ConstantOfShape(bool), Shape(bool),
+		// Reshape(bool), Unsqueeze(bool), Squeeze(bool), Expand(bool), Transpose(bool),
+		// Concat(bool), Gather(bool), Slice(bool).
+		wire := makeONNX12Model(
+			14,
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("x", 9, []int64{2, 2}, true)},
+			[]*onnxpb.ValueInfoProto{
+				makeONNX12ValueInfo("out_shape", 7, []int64{2}, true),
+				makeONNX12ValueInfo("out_cos", 9, []int64{2, 2}, true),
+				makeONNX12ValueInfo("out_expand", 9, []int64{2, 2}, true),
+				makeONNX12ValueInfo("out_gather", 9, []int64{1, 2}, true),
+				makeONNX12ValueInfo("out_slice", 9, []int64{1, 2}, true),
+			},
+			[]*onnxpb.TensorProto{
+				{Name: proto.String("shape22"), DataType: proto.Int32(7), Dims: []int64{2}, Int64Data: []int64{2, 2}},
+				{Name: proto.String("axes0"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{0}},
+				{Name: proto.String("idx0"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{1}},
+				{Name: proto.String("starts"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{0}},
+				{Name: proto.String("ends"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{1}},
+			},
+			[]*onnxpb.NodeProto{
+				{
+					Name:   proto.String("c_bool"),
+					OpType: proto.String("Constant"),
+					Output: []string{"c_val"},
+					Attribute: []*onnxpb.AttributeProto{{
+						Name: proto.String("value"),
+						Type: onnxpb.AttributeProto_TENSOR.Enum(),
+						T:    &onnxpb.TensorProto{DataType: proto.Int32(9), Dims: []int64{2}, RawData: []byte{1, 0}},
+					}},
+				},
+				{Name: proto.String("id"), OpType: proto.String("Identity"), Input: []string{"x"}, Output: []string{"x_id"}},
+				{Name: proto.String("sh"), OpType: proto.String("Shape"), Input: []string{"x_id"}, Output: []string{"out_shape"}},
+				{
+					Name:   proto.String("cos"),
+					OpType: proto.String("ConstantOfShape"),
+					Input:  []string{"shape22"},
+					Output: []string{"out_cos"},
+					Attribute: []*onnxpb.AttributeProto{{
+						Name: proto.String("value"),
+						Type: onnxpb.AttributeProto_TENSOR.Enum(),
+						T:    &onnxpb.TensorProto{DataType: proto.Int32(9), Dims: []int64{1}, RawData: []byte{1}},
+					}},
+				},
+				{Name: proto.String("unsq"), OpType: proto.String("Unsqueeze"), Input: []string{"c_val", "axes0"}, Output: []string{"c_2d"}},
+				{Name: proto.String("exp"), OpType: proto.String("Expand"), Input: []string{"c_2d", "shape22"}, Output: []string{"out_expand"}},
+				{
+					Name:      proto.String("tr"),
+					OpType:    proto.String("Transpose"),
+					Input:     []string{"x_id"},
+					Output:    []string{"x_tr"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1, 0}}},
+				},
+				{Name: proto.String("gath"), OpType: proto.String("Gather"), Input: []string{"x_tr", "idx0"}, Output: []string{"out_gather"}},
+				{Name: proto.String("sl"), OpType: proto.String("Slice"), Input: []string{"x_tr", "starts", "ends"}, Output: []string{"out_slice"}},
+			},
+		)
+
+		sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+		outputs, err := sess.Run(context.Background(), map[string]*Tensor{
+			"x": boolTensorFixture(t, []int64{2, 2}, []bool{true, false, false, true}),
+		}, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assertInt64s(t, outputs[0].Tensor, []int64{2}, []int64{2, 2})
+		assertBools(t, outputs[1].Tensor, []int64{2, 2}, []bool{true, true, true, true})
+		assertBools(t, outputs[2].Tensor, []int64{2, 2}, []bool{true, false, true, false})
+		assertBools(t, outputs[3].Tensor, []int64{1, 2}, []bool{false, true})
+		assertBools(t, outputs[4].Tensor, []int64{1, 2}, []bool{true, false})
+	})
+
+	t.Run("bool_reshape_squeeze_concat", func(t *testing.T) {
+		wire := makeONNX12Model(
+			14,
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("x", 9, []int64{2, 2}, true)},
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 9, []int64{4, 2}, true)},
+			[]*onnxpb.TensorProto{
+				{Name: proto.String("shape1221"), DataType: proto.Int32(7), Dims: []int64{4}, Int64Data: []int64{1, 2, 2, 1}},
+				{Name: proto.String("axes03"), DataType: proto.Int32(7), Dims: []int64{2}, Int64Data: []int64{0, 3}},
+			},
+			[]*onnxpb.NodeProto{
+				{Name: proto.String("r"), OpType: proto.String("Reshape"), Input: []string{"x", "shape1221"}, Output: []string{"r_1221"}},
+				{Name: proto.String("sq"), OpType: proto.String("Squeeze"), Input: []string{"r_1221", "axes03"}, Output: []string{"sq_out"}},
+				{
+					Name:      proto.String("cat"),
+					OpType:    proto.String("Concat"),
+					Input:     []string{"sq_out", "sq_out"},
+					Output:    []string{"y"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(0)}},
+				},
+			},
+		)
+
+		sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+		outputs, err := sess.Run(context.Background(), map[string]*Tensor{
+			"x": boolTensorFixture(t, []int64{2, 2}, []bool{true, false, false, true}),
+		}, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assertBools(t, outputs[0].Tensor, []int64{4, 2}, []bool{true, false, false, true, true, false, false, true})
+	})
+}

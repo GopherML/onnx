@@ -368,6 +368,47 @@ func ResolveExpandShape(left, target []int64) (shape []int64, err error) {
 	return shape, nil
 }
 
+// ResolveBroadcastShape computes NumPy-style multidirectional broadcast shape across all inputs.
+func ResolveBroadcastShape(shapes ...[]int64) (shape []int64, err error) {
+	rank := 0
+	for _, s := range shapes {
+		for _, dim := range s {
+			if dim < 0 {
+				return nil, fmt.Errorf("%w: negative shape dimension %d", graph.ErrInvalidModel, dim)
+			}
+		}
+
+		if len(s) > rank {
+			rank = len(s)
+		}
+	}
+
+	shape = make([]int64, rank)
+	for offset := 1; offset <= rank; offset++ {
+		dim := int64(1)
+		for _, s := range shapes {
+			if offset > len(s) {
+				continue
+			}
+
+			d := s[len(s)-offset]
+			if d == 1 {
+				continue
+			}
+
+			if dim == 1 {
+				dim = d
+			} else if dim != d {
+				return nil, fmt.Errorf("%w: incompatible broadcast dimensions %d and %d", graph.ErrInvalidModel, dim, d)
+			}
+		}
+
+		shape[rank-offset] = dim
+	}
+
+	return shape, nil
+}
+
 func addInt64Checked(a, b int64) (sum int64, ok bool) {
 	if b > 0 && a > math.MaxInt64-b {
 		return 0, false

@@ -2,6 +2,7 @@ package graph
 
 import (
 	"context"
+	"fmt"
 	"slices"
 
 	"github.com/GopherML/neuralnetwork/tensor"
@@ -15,8 +16,19 @@ func newConstant(ctx context.Context, decoder *decode.TensorDecoder, wire *onnxp
 		return nil, err
 	}
 
-	if c.value, err = decoder.Decode(ctx, wire); err != nil {
+	var (
+		shape []int64
+		bools []bool
+	)
+
+	if c.value, shape, bools, err = decoder.DecodeValue(ctx, wire); err != nil {
 		return nil, err
+	}
+
+	if c.value == nil {
+		c.boolShape = shape
+		c.bools = bools
+		c.isBool = true
 	}
 
 	c.name = wire.GetName()
@@ -58,6 +70,17 @@ func NewConstant(name string, value *tensor.Tensor) (out *Constant) {
 	return &c
 }
 
+// NewBoolConstant wraps owned boolean shape and values as an immutable Constant.
+func NewBoolConstant(name string, shape []int64, values []bool) (out *Constant) {
+	var c Constant
+	c.name = name
+	c.boolShape = make([]int64, len(shape))
+	copy(c.boolShape, shape)
+	c.bools = slices.Clone(values)
+	c.isBool = true
+	return &c
+}
+
 // Constant owns an immutable decoded tensor. Execution may borrow it only as a
 // read-only source; writable consumers must Clone and budget the copy first.
 // Typed accessors also copy and require budgeted snapshots.
@@ -66,6 +89,9 @@ type Constant struct {
 	docString string
 	metadata  []Property
 	value     *tensor.Tensor
+	boolShape []int64
+	bools     []bool
+	isBool    bool
 }
 
 // Name returns the initializer or optional attribute tensor label.
@@ -78,27 +104,90 @@ func (c *Constant) DocString() (doc string) { return c.docString }
 func (c *Constant) Metadata() (metadata []Property) { return slices.Clone(c.metadata) }
 
 // DataType returns the exact numerical storage type.
-func (c *Constant) DataType() (dataType tensor.DataType) { return c.value.DataType() }
+func (c *Constant) DataType() (dataType tensor.DataType) {
+	if c.isBool {
+		return Bool
+	}
+
+	return c.value.DataType()
+}
 
 // Rank returns the concrete rank without allocating a shape snapshot.
-func (c *Constant) Rank() (rank int) { return c.value.Rank() }
+func (c *Constant) Rank() (rank int) {
+	if c.isBool {
+		return len(c.boolShape)
+	}
+
+	return c.value.Rank()
+}
+
+// Len returns the element count without allocating a shape snapshot.
+func (c *Constant) Len() (elements int64) {
+	if c.isBool {
+		return int64(len(c.bools))
+	}
+
+	return c.value.Len()
+}
 
 // Shape returns an independent concrete shape.
-func (c *Constant) Shape() (shape []int64) { return c.value.Shape() }
+func (c *Constant) Shape() (shape []int64) {
+	if c.isBool {
+		shape = make([]int64, len(c.boolShape))
+		copy(shape, c.boolShape)
+		return shape
+	}
+
+	return c.value.Shape()
+}
 
 // ByteSize returns owned numerical bytes, excluding metadata.
-func (c *Constant) ByteSize() (bytes int64) { return c.value.ByteSize() }
+func (c *Constant) ByteSize() (bytes int64) {
+	if c.isBool {
+		return int64(len(c.bools))
+	}
+
+	return c.value.ByteSize()
+}
 
 // Float32Values returns an owned float32 snapshot, preserving float bits.
-func (c *Constant) Float32Values() (values []float32, err error) { return c.value.Float32Values() }
+func (c *Constant) Float32Values() (values []float32, err error) {
+	if c.isBool {
+		return nil, fmt.Errorf("tensor: float32 values requested from data type %d", Bool)
+	}
+
+	return c.value.Float32Values()
+}
 
 // Int64Values returns an owned int64 snapshot without floating conversion.
-func (c *Constant) Int64Values() (values []int64, err error) { return c.value.Int64Values() }
+func (c *Constant) Int64Values() (values []int64, err error) {
+	if c.isBool {
+		return nil, fmt.Errorf("tensor: int64 values requested from data type %d", Bool)
+	}
+
+	return c.value.Int64Values()
+}
+
+// BoolValues returns an owned bool snapshot.
+func (c *Constant) BoolValues() (values []bool, err error) {
+	if !c.isBool {
+		return nil, fmt.Errorf("tensor: bool values requested from data type %d", c.DataType())
+	}
+
+	return slices.Clone(c.bools), nil
+}
 
 // Clone returns independent backend storage for a budgeted consumer.
-func (c *Constant) Clone() (out *tensor.Tensor, err error) { return c.value.Clone() }
+func (c *Constant) Clone() (out *tensor.Tensor, err error) {
+	if c.isBool {
+		return nil, fmt.Errorf("tensor: numeric clone requested from bool constant")
+	}
+
+	return c.value.Clone()
+}
 
 // Borrow returns the retained tensor for read-only execution. Consumers must
 // never write to it, use it as a destination, or place it in reusable storage.
 // Keeping the returned pointer retains its storage independently of the graph.
+// Returns nil for bool constants.
 func (c *Constant) Borrow() (out *tensor.Tensor) { return c.value }

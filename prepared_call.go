@@ -37,7 +37,7 @@ func newPreparedCall(ctx context.Context, step operators.Step, values []operator
 
 			shapes[slot][axis] = dimension.Value
 		}
-		if step.Operator != "Reshape" && info.DataType != Float32 {
+		if info.DataType == Bool || (step.Operator != "Reshape" && info.DataType != Float32) {
 			return nil
 		}
 	}

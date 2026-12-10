@@ -72,7 +72,8 @@
     ],
     "data_types": [
       "float32",
-      "int64"
+      "int64",
+      "bool"
     ],
     "restrictions": [
       "explicit resolver required for external tensors in every loader",
@@ -95,7 +96,8 @@
       "task": "RT-07",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 1,
@@ -110,7 +112,7 @@
       "attributes": {},
       "restrictions": [
         "static planning and serial execution; session lifecycle implemented by RT-08",
-        "dense float32/int64; arbitrary rank including scalar/empty; output shape/type preserved",
+        "dense float32/int64/bool; arbitrary rank including scalar/empty; output shape/type preserved",
         "requested outputs own independent copies, including Identity aliases"
       ]
     },
@@ -124,7 +126,8 @@
       "task": "RT-07",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 1,
@@ -139,7 +142,7 @@
       "attributes": {},
       "restrictions": [
         "static planning and serial execution; session lifecycle implemented by RT-08",
-        "dense float32/int64; arbitrary rank including scalar/empty; output shape/type preserved",
+        "dense float32/int64/bool; arbitrary rank including scalar/empty; output shape/type preserved",
         "requested outputs own independent copies, including Identity aliases"
       ]
     },
@@ -153,7 +156,8 @@
       "task": "ONNX-07",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 1,
@@ -168,7 +172,7 @@
       "attributes": {},
       "restrictions": [
         "static planning and serial execution; session lifecycle implemented by RT-08",
-        "dense float32/int64; arbitrary rank including scalar/empty; output shape/type preserved",
+        "dense float32/int64/bool; arbitrary rank including scalar/empty; output shape/type preserved",
         "requested outputs own independent copies, including Identity aliases"
       ]
     },
@@ -182,7 +186,8 @@
       "task": "ONNX-07",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 0,
@@ -201,7 +206,7 @@
         }
       },
       "restrictions": [
-        "dense float32/int64 value tensor attribute; arbitrary tensor rank including scalar/empty",
+        "dense float32/int64/bool value tensor attribute; arbitrary tensor rank including scalar/empty",
         "reject sparse/string/other forms; materialization shares aggregate load and initializer budgets"
       ]
     },
@@ -215,7 +220,8 @@
       "task": "ONNX-07",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 0,
@@ -250,7 +256,7 @@
         }
       },
       "restrictions": [
-        "exactly one dense float32/int64 tensor, float/int scalar or float/int vector attribute; exact int64 storage",
+        "exactly one dense float32/int64/bool tensor, float/int scalar or float/int vector attribute; exact int64 storage",
         "arbitrary tensor rank including scalar/empty; reject sparse/string/other forms",
         "scalar/list materialization shares aggregate load and initializer budgets"
       ]
@@ -265,7 +271,8 @@
       "task": "ONNX-07",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 0,
@@ -300,7 +307,7 @@
         }
       },
       "restrictions": [
-        "exactly one dense float32/int64 tensor, float/int scalar or float/int vector attribute; exact int64 storage",
+        "exactly one dense float32/int64/bool tensor, float/int scalar or float/int vector attribute; exact int64 storage",
         "arbitrary tensor rank including scalar/empty; reject sparse/string/other forms",
         "scalar/list materialization shares aggregate load and initializer budgets"
       ]
@@ -314,7 +321,8 @@
       "status": "implemented",
       "task": "RT-09",
       "data_types": [
-        "float32"
+        "float32",
+        "int64"
       ],
       "inputs": {
         "min": 2,
@@ -328,7 +336,7 @@
       },
       "attributes": {},
       "restrictions": [
-        "float32 multidirectional broadcasting, including scalars/empty dimensions"
+        "float32/int64 multidirectional broadcasting, including scalars/empty dimensions"
       ]
     },
     {
@@ -340,7 +348,8 @@
       "status": "implemented",
       "task": "RT-09",
       "data_types": [
-        "float32"
+        "float32",
+        "int64"
       ],
       "inputs": {
         "min": 2,
@@ -354,7 +363,7 @@
       },
       "attributes": {},
       "restrictions": [
-        "float32 multidirectional broadcasting, including scalars/empty dimensions"
+        "float32/int64 multidirectional broadcasting, including scalars/empty dimensions"
       ]
     },
     {
@@ -366,7 +375,8 @@
       "status": "implemented",
       "task": "ONNX-07",
       "data_types": [
-        "float32"
+        "float32",
+        "int64"
       ],
       "inputs": {
         "min": 2,
@@ -380,7 +390,7 @@
       },
       "attributes": {},
       "restrictions": [
-        "float32 multidirectional broadcasting, including scalars/empty dimensions"
+        "float32/int64 multidirectional broadcasting, including scalars/empty dimensions"
       ]
     },
     {
@@ -392,7 +402,8 @@
       "status": "implemented",
       "task": "RT-09",
       "data_types": [
-        "float32"
+        "float32",
+        "int64"
       ],
       "inputs": {
         "min": 2,
@@ -406,7 +417,7 @@
       },
       "attributes": {},
       "restrictions": [
-        "float32 multidirectional broadcasting, including scalars/empty dimensions"
+        "float32/int64 multidirectional broadcasting, including scalars/empty dimensions"
       ]
     },
     {
@@ -418,7 +429,8 @@
       "status": "implemented",
       "task": "RT-09",
       "data_types": [
-        "float32"
+        "float32",
+        "int64"
       ],
       "inputs": {
         "min": 2,
@@ -432,7 +444,7 @@
       },
       "attributes": {},
       "restrictions": [
-        "float32 multidirectional broadcasting, including scalars/empty dimensions"
+        "float32/int64 multidirectional broadcasting, including scalars/empty dimensions"
       ]
     },
     {
@@ -444,7 +456,8 @@
       "status": "implemented",
       "task": "ONNX-07",
       "data_types": [
-        "float32"
+        "float32",
+        "int64"
       ],
       "inputs": {
         "min": 2,
@@ -458,7 +471,7 @@
       },
       "attributes": {},
       "restrictions": [
-        "float32 multidirectional broadcasting, including scalars/empty dimensions"
+        "float32/int64 multidirectional broadcasting, including scalars/empty dimensions"
       ]
     },
     {
@@ -470,7 +483,8 @@
       "status": "implemented",
       "task": "RT-09",
       "data_types": [
-        "float32"
+        "float32",
+        "int64"
       ],
       "inputs": {
         "min": 2,
@@ -484,7 +498,7 @@
       },
       "attributes": {},
       "restrictions": [
-        "float32 multidirectional broadcasting, including scalars/empty dimensions"
+        "float32/int64 multidirectional broadcasting, including scalars/empty dimensions"
       ]
     },
     {
@@ -496,7 +510,8 @@
       "status": "implemented",
       "task": "RT-09",
       "data_types": [
-        "float32"
+        "float32",
+        "int64"
       ],
       "inputs": {
         "min": 2,
@@ -510,7 +525,7 @@
       },
       "attributes": {},
       "restrictions": [
-        "float32 multidirectional broadcasting, including scalars/empty dimensions"
+        "float32/int64 multidirectional broadcasting, including scalars/empty dimensions"
       ]
     },
     {
@@ -522,7 +537,8 @@
       "status": "implemented",
       "task": "ONNX-07",
       "data_types": [
-        "float32"
+        "float32",
+        "int64"
       ],
       "inputs": {
         "min": 2,
@@ -536,7 +552,7 @@
       },
       "attributes": {},
       "restrictions": [
-        "float32 multidirectional broadcasting, including scalars/empty dimensions"
+        "float32/int64 multidirectional broadcasting, including scalars/empty dimensions"
       ]
     },
     {
@@ -548,7 +564,8 @@
       "status": "implemented",
       "task": "RT-09",
       "data_types": [
-        "float32"
+        "float32",
+        "int64"
       ],
       "inputs": {
         "min": 2,
@@ -562,7 +579,7 @@
       },
       "attributes": {},
       "restrictions": [
-        "float32 multidirectional broadcasting; IEEE division by zero"
+        "float32/int64 multidirectional broadcasting; IEEE float32 division by zero; int64 division truncates toward zero and rejects division by zero or MinInt64 / -1 overflow"
       ]
     },
     {
@@ -574,7 +591,8 @@
       "status": "implemented",
       "task": "RT-09",
       "data_types": [
-        "float32"
+        "float32",
+        "int64"
       ],
       "inputs": {
         "min": 2,
@@ -588,7 +606,7 @@
       },
       "attributes": {},
       "restrictions": [
-        "float32 multidirectional broadcasting; IEEE division by zero"
+        "float32/int64 multidirectional broadcasting; IEEE float32 division by zero; int64 division truncates toward zero and rejects division by zero or MinInt64 / -1 overflow"
       ]
     },
     {
@@ -600,7 +618,8 @@
       "status": "implemented",
       "task": "ONNX-07",
       "data_types": [
-        "float32"
+        "float32",
+        "int64"
       ],
       "inputs": {
         "min": 2,
@@ -614,7 +633,7 @@
       },
       "attributes": {},
       "restrictions": [
-        "float32 multidirectional broadcasting; IEEE division by zero"
+        "float32/int64 multidirectional broadcasting; IEEE float32 division by zero; int64 division truncates toward zero and rejects division by zero or MinInt64 / -1 overflow"
       ]
     },
     {
@@ -1027,7 +1046,8 @@
       "task": "ONNX-07",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 1,
@@ -1061,7 +1081,8 @@
       "task": "ONNX-07",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 1,
@@ -1095,7 +1116,8 @@
       "task": "RT-12",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 2,
@@ -1123,7 +1145,8 @@
       "task": "RT-12",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 2,
@@ -1151,7 +1174,8 @@
       "task": "ONNX-07",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 2,
@@ -1186,7 +1210,8 @@
       "task": "ONNX-07",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 1,
@@ -1218,7 +1243,8 @@
       "task": "ONNX-07",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 1,
@@ -1250,7 +1276,8 @@
       "task": "ONNX-07",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 1,
@@ -1283,7 +1310,8 @@
       "task": "ONNX-07",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 1,
@@ -1313,7 +1341,8 @@
       "task": "ONNX-07",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 1,
@@ -1345,7 +1374,8 @@
       "task": "ONNX-07",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 2,
@@ -1372,7 +1402,8 @@
       "task": "RT-12",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 1,
@@ -1399,7 +1430,8 @@
       "task": "RT-12",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 1,
@@ -1426,7 +1458,8 @@
       "task": "ONNX-07",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 1,
@@ -1464,7 +1497,8 @@
       "task": "ONNX-07",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 2,
@@ -1484,7 +1518,7 @@
         }
       },
       "restrictions": [
-        "float32/int64 rank >= 1 data; arbitrary-rank int64 indices",
+        "float32/int64/bool rank >= 1 data; arbitrary-rank int64 indices",
         "negative indices supported; exact prefix/indices/suffix shape including empties"
       ]
     },
@@ -1498,7 +1532,8 @@
       "task": "ONNX-07",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 2,
@@ -1518,7 +1553,7 @@
         }
       },
       "restrictions": [
-        "float32/int64 rank >= 1 data; arbitrary-rank int64 indices",
+        "float32/int64/bool rank >= 1 data; arbitrary-rank int64 indices",
         "negative indices supported; exact prefix/indices/suffix shape including empties"
       ]
     },
@@ -1532,7 +1567,8 @@
       "task": "ONNX-07",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 1,
@@ -1551,7 +1587,7 @@
         }
       },
       "restrictions": [
-        "float32/int64 inputs of one type with equal rank >= 1 and equal non-axis dimensions; checked axis sum",
+        "float32/int64/bool inputs of one type with equal rank >= 1 and equal non-axis dimensions; checked axis sum",
         "required axis; nonempty variadic input list"
       ]
     },
@@ -1565,7 +1601,8 @@
       "task": "ONNX-07",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 1,
@@ -1584,7 +1621,7 @@
         }
       },
       "restrictions": [
-        "float32/int64 inputs of one type with equal rank >= 1 and equal non-axis dimensions; checked axis sum",
+        "float32/int64/bool inputs of one type with equal rank >= 1 and equal non-axis dimensions; checked axis sum",
         "required axis; nonempty variadic input list"
       ]
     },
@@ -2443,7 +2480,8 @@
       "task": "ONNX-15",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 3,
@@ -2460,7 +2498,7 @@
       },
       "attributes": {},
       "restrictions": [
-        "float32/int64 rank >= 1 data; rank-one int64 starts, ends, optional axes and steps",
+        "float32/int64/bool rank >= 1 data; rank-one int64 starts, ends, optional axes and steps",
         "axes normalized in [-rank, rank-1] and unique; step nonzero; exact Slice-13 clamping and negative-step reversal",
         "arbitrary rank including empty dimensions; preserves float32 bit patterns and exact int64 values"
       ]
@@ -2475,7 +2513,8 @@
       "task": "ONNX-15",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 3,
@@ -2492,7 +2531,7 @@
       },
       "attributes": {},
       "restrictions": [
-        "float32/int64 rank >= 1 data; rank-one int64 starts, ends, optional axes and steps",
+        "float32/int64/bool rank >= 1 data; rank-one int64 starts, ends, optional axes and steps",
         "axes normalized in [-rank, rank-1] and unique; step nonzero; exact Slice-13 clamping and negative-step reversal",
         "arbitrary rank including empty dimensions; preserves float32 bit patterns and exact int64 values"
       ]
@@ -2507,7 +2546,8 @@
       "task": "ONNX-15",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 1,
@@ -2531,7 +2571,7 @@
         }
       },
       "restrictions": [
-        "float32/int64 rank >= 1 input; axis normalized in [-rank, rank-1] (default 0); nonempty output slots",
+        "float32/int64/bool rank >= 1 input; axis normalized in [-rank, rank-1] (default 0); nonempty output slots",
         "optional INTS split attribute with nonnegative entries summing to dim[axis]; omitted split requires even division"
       ]
     },
@@ -2545,7 +2585,8 @@
       "task": "ONNX-15",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 1,
@@ -2567,7 +2608,7 @@
         }
       },
       "restrictions": [
-        "float32/int64 rank >= 1 input; axis normalized in [-rank, rank-1] (default 0); nonempty output slots",
+        "float32/int64/bool rank >= 1 input; axis normalized in [-rank, rank-1] (default 0); nonempty output slots",
         "optional rank-one int64 split input with nonnegative entries summing to dim[axis]; omitted split requires even division"
       ]
     },
@@ -2581,7 +2622,8 @@
       "task": "ONNX-15",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 1,
@@ -2607,7 +2649,7 @@
         }
       },
       "restrictions": [
-        "float32/int64 rank >= 1 input; axis normalized in [-rank, rank-1] (default 0); nonempty output slots",
+        "float32/int64/bool rank >= 1 input; axis normalized in [-rank, rank-1] (default 0); nonempty output slots",
         "optional rank-one int64 split input mutually exclusive with num_outputs; omitted split chunks with ceiling division and trailing remainder"
       ]
     },
@@ -2621,7 +2663,8 @@
       "task": "ONNX-15",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 1,
@@ -2644,7 +2687,7 @@
       },
       "restrictions": [
         "rank-one nonnegative int64 shape input; empty [0] input produces rank-0 scalar output",
-        "optional single-element dense float32/int64 value tensor attribute (default float32 [0.0]); enforces rank/dim/byte limits"
+        "optional single-element dense float32/int64/bool value tensor attribute (default float32 [0.0]); enforces rank/dim/byte limits"
       ]
     },
     {
@@ -2657,7 +2700,8 @@
       "task": "ONNX-16",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 1,
@@ -2676,8 +2720,8 @@
         }
       },
       "restrictions": [
-        "float32/int64 arbitrary rank including scalar/empty; to restricted to TensorProto.DataType 1 (FLOAT) or 7 (INT64)",
-        "preserves input shape and float32 bit patterns on same-dtype copy; int64->float32 uses IEEE-754 float32(v) and float32->int64 truncates toward zero"
+        "float32/int64/bool arbitrary rank including scalar/empty; to restricted to TensorProto.DataType 1 (FLOAT), 7 (INT64), or 9 (BOOL)",
+        "preserves input shape and float32 bit patterns on same-dtype copy; int64->float32 uses IEEE-754 float32(v), float32->int64 truncates toward zero, float32/int64->bool maps nonzero (including NaN) to true, and bool->numeric maps false/true to 0/1"
       ]
     },
     {
@@ -2690,7 +2734,8 @@
       "task": "ONNX-16",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 1,
@@ -2709,8 +2754,8 @@
         }
       },
       "restrictions": [
-        "float32/int64 arbitrary rank including scalar/empty; to restricted to TensorProto.DataType 1 (FLOAT) or 7 (INT64)",
-        "preserves input shape and float32 bit patterns on same-dtype copy; int64->float32 uses IEEE-754 float32(v) and float32->int64 truncates toward zero"
+        "float32/int64/bool arbitrary rank including scalar/empty; to restricted to TensorProto.DataType 1 (FLOAT), 7 (INT64), or 9 (BOOL)",
+        "preserves input shape and float32 bit patterns on same-dtype copy; int64->float32 uses IEEE-754 float32(v), float32->int64 truncates toward zero, float32/int64->bool maps nonzero (including NaN) to true, and bool->numeric maps false/true to 0/1"
       ]
     },
     {
@@ -2723,7 +2768,8 @@
       "task": "ONNX-16",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 1,
@@ -2747,8 +2793,8 @@
         }
       },
       "restrictions": [
-        "float32/int64 arbitrary rank including scalar/empty; to restricted to TensorProto.DataType 1 (FLOAT) or 7 (INT64); saturate restricted to 0/1 (default 1)",
-        "preserves input shape and float32 bit patterns on same-dtype copy; int64->float32 uses IEEE-754 float32(v) and float32->int64 truncates toward zero"
+        "float32/int64/bool arbitrary rank including scalar/empty; to restricted to TensorProto.DataType 1 (FLOAT), 7 (INT64), or 9 (BOOL); saturate restricted to 0/1 (default 1)",
+        "preserves input shape and float32 bit patterns on same-dtype copy; int64->float32 uses IEEE-754 float32(v), float32->int64 truncates toward zero, float32/int64->bool maps nonzero (including NaN) to true, and bool->numeric maps false/true to 0/1"
       ]
     },
     {
@@ -2761,7 +2807,8 @@
       "task": "ONNX-16",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 2,
@@ -2783,7 +2830,7 @@
         }
       },
       "restrictions": [
-        "float32/int64 arbitrary rank including scalar/empty; rank-one int64 pads of length 2*rank; optional rank-0 constant_value matching data dtype",
+        "float32/int64/bool arbitrary rank including scalar/empty; rank-one int64 pads of length 2*rank; optional rank-0 constant_value matching data dtype",
         "mode restricted to constant (default), reflect, or edge (wrap unsupported); negative pads supported; preserves float32 bit patterns and exact int64 values"
       ]
     },
@@ -2797,7 +2844,8 @@
       "task": "ONNX-16",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 2,
@@ -2819,7 +2867,7 @@
         }
       },
       "restrictions": [
-        "float32/int64 arbitrary rank including scalar/empty; rank-one int64 pads of length 2*rank; optional rank-0 constant_value matching data dtype",
+        "float32/int64/bool arbitrary rank including scalar/empty; rank-one int64 pads of length 2*rank; optional rank-0 constant_value matching data dtype",
         "mode restricted to constant (default), reflect, or edge (wrap unsupported); negative pads supported; preserves float32 bit patterns and exact int64 values"
       ]
     },
@@ -2833,7 +2881,8 @@
       "task": "ONNX-16",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 2,
@@ -2856,7 +2905,7 @@
         }
       },
       "restrictions": [
-        "float32/int64 arbitrary rank including scalar/empty; rank-one int64 pads of length 2*k; optional rank-0 constant_value matching data dtype; optional rank-one int64 axes",
+        "float32/int64/bool arbitrary rank including scalar/empty; rank-one int64 pads of length 2*k; optional rank-0 constant_value matching data dtype; optional rank-one int64 axes",
         "mode restricted to constant (default), reflect, or edge (wrap unsupported); negative pads supported; preserves float32 bit patterns and exact int64 values"
       ]
     },
@@ -2870,7 +2919,8 @@
       "task": "ONNX-16",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 2,
@@ -2884,7 +2934,7 @@
       },
       "attributes": {},
       "restrictions": [
-        "float32/int64 arbitrary rank including scalar/empty; rank-one nonnegative int64 shape input",
+        "float32/int64/bool arbitrary rank including scalar/empty; rank-one nonnegative int64 shape input",
         "multidirectional NumPy-style broadcasting with input shape; preserves float32 bit patterns and exact int64 values"
       ]
     },
@@ -2898,7 +2948,8 @@
       "task": "ONNX-16",
       "data_types": [
         "float32",
-        "int64"
+        "int64",
+        "bool"
       ],
       "inputs": {
         "min": 2,
@@ -2912,7 +2963,7 @@
       },
       "attributes": {},
       "restrictions": [
-        "float32/int64 arbitrary rank including scalar/empty; rank-one nonnegative int64 shape input",
+        "float32/int64/bool arbitrary rank including scalar/empty; rank-one nonnegative int64 shape input",
         "multidirectional NumPy-style broadcasting with input shape; preserves float32 bit patterns and exact int64 values"
       ]
     },
@@ -2999,6 +3050,151 @@
         "float32 arbitrary rank including scalar/empty",
         "approximate defaults to none (exact erf) or tanh; unknown values rejected",
         "propagates NaN; +Inf maps to +Inf and -Inf maps to 0"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Equal",
+      "schema_version": 11,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "Track2-2B",
+      "data_types": [
+        "float32",
+        "int64",
+        "bool"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "matching float32/int64/bool inputs; bool output; multidirectional NumPy-style broadcasting including scalars/empty dimensions",
+        "float32 NaN != NaN and -0.0 == +0.0"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Equal",
+      "schema_version": 13,
+      "min_opset": 13,
+      "max_opset": 18,
+      "status": "implemented",
+      "task": "Track2-2B",
+      "data_types": [
+        "float32",
+        "int64",
+        "bool"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "matching float32/int64/bool inputs; bool output; multidirectional NumPy-style broadcasting including scalars/empty dimensions",
+        "float32 NaN != NaN and -0.0 == +0.0"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Equal",
+      "schema_version": 19,
+      "min_opset": 19,
+      "max_opset": 20,
+      "status": "implemented",
+      "task": "Track2-2B",
+      "data_types": [
+        "float32",
+        "int64",
+        "bool"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "matching float32/int64/bool inputs; bool output; multidirectional NumPy-style broadcasting including scalars/empty dimensions",
+        "float32 NaN != NaN and -0.0 == +0.0"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Where",
+      "schema_version": 9,
+      "min_opset": 11,
+      "max_opset": 15,
+      "status": "implemented",
+      "task": "Track2-2B",
+      "data_types": [
+        "float32",
+        "int64",
+        "bool"
+      ],
+      "inputs": {
+        "min": 3,
+        "max": 3,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "bool condition input and matching float32/int64/bool X and Y inputs; output matches X/Y dtype",
+        "3-way multidirectional NumPy-style broadcasting across (condition, X, Y) including scalars/empty dimensions"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Where",
+      "schema_version": 16,
+      "min_opset": 16,
+      "max_opset": 20,
+      "status": "implemented",
+      "task": "Track2-2B",
+      "data_types": [
+        "float32",
+        "int64",
+        "bool"
+      ],
+      "inputs": {
+        "min": 3,
+        "max": 3,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "bool condition input and matching float32/int64/bool X and Y inputs; output matches X/Y dtype",
+        "3-way multidirectional NumPy-style broadcasting across (condition, X, Y) including scalars/empty dimensions"
       ]
     }
   ]

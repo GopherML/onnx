@@ -91,7 +91,7 @@ func (m corpusModel) check(t *testing.T) {
 		return
 	}
 
-	if m.Name == "test_slice" || m.Name == "test_expand_dim_changed" {
+	if m.Name == "test_slice" || m.Name == "test_expand_dim_changed" || m.Name == "test_where_example" {
 		if loadErr != nil || model == nil {
 			t.Fatalf("expanded-envelope corpus model %q = %v, %v", m.Name, model, loadErr)
 		}

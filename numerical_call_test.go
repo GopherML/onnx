@@ -1733,3 +1733,114 @@ func TestReduceMeanCPUAndValidation(t *testing.T) {
 		}
 	})
 }
+
+func TestInt64ElementwiseArithmetic(t *testing.T) {
+	for _, op := range []string{"Add", "Sub", "Mul", "Div"} {
+		t.Run(op+"_broadcast_and_scalar", func(t *testing.T) {
+			tests := []struct {
+				name      string
+				a         *Tensor
+				b         *Tensor
+				wantShape []int64
+				wantVals  []int64
+			}{
+				{
+					name:      "same_shape",
+					a:         intTensor(t, []int64{4}, []int64{-7, 7, -7, 16777217}),
+					b:         intTensor(t, []int64{4}, []int64{2, -2, -2, 3}),
+					wantShape: []int64{4},
+					wantVals: map[string][]int64{
+						"Add": {-5, 5, -9, 16777220},
+						"Sub": {-9, 9, -5, 16777214},
+						"Mul": {-14, -14, 14, 50331651},
+						"Div": {-3, -3, 3, 5592405},
+					}[op],
+				},
+				{
+					name:      "broadcast_2d_and_scalar",
+					a:         intTensor(t, []int64{2, 2}, []int64{10, -20, 30, -40}),
+					b:         intTensor(t, nil, []int64{3}),
+					wantShape: []int64{2, 2},
+					wantVals: map[string][]int64{
+						"Add": {13, -17, 33, -37},
+						"Sub": {7, -23, 27, -43},
+						"Mul": {30, -60, 90, -120},
+						"Div": {3, -6, 10, -13},
+					}[op],
+				},
+				{
+					name:      "multidirectional_broadcast",
+					a:         intTensor(t, []int64{2, 1}, []int64{8, -9}),
+					b:         intTensor(t, []int64{1, 2}, []int64{2, -3}),
+					wantShape: []int64{2, 2},
+					wantVals: map[string][]int64{
+						"Add": {10, 5, -7, -12},
+						"Sub": {6, 11, -11, -6},
+						"Mul": {16, -24, -18, 27},
+						"Div": {4, -2, -4, 3},
+					}[op],
+				},
+				{
+					name:      "empty_tensor",
+					a:         intTensor(t, []int64{0, 2}, nil),
+					b:         intTensor(t, []int64{1, 2}, []int64{1, 2}),
+					wantShape: []int64{0, 2},
+					wantVals:  []int64{},
+				},
+			}
+
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					wire := makeONNX12Model(
+						14,
+						[]*onnxpb.ValueInfoProto{
+							makeONNX12ValueInfo("a", 7, nil, false),
+							makeONNX12ValueInfo("b", 7, nil, false),
+						},
+						[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 7, nil, false)},
+						nil,
+						[]*onnxpb.NodeProto{{Name: proto.String("op"), OpType: proto.String(op), Input: []string{"a", "b"}, Output: []string{"y"}}},
+					)
+					setDynamicRank(wire.Graph.Input[0], len(tt.a.Shape()))
+					setDynamicRank(wire.Graph.Input[1], len(tt.b.Shape()))
+
+					sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+					out, err := sess.Run(context.Background(), map[string]*Tensor{"a": tt.a, "b": tt.b}, RunOptions{})
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					assertInt64s(t, out[0].Tensor, tt.wantShape, tt.wantVals)
+				})
+			}
+		})
+	}
+
+	t.Run("div_runtime_errors", func(t *testing.T) {
+		wire := makeONNX12Model(
+			14,
+			[]*onnxpb.ValueInfoProto{
+				makeONNX12ValueInfo("a", 7, []int64{2}, true),
+				makeONNX12ValueInfo("b", 7, []int64{2}, true),
+			},
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 7, []int64{2}, true)},
+			nil,
+			[]*onnxpb.NodeProto{{Name: proto.String("div"), OpType: proto.String("Div"), Input: []string{"a", "b"}, Output: []string{"y"}}},
+		)
+		sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+
+		if _, err := sess.Run(context.Background(), map[string]*Tensor{
+			"a": intTensor(t, []int64{2}, []int64{5, 6}),
+			"b": intTensor(t, []int64{2}, []int64{1, 0}),
+		}, RunOptions{}); !errors.Is(err, ErrInvalidModel) {
+			t.Fatalf("int64 div by zero = %v, want ErrInvalidModel", err)
+		}
+
+		if _, err := sess.Run(context.Background(), map[string]*Tensor{
+			"a": intTensor(t, []int64{2}, []int64{math.MinInt64, 1}),
+			"b": intTensor(t, []int64{2}, []int64{-1, 1}),
+		}, RunOptions{}); !errors.Is(err, ErrInvalidModel) {
+			t.Fatalf("int64 div MinInt64/-1 overflow = %v, want ErrInvalidModel", err)
+		}
+	})
+}

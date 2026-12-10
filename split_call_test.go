@@ -330,3 +330,36 @@ func TestSplitExecution(t *testing.T) {
 		}
 	})
 }
+
+func TestSplitBool(t *testing.T) {
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+		Graph: &onnxpb.GraphProto{
+			Name:  proto.String("split_bool"),
+			Input: []*onnxpb.ValueInfoProto{makeONNX12ValueInfo("x", 9, []int64{2, 4}, true)},
+			Output: []*onnxpb.ValueInfoProto{
+				makeONNX12ValueInfo("o0", 9, []int64{2, 2}, true),
+				makeONNX12ValueInfo("o1", 9, []int64{2, 2}, true),
+			},
+			Node: []*onnxpb.NodeProto{{
+				Name:      proto.String("split"),
+				OpType:    proto.String("Split"),
+				Input:     []string{"x"},
+				Output:    []string{"o0", "o1"},
+				Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)}},
+			}},
+		},
+	}
+
+	sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+	outputs, err := sess.Run(context.Background(), map[string]*Tensor{
+		"x": boolTensorFixture(t, []int64{2, 4}, []bool{true, false, true, true, false, true, false, false}),
+	}, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertBools(t, outputs[0].Tensor, []int64{2, 2}, []bool{true, false, false, true})
+	assertBools(t, outputs[1].Tensor, []int64{2, 2}, []bool{true, true, false, false})
+}
