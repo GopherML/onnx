@@ -79,31 +79,55 @@ func (d *TensorDecoder) initialize(ctx context.Context, wire proto.Message, enco
 	return nil
 }
 
+// DecodedTensor holds an owned decoded tensor payload for all supported dtypes.
+type DecodedTensor struct {
+	DataType tensor.DataType
+	Numeric  *tensor.Tensor
+	Shape    []int64
+	Bools    []bool
+	Int32s   []int32
+	Float16s []uint16
+}
+
 // Decode validates a dense float32 or int64 tensor before allocating storage.
 // Both wire parsing entry points and numeric tensor consumers share it.
 func (d *TensorDecoder) Decode(ctx context.Context, value *onnxpb.TensorProto) (out *tensor.Tensor, err error) {
-	var bools []bool
-	out, _, bools, err = d.DecodeValue(ctx, value)
-	if err != nil {
+	var decoded DecodedTensor
+	if decoded, err = d.DecodeTensor(ctx, value); err != nil {
 		return nil, err
 	}
 
-	if out == nil || bools != nil {
+	if decoded.Numeric == nil {
 		return nil, fmt.Errorf("decode tensor %q: %w: tensor data type %d", value.GetName(), ErrUnsupported, value.GetDataType())
 	}
 
-	return out, nil
+	return decoded.Numeric, nil
 }
 
 // DecodeValue validates a dense tensor (float32, int64, or bool) before allocating
 // storage. Numeric tensors populate numeric; bool tensors populate shape and bools.
 func (d *TensorDecoder) DecodeValue(ctx context.Context, value *onnxpb.TensorProto) (numeric *tensor.Tensor, shape []int64, bools []bool, err error) {
+	var decoded DecodedTensor
+	if decoded, err = d.DecodeTensor(ctx, value); err != nil {
+		return nil, nil, nil, err
+	}
+
+	if decoded.DataType == Int32 || decoded.DataType == Float16 {
+		return nil, nil, nil, fmt.Errorf("decode tensor %q: %w: tensor data type %d", value.GetName(), ErrUnsupported, value.GetDataType())
+	}
+
+	return decoded.Numeric, decoded.Shape, decoded.Bools, nil
+}
+
+// DecodeTensor validates a dense tensor (float32, int64, bool, int32, or float16)
+// before allocating storage.
+func (d *TensorDecoder) DecodeTensor(ctx context.Context, value *onnxpb.TensorProto) (decoded DecodedTensor, err error) {
 	if d == nil || d.tensors == nil || ctx == nil || value == nil || !d.tensors[value] {
-		return nil, nil, nil, fmt.Errorf("%w: unregistered tensor or invalid decoder/context", ErrInvalidArgument)
+		return decoded, fmt.Errorf("%w: unregistered tensor or invalid decoder/context", ErrInvalidArgument)
 	}
 
 	if err = ctx.Err(); err != nil {
-		return nil, nil, nil, fmt.Errorf("decode tensor %q: %w", value.GetName(), err)
+		return decoded, fmt.Errorf("decode tensor %q: %w", value.GetName(), err)
 	}
 
 	var (
@@ -114,21 +138,21 @@ func (d *TensorDecoder) DecodeValue(ctx context.Context, value *onnxpb.TensorPro
 	)
 
 	if dataType, elements, bytes, err = d.validate(value); err != nil {
-		return nil, nil, nil, fmt.Errorf("decode tensor %q: %w", value.GetName(), err)
+		return decoded, fmt.Errorf("decode tensor %q: %w", value.GetName(), err)
 	}
 
 	if value.GetDataLocation() == onnxpb.TensorProto_EXTERNAL {
 		if external, err = newExternalRange(value, bytes); err != nil {
-			return nil, nil, nil, fmt.Errorf("decode tensor %q location %q: %w", value.GetName(), external.location, err)
+			return decoded, fmt.Errorf("decode tensor %q location %q: %w", value.GetName(), external.location, err)
 		}
 
 		if d.resolver == nil {
-			return nil, nil, nil, fmt.Errorf("decode tensor %q location %q: %w: explicit external-data resolver required", value.GetName(), external.location, ErrUnsupported)
+			return decoded, fmt.Errorf("decode tensor %q location %q: %w: explicit external-data resolver required", value.GetName(), external.location, ErrUnsupported)
 		}
 	}
 
 	if bytes > d.limits.MaxInitializerBytes-d.initializerBytes {
-		return nil, nil, nil, fmt.Errorf("decode tensor %q: %w: aggregate initializer bytes", value.GetName(), ErrLimit)
+		return decoded, fmt.Errorf("decode tensor %q: %w: aggregate initializer bytes", value.GetName(), ErrLimit)
 	}
 
 	// Every external range coexists with raw bytes, typed staging and ownership.
@@ -141,7 +165,7 @@ func (d *TensorDecoder) DecodeValue(ctx context.Context, value *onnxpb.TensorPro
 	}
 
 	if bytes > (d.limits.MaxLoadBytes-d.loadBytes)/copies {
-		return nil, nil, nil, fmt.Errorf("decode tensor %q location %q: %w: conversion buffers and owned copy", value.GetName(), external.location, ErrLimit)
+		return decoded, fmt.Errorf("decode tensor %q location %q: %w: conversion buffers and owned copy", value.GetName(), external.location, ErrLimit)
 	}
 
 	charge = bytes * copies
@@ -149,24 +173,36 @@ func (d *TensorDecoder) DecodeValue(ctx context.Context, value *onnxpb.TensorPro
 	if value.GetDataLocation() == onnxpb.TensorProto_EXTERNAL {
 		var raw []byte
 		if raw, err = external.read(ctx, d.resolver); err != nil {
-			return nil, nil, nil, fmt.Errorf("decode tensor %q location %q: %w", value.GetName(), external.location, err)
+			return decoded, fmt.Errorf("decode tensor %q location %q: %w", value.GetName(), external.location, err)
 		}
 
 		// Construct only the conversion fields; generated messages contain locks.
 		conversion = &onnxpb.TensorProto{Dims: value.Dims, RawData: raw}
 	}
 
-	if dataType == Bool {
-		if shape, bools, err = convertBoolTensor(ctx, conversion, elements); err != nil {
-			return nil, nil, nil, fmt.Errorf("decode tensor %q location %q: %w", value.GetName(), external.location, err)
+	decoded.DataType = dataType
+	switch dataType {
+	case Bool:
+		if decoded.Shape, decoded.Bools, err = convertBoolTensor(ctx, conversion, elements); err != nil {
+			return decoded, fmt.Errorf("decode tensor %q location %q: %w", value.GetName(), external.location, err)
 		}
-	} else if numeric, err = convertTensor(ctx, conversion, dataType, elements); err != nil {
-		return nil, nil, nil, fmt.Errorf("decode tensor %q location %q: %w", value.GetName(), external.location, err)
+	case Int32:
+		if decoded.Shape, decoded.Int32s, err = convertInt32Tensor(ctx, conversion, elements); err != nil {
+			return decoded, fmt.Errorf("decode tensor %q location %q: %w", value.GetName(), external.location, err)
+		}
+	case Float16:
+		if decoded.Shape, decoded.Float16s, err = convertFloat16Tensor(ctx, conversion, elements); err != nil {
+			return decoded, fmt.Errorf("decode tensor %q location %q: %w", value.GetName(), external.location, err)
+		}
+	default:
+		if decoded.Numeric, err = convertTensor(ctx, conversion, dataType, elements); err != nil {
+			return decoded, fmt.Errorf("decode tensor %q location %q: %w", value.GetName(), external.location, err)
+		}
 	}
 
 	d.loadBytes += charge
 	d.initializerBytes += bytes
-	return numeric, shape, bools, nil
+	return decoded, nil
 }
 
 // Usage returns conservative load payload bytes and owned initializer bytes.
@@ -218,6 +254,10 @@ func (d *TensorDecoder) validate(value *onnxpb.TensorProto) (dataType tensor.Dat
 		dataType = tensor.Int64
 	case int32(onnxpb.TensorProto_BOOL):
 		dataType = Bool
+	case int32(onnxpb.TensorProto_INT32):
+		dataType = Int32
+	case int32(onnxpb.TensorProto_FLOAT16):
+		dataType = Float16
 	default:
 		return dataType, 0, 0, fmt.Errorf("%w: tensor data type %d", ErrUnsupported, value.GetDataType())
 	}
@@ -256,36 +296,7 @@ func (d *TensorDecoder) validate(value *onnxpb.TensorProto) (dataType tensor.Dat
 }
 
 func validateShape(shape []int64, dataType tensor.DataType) (elements, bytes int64, err error) {
-	if dataType != Bool {
-		return tensor.ValidateShape(shape, dataType)
-	}
-
-	maxHostIndex := int64(int(^uint(0) >> 1))
-	empty := false
-	for axis, dimension := range shape {
-		if dimension < 0 || dimension > maxHostIndex {
-			return 0, 0, fmt.Errorf("tensor: dimension cannot be a host index: axis=%d dimension=%d", axis, dimension)
-		}
-
-		if dimension == 0 {
-			empty = true
-		}
-	}
-
-	if empty {
-		return 0, 0, nil
-	}
-
-	elements = 1
-	for axis, dimension := range shape {
-		if dimension != 0 && elements > maxHostIndex/dimension {
-			return 0, 0, fmt.Errorf("tensor: dimension product is invalid at axis %d", axis)
-		}
-
-		elements *= dimension
-	}
-
-	return elements, elements, nil
+	return ValidateShape(shape, dataType)
 }
 
 func validateEncoding(value *onnxpb.TensorProto, dataType tensor.DataType, elements, bytes int64) (err error) {
@@ -307,7 +318,7 @@ func validateEncoding(value *onnxpb.TensorProto, dataType tensor.DataType, eleme
 		}
 
 		count = int64(len(value.Int64Data))
-	case Bool:
+	case Bool, Int32, Float16:
 		if len(value.FloatData) != 0 || len(value.Int64Data) != 0 {
 			return fmt.Errorf("%w: incompatible typed payload for data type %d", ErrInvalidTensor, value.GetDataType())
 		}
@@ -365,6 +376,72 @@ func convertBoolTensor(ctx context.Context, value *onnxpb.TensorProto, elements 
 	}
 
 	return shape, bools, nil
+}
+
+func convertInt32Tensor(ctx context.Context, value *onnxpb.TensorProto, elements int64) (shape []int64, values []int32, err error) {
+	shape = make([]int64, len(value.Dims))
+	copy(shape, value.Dims)
+	values = make([]int32, int(elements))
+	if value.RawData != nil {
+		for index := range values {
+			if index%1024 == 0 {
+				if err = ctx.Err(); err != nil {
+					return nil, nil, err
+				}
+			}
+
+			values[index] = int32(binary.LittleEndian.Uint32(value.RawData[index*4:]))
+		}
+	} else {
+		for index, raw := range value.Int32Data {
+			if index%1024 == 0 {
+				if err = ctx.Err(); err != nil {
+					return nil, nil, err
+				}
+			}
+
+			values[index] = raw
+		}
+	}
+
+	if err = ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	return shape, values, nil
+}
+
+func convertFloat16Tensor(ctx context.Context, value *onnxpb.TensorProto, elements int64) (shape []int64, bits []uint16, err error) {
+	shape = make([]int64, len(value.Dims))
+	copy(shape, value.Dims)
+	bits = make([]uint16, int(elements))
+	if value.RawData != nil {
+		for index := range bits {
+			if index%1024 == 0 {
+				if err = ctx.Err(); err != nil {
+					return nil, nil, err
+				}
+			}
+
+			bits[index] = binary.LittleEndian.Uint16(value.RawData[index*2:])
+		}
+	} else {
+		for index, raw := range value.Int32Data {
+			if index%1024 == 0 {
+				if err = ctx.Err(); err != nil {
+					return nil, nil, err
+				}
+			}
+
+			bits[index] = uint16(raw)
+		}
+	}
+
+	if err = ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	return shape, bits, nil
 }
 
 func convertTensor(ctx context.Context, value *onnxpb.TensorProto, dataType tensor.DataType, elements int64) (out *tensor.Tensor, err error) {

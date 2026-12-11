@@ -214,7 +214,7 @@ func (p *metalPlan) uploadConstants(
 			return err
 		}
 
-		if constant == nil || (!usedGeneral[index] && !usedTransposed[index]) {
+		if constant == nil || constant.DataType() != Float32 || (!usedGeneral[index] && !usedTransposed[index]) {
 			continue
 		}
 

@@ -7026,6 +7026,95 @@ func TestMetalCompatOpsFallbackAndCorpusParity(t *testing.T) {
 			t.Fatalf("expected mixed Metal GPU + Resize CPU fallback stats (DeviceOps=2, HostFallbackOps=1), got %+v err=%v", stats, err)
 		}
 	})
+
+	t.Run("corpus_cast_FLOAT_to_FLOAT16_cpu_and_metal", func(t *testing.T) {
+		modelData, err := os.ReadFile("testdata/corpus/models/test_cast_FLOAT_to_FLOAT16.onnx")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cpuSess := modelSession(t, loadedModel(t, modelData, Options{}))
+		gpuSess := modelSession(t, loadedModel(t, modelData, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+
+		inVals := []float32{0, math.Float32frombits(0x80000000), 1.5, -2.25, 0.0001, 65504, 65520, -65520, float32(math.Inf(1)), float32(math.Inf(-1)), float32(math.NaN()), 42}
+		inputs := map[string]*Tensor{
+			"input": floatTensor(t, []int64{3, 4}, inVals),
+		}
+
+		cpuOut, err := cpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cpuBits, err := cpuOut[0].Tensor.Float16Values()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assertFloat16Bits(t, gpuOut[0].Tensor, []int64{3, 4}, cpuBits)
+		stats, err := gpuSess.GPUStats()
+		if err != nil || stats.HostFallbackOps == 0 {
+			t.Fatalf("expected Metal CPU fallback stats for Cast->Float16, got %+v err=%v", stats, err)
+		}
+	})
+
+	t.Run("gpu_resident_to_float16_int32_cpu_fallback_and_back", func(t *testing.T) {
+		// Relu (GPU) -> Cast(f32->f16) -> Reshape -> Cast(f16->i32) -> Add(i32) -> Cast(i32->f32) -> Relu (GPU)
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(9),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(21)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("metal_f16_i32_fallback_chain"),
+				Input: []*onnxpb.ValueInfoProto{
+					tensorValueInfoFixedProto("x", onnxpb.TensorProto_FLOAT, []int64{2, 2}),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					tensorValueInfoFixedProto("y", onnxpb.TensorProto_FLOAT, []int64{4}),
+				},
+				Initializer: []*onnxpb.TensorProto{
+					{Name: proto.String("shape4"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{4}},
+					{Name: proto.String("inc"), DataType: proto.Int32(6), Dims: []int64{4}, Int32Data: []int32{1, -1, 2, -5}},
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("gpu_relu0"), OpType: proto.String("Relu"), Input: []string{"x"}, Output: []string{"r0"}},
+					{Name: proto.String("to_f16"), OpType: proto.String("Cast"), Input: []string{"r0"}, Output: []string{"f16"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(10)}}},
+					{Name: proto.String("rsh"), OpType: proto.String("Reshape"), Input: []string{"f16", "shape4"}, Output: []string{"f16_flat"}},
+					{Name: proto.String("to_i32"), OpType: proto.String("Cast"), Input: []string{"f16_flat"}, Output: []string{"i32"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(6)}}},
+					{Name: proto.String("add_i32"), OpType: proto.String("Add"), Input: []string{"i32", "inc"}, Output: []string{"i32_sum"}},
+					{Name: proto.String("to_f32"), OpType: proto.String("Cast"), Input: []string{"i32_sum"}, Output: []string{"f32"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)}}},
+					{Name: proto.String("gpu_relu1"), OpType: proto.String("Relu"), Input: []string{"f32"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		cpuSess := modelSession(t, loadedModel(t, data, Options{}))
+		gpuSess := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+		inputs := map[string]*Tensor{"x": floatTensor(t, []int64{2, 2}, []float32{-1, 2.5, 3.75, 4.1})}
+
+		cpuOut, err := cpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assertFloats(t, cpuOut[0].Tensor, []int64{4}, []float32{1, 1, 5, 0})
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 0, 0)
+
+		stats, err := gpuSess.GPUStats()
+		if err != nil || stats.DeviceOps != 2 || stats.HostFallbackOps != 5 || stats.HostDownloads == 0 || stats.HostUploads < 2 {
+			t.Fatalf("unexpected mixed Metal + Int32/Float16 stats: %+v err=%v", stats, err)
+		}
+	})
 }
 
 func readCorpusTensorPB(t *testing.T, path string) (out *Tensor) {

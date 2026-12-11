@@ -187,3 +187,54 @@ func TestWhereOperator(t *testing.T) {
 		}
 	})
 }
+
+func TestWhereInt32AndFloat16(t *testing.T) {
+	runWhere := func(elemType int32, cond, x, y *Tensor) *Tensor {
+		t.Helper()
+		wire := makeONNX12Model(
+			16,
+			[]*onnxpb.ValueInfoProto{
+				makeONNX12ValueInfo("cond", 9, nil, false),
+				makeONNX12ValueInfo("x", elemType, nil, false),
+				makeONNX12ValueInfo("y", elemType, nil, false),
+			},
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("out", elemType, nil, false)},
+			nil,
+			[]*onnxpb.NodeProto{{Name: proto.String("where"), OpType: proto.String("Where"), Input: []string{"cond", "x", "y"}, Output: []string{"out"}}},
+		)
+		setDynamicRank(wire.Graph.Input[0], cond.Rank())
+		setDynamicRank(wire.Graph.Input[1], x.Rank())
+		setDynamicRank(wire.Graph.Input[2], y.Rank())
+		sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+		out, err := sess.Run(context.Background(), map[string]*Tensor{"cond": cond, "x": x, "y": y}, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return out[0].Tensor
+	}
+
+	gotI32 := runWhere(
+		6,
+		boolTensorFixture(t, []int64{2, 1}, []bool{true, false}),
+		int32TensorFixture(t, []int64{1, 2}, []int32{10, 20}),
+		int32TensorFixture(t, nil, []int32{-1}),
+	)
+	assertInt32s(t, gotI32, []int64{2, 2}, []int32{10, 20, -1, -1})
+
+	gotF16 := runWhere(
+		10,
+		boolTensorFixture(t, []int64{3}, []bool{true, false, true}),
+		float16TensorFixture(t, []int64{3}, []uint16{0x3C00, 0x4000, 0x4200}),
+		float16TensorFixture(t, nil, []uint16{0x8000}),
+	)
+	assertFloat16Bits(t, gotF16, []int64{3}, []uint16{0x3C00, 0x8000, 0x4200})
+
+	emptyF16 := runWhere(
+		10,
+		boolTensorFixture(t, []int64{0, 2}, nil),
+		float16TensorFixture(t, []int64{0, 2}, nil),
+		float16TensorFixture(t, []int64{1, 2}, []uint16{0x3C00, 0x4000}),
+	)
+	assertFloat16Bits(t, emptyF16, []int64{0, 2}, []uint16{})
+}

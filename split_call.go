@@ -10,13 +10,13 @@ import (
 )
 
 func newSplitCall(step operators.Step, inputs []*tensor.Tensor, limits Limits) (out *splitCall, err error) {
-	return newSplitCallWithBools(step, inputs, nil, limits)
+	return newSplitCallWithExt(step, inputs, nil, limits)
 }
 
-func newSplitCallWithBools(step operators.Step, inputs []*tensor.Tensor, boolInputs []*boolTensor, limits Limits) (out *splitCall, err error) {
+func newSplitCallWithExt(step operators.Step, inputs []*tensor.Tensor, extInputs []extValue, limits Limits) (out *splitCall, err error) {
 	var s splitCall
-	s.step, s.inputs, s.boolInputs = step, inputs, boolInputs
-	if len(inputs) == 0 || (inputs[0] == nil && boolAt(boolInputs, 0) == nil) {
+	s.step, s.inputs, s.extInputs = step, inputs, extInputs
+	if len(inputs) == 0 || (inputs[0] == nil && extAt(extInputs, 0).isZero()) {
 		return nil, fmt.Errorf("%w: Split requires input tensor", ErrInvalidModel)
 	}
 
@@ -25,9 +25,9 @@ func newSplitCallWithBools(step operators.Step, inputs []*tensor.Tensor, boolInp
 		totalInBytes int64
 	)
 
-	s.dataType, inShape, totalInBytes = valueSlotMeta(inputs[0], boolAt(boolInputs, 0))
-	if s.dataType != Float32 && s.dataType != Int64 && s.dataType != Bool {
-		return nil, fmt.Errorf("%w: Split input must be float32, int64, or bool", ErrInvalidModel)
+	s.dataType, inShape, totalInBytes = valueSlotMeta(inputs[0], extAt(extInputs, 0))
+	if !isSupportedShapeDataType(s.dataType) {
+		return nil, fmt.Errorf("%w: Split input must be float32, float16, int64, int32, or bool", ErrInvalidModel)
 	}
 
 	rank := len(inShape)
@@ -125,36 +125,36 @@ func newSplitCallWithBools(step operators.Step, inputs []*tensor.Tensor, boolInp
 // splitCall validates and executes multi-output Split-13/18 steps without
 // mutating inputs, preserving float32 bit patterns and exact int64 values.
 type splitCall struct {
-	step       operators.Step
-	inputs     []*tensor.Tensor
-	boolInputs []*boolTensor
-	dataType   DataType
-	axis       int
-	sizes      []int64
-	shapes     [][]int64
-	bytes      []int64
-	workspace  int64
+	step      operators.Step
+	inputs    []*tensor.Tensor
+	extInputs []extValue
+	dataType  DataType
+	axis      int
+	sizes     []int64
+	shapes    [][]int64
+	bytes     []int64
+	workspace int64
 }
 
 func (s *splitCall) run(ctx context.Context) (outputs []*tensor.Tensor, err error) {
-	var boolOutputs []*boolTensor
-	if outputs, boolOutputs, err = s.runValues(ctx); err != nil {
+	var extOutputs []extValue
+	if outputs, extOutputs, err = s.runValues(ctx); err != nil {
 		return nil, err
 	}
 
-	if len(boolOutputs) > 0 {
-		return nil, fmt.Errorf("%w: Split produced bool outputs", ErrInvalidModel)
+	if len(extOutputs) > 0 {
+		return nil, fmt.Errorf("%w: Split produced extended outputs", ErrInvalidModel)
 	}
 
 	return outputs, nil
 }
 
-func (s *splitCall) runValues(ctx context.Context) (outputs []*tensor.Tensor, boolOutputs []*boolTensor, err error) {
+func (s *splitCall) runValues(ctx context.Context) (outputs []*tensor.Tensor, extOutputs []extValue, err error) {
 	if err = ctx.Err(); err != nil {
 		return nil, nil, err
 	}
 
-	_, inShape, inBytes := valueSlotMeta(s.inputs[0], boolAt(s.boolInputs, 0))
+	_, inShape, inBytes := valueSlotMeta(s.inputs[0], extAt(s.extInputs, 0))
 	outer := int64(1)
 	for axis := 0; axis < s.axis; axis++ {
 		outer *= inShape[axis]
@@ -166,26 +166,41 @@ func (s *splitCall) runValues(ctx context.Context) (outputs []*tensor.Tensor, bo
 	}
 
 	axisDim := inShape[s.axis]
-	if s.dataType == Bool {
-		if inBytes == 0 {
-			boolOutputs = make([]*boolTensor, len(s.sizes))
-			for slot := range s.sizes {
-				if err = ctx.Err(); err != nil {
-					return nil, nil, err
-				}
-
-				if boolOutputs[slot], err = newZeroBoolTensor(s.shapes[slot]); err != nil {
-					return nil, nil, fmt.Errorf("allocate Split bool output %d: %w", slot, err)
-				}
-			}
-
-			return nil, boolOutputs, ctx.Err()
+	if isExtDataType(s.dataType) {
+		switch s.dataType {
+		case Bool:
+			extOutputs, err = splitCopy(ctx, s.extInputs[0].bools.values, s.shapes, s.sizes, outer, axisDim, inner,
+				func(shape []int64) (extValue, error) {
+					b, allocErr := newZeroBoolTensor(shape)
+					return extValue{bools: b}, allocErr
+				},
+				func(shape []int64, values []bool) (extValue, error) {
+					return extValue{bools: newOwnedBoolTensor(shape, values)}, nil
+				},
+			)
+		case Int32:
+			extOutputs, err = splitCopy(ctx, s.extInputs[0].int32s.values, s.shapes, s.sizes, outer, axisDim, inner,
+				func(shape []int64) (extValue, error) {
+					v, allocErr := newZeroScalarTensor[int32](Int32, shape)
+					return extValue{int32s: v}, allocErr
+				},
+				func(shape []int64, values []int32) (extValue, error) {
+					return extValue{int32s: newOwnedScalarTensor(Int32, shape, values)}, nil
+				},
+			)
+		case Float16:
+			extOutputs, err = splitCopy(ctx, s.extInputs[0].float16s.values, s.shapes, s.sizes, outer, axisDim, inner,
+				func(shape []int64) (extValue, error) {
+					v, allocErr := newZeroScalarTensor[uint16](Float16, shape)
+					return extValue{float16s: v}, allocErr
+				},
+				func(shape []int64, values []uint16) (extValue, error) {
+					return extValue{float16s: newOwnedScalarTensor(Float16, shape, values)}, nil
+				},
+			)
 		}
 
-		boolOutputs, err = splitCopy(ctx, s.boolInputs[0].values, s.shapes, s.sizes, outer, axisDim, inner, newZeroBoolTensor, func(shape []int64, values []bool) (*boolTensor, error) {
-			return newOwnedBoolTensor(shape, values), nil
-		})
-		return nil, boolOutputs, err
+		return nil, extOutputs, err
 	}
 
 	if inBytes == 0 {
@@ -226,7 +241,7 @@ func (s *splitCall) runValues(ctx context.Context) (outputs []*tensor.Tensor, bo
 	return outputs, nil, err
 }
 
-func splitCopy[T float32 | int64 | bool, O any](
+func splitCopy[T float32 | int64 | bool | int32 | uint16, O any](
 	ctx context.Context,
 	inVals []T,
 	shapes [][]int64,

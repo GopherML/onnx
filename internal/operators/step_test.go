@@ -27,7 +27,7 @@ func stepNumericBytes(value reflect.Type) (bytes int64) {
 	}
 
 	switch value.Kind() {
-	case reflect.Bool, reflect.Int, reflect.Int64, reflect.Float32:
+	case reflect.Bool, reflect.Int, reflect.Int32, reflect.Int64, reflect.Uint16, reflect.Float32:
 		return int64(value.Size())
 	}
 	return 0

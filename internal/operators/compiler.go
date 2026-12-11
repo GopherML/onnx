@@ -1173,6 +1173,10 @@ func acceptsType(names []string, dataType tensor.DataType) (accepted bool) {
 		name = "int64"
 	case Bool:
 		name = "bool"
+	case Int32:
+		name = "int32"
+	case Float16:
+		name = "float16"
 	default:
 		return false
 	}

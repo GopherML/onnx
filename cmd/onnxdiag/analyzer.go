@@ -669,7 +669,11 @@ func valueInfoDType(vi *onnxpb.ValueInfoProto) (dt int32) {
 }
 
 func isSupportedDType(dt int32) (supported bool) {
-	return dt == int32(onnxpb.TensorProto_FLOAT) || dt == int32(onnxpb.TensorProto_INT64) || dt == int32(onnxpb.TensorProto_BOOL)
+	return dt == int32(onnxpb.TensorProto_FLOAT) ||
+		dt == int32(onnxpb.TensorProto_FLOAT16) ||
+		dt == int32(onnxpb.TensorProto_INT64) ||
+		dt == int32(onnxpb.TensorProto_INT32) ||
+		dt == int32(onnxpb.TensorProto_BOOL)
 }
 
 func dtypeName(dt int32) (name string) {

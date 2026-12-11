@@ -50,6 +50,8 @@ type Step struct {
 	FillFloat32              float32
 	FillInt64                int64
 	FillBool                 bool
+	FillInt32                int32
+	FillFloat16              uint16
 	CastTo                   tensor.DataType
 	CastSaturate             bool
 	PadMode                  string

@@ -91,11 +91,11 @@ func TestONNX16StaticInferenceAndValidation(t *testing.T) {
 				wantKind: graph.ErrInvalidModel,
 			},
 			{
-				name:     "rejects_unsupported_to_float16",
+				name:     "rejects_unsupported_to_bfloat16",
 				opset:    20,
 				input:    planInfo("x", 1, 2),
 				outInfo:  untypedOutputInfo("y", 1),
-				attrs:    []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(10)}},
+				attrs:    []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(16)}},
 				wantKind: graph.ErrUnsupported,
 			},
 			{

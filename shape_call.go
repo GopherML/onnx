@@ -12,12 +12,16 @@ import (
 )
 
 func newShapeCall(step operators.Step, inputs []*tensor.Tensor, limits Limits) (out *shapeCall, err error) {
-	return newShapeCallWithBools(step, inputs, nil, limits)
+	return newShapeCallWithExt(step, inputs, nil, limits)
 }
 
-func newShapeCallWithBools(step operators.Step, inputs []*tensor.Tensor, boolInputs []*boolTensor, limits Limits) (out *shapeCall, err error) {
+func isSupportedShapeDataType(dt DataType) (supported bool) {
+	return dt == Float32 || dt == Int64 || dt == Bool || dt == Int32 || dt == Float16
+}
+
+func newShapeCallWithExt(step operators.Step, inputs []*tensor.Tensor, extInputs []extValue, limits Limits) (out *shapeCall, err error) {
 	var c shapeCall
-	c.step, c.inputs, c.boolInputs, c.limits = step, inputs, boolInputs, limits
+	c.step, c.inputs, c.extInputs, c.limits = step, inputs, extInputs, limits
 	if step.Operator == "ConstantOfShape" {
 		if inputs[0].DataType() != Int64 {
 			return nil, fmt.Errorf("%w: ConstantOfShape input must be int64", ErrInvalidModel)
@@ -38,9 +42,9 @@ func newShapeCallWithBools(step operators.Step, inputs []*tensor.Tensor, boolInp
 
 	if step.Operator == "Slice" {
 		var inShape []int64
-		c.dataType, inShape, _ = valueSlotMeta(inputs[0], boolAt(boolInputs, 0))
-		if c.dataType != Float32 && c.dataType != Int64 && c.dataType != Bool {
-			return nil, fmt.Errorf("%w: Slice data input must be float32, int64, or bool", ErrInvalidModel)
+		c.dataType, inShape, _ = valueSlotMeta(inputs[0], extAt(extInputs, 0))
+		if !isSupportedShapeDataType(c.dataType) {
+			return nil, fmt.Errorf("%w: Slice data input must be float32, float16, int64, int32, or bool", ErrInvalidModel)
 		}
 
 		inRank := len(inShape)
@@ -82,9 +86,9 @@ func newShapeCallWithBools(step operators.Step, inputs []*tensor.Tensor, boolInp
 	}
 
 	if step.Operator == "Cast" {
-		dt, _, inBytes := valueSlotMeta(inputs[0], boolAt(boolInputs, 0))
-		if dt != Float32 && dt != Int64 && dt != Bool {
-			return nil, fmt.Errorf("%w: Cast input must be float32, int64, or bool", ErrInvalidModel)
+		dt, _, inBytes := valueSlotMeta(inputs[0], extAt(extInputs, 0))
+		if !isSupportedShapeDataType(dt) {
+			return nil, fmt.Errorf("%w: Cast input must be float32, float16, int64, int32, or bool", ErrInvalidModel)
 		}
 
 		c.dataType = step.CastTo
@@ -93,9 +97,9 @@ func newShapeCallWithBools(step operators.Step, inputs []*tensor.Tensor, boolInp
 	}
 
 	if step.Operator == "Pad" {
-		dt, inShape, _ := valueSlotMeta(inputs[0], boolAt(boolInputs, 0))
-		if dt != Float32 && dt != Int64 && dt != Bool {
-			return nil, fmt.Errorf("%w: Pad data input must be float32, int64, or bool", ErrInvalidModel)
+		dt, inShape, _ := valueSlotMeta(inputs[0], extAt(extInputs, 0))
+		if !isSupportedShapeDataType(dt) {
+			return nil, fmt.Errorf("%w: Pad data input must be float32, float16, int64, int32, or bool", ErrInvalidModel)
 		}
 
 		inRank := len(inShape)
@@ -111,8 +115,8 @@ func newShapeCallWithBools(step operators.Step, inputs []*tensor.Tensor, boolInp
 			return nil, fmt.Errorf("%w: Pad pads length %d must be even", ErrInvalidModel, inputs[1].Len())
 		}
 
-		if len(inputs) > 2 && (inputs[2] != nil || boolAt(boolInputs, 2) != nil) {
-			cvType, cvShape, _ := valueSlotMeta(inputs[2], boolAt(boolInputs, 2))
+		if len(inputs) > 2 && (inputs[2] != nil || !extAt(extInputs, 2).isZero()) {
+			cvType, cvShape, _ := valueSlotMeta(inputs[2], extAt(extInputs, 2))
 			if cvType != dt {
 				return nil, fmt.Errorf("%w: Pad constant_value type %v differs from data type %v", ErrInvalidModel, cvType, dt)
 			}
@@ -144,7 +148,7 @@ func newShapeCallWithBools(step operators.Step, inputs []*tensor.Tensor, boolInp
 
 		c.dataType = dt
 		for slot := range inputs {
-			_, _, slotBytes := valueSlotMeta(inputs[slot], boolAt(boolInputs, slot))
+			_, _, slotBytes := valueSlotMeta(inputs[slot], extAt(extInputs, slot))
 			if slotBytes == 0 {
 				continue
 			}
@@ -158,9 +162,9 @@ func newShapeCallWithBools(step operators.Step, inputs []*tensor.Tensor, boolInp
 	}
 
 	if step.Operator == "Expand" {
-		dt, _, inBytes := valueSlotMeta(inputs[0], boolAt(boolInputs, 0))
-		if dt != Float32 && dt != Int64 && dt != Bool {
-			return nil, fmt.Errorf("%w: Expand input must be float32, int64, or bool", ErrInvalidModel)
+		dt, _, inBytes := valueSlotMeta(inputs[0], extAt(extInputs, 0))
+		if !isSupportedShapeDataType(dt) {
+			return nil, fmt.Errorf("%w: Expand input must be float32, float16, int64, int32, or bool", ErrInvalidModel)
 		}
 
 		if inputs[1].DataType() != Int64 {
@@ -184,9 +188,9 @@ func newShapeCallWithBools(step operators.Step, inputs []*tensor.Tensor, boolInp
 	}
 
 	if step.Operator == "Size" {
-		dt, inShape, _ := valueSlotMeta(inputs[0], boolAt(boolInputs, 0))
-		if dt != Float32 && dt != Int64 && dt != Bool {
-			return nil, fmt.Errorf("%w: Size input must be float32, int64, or bool", ErrInvalidModel)
+		dt, inShape, _ := valueSlotMeta(inputs[0], extAt(extInputs, 0))
+		if !isSupportedShapeDataType(dt) {
+			return nil, fmt.Errorf("%w: Size input must be float32, float16, int64, int32, or bool", ErrInvalidModel)
 		}
 
 		var elements int64
@@ -201,9 +205,9 @@ func newShapeCallWithBools(step operators.Step, inputs []*tensor.Tensor, boolInp
 	}
 
 	if step.Operator == "Trilu" {
-		dt, inShape, inBytes := valueSlotMeta(inputs[0], boolAt(boolInputs, 0))
-		if dt != Float32 && dt != Int64 && dt != Bool {
-			return nil, fmt.Errorf("%w: Trilu input must be float32, int64, or bool", ErrInvalidModel)
+		dt, inShape, inBytes := valueSlotMeta(inputs[0], extAt(extInputs, 0))
+		if !isSupportedShapeDataType(dt) {
+			return nil, fmt.Errorf("%w: Trilu input must be float32, float16, int64, int32, or bool", ErrInvalidModel)
 		}
 
 		if len(inShape) < 2 {
@@ -230,7 +234,7 @@ func newShapeCallWithBools(step operators.Step, inputs []*tensor.Tensor, boolInp
 	}
 
 	var inShape []int64
-	c.dataType, inShape, _ = valueSlotMeta(inputs[0], boolAt(boolInputs, 0))
+	c.dataType, inShape, _ = valueSlotMeta(inputs[0], extAt(extInputs, 0))
 	inRank := len(inShape)
 	if step.Operator == "Shape" {
 		c.dataType = Int64
@@ -295,32 +299,34 @@ func newPreparedReshapeCall(ctx context.Context, step operators.Step, left []int
 // destination before allocation. Released transforms/indexing copy directly
 // into destinations and allocate no additional numerical scratch.
 type shapeCall struct {
-	step           operators.Step
-	inputs         []*tensor.Tensor
-	boolInputs     []*boolTensor
-	limits         Limits
-	dataType       DataType
-	shape          []int64
-	axes           []int64
-	permutation    []int64
-	shapeValues    []int64
-	sliceStarts    []int64
-	sliceEnds      []int64
-	sliceAxes      []int64
-	sliceSteps     []int64
-	sliceAxisStart []int64
-	sliceAxisStep  []int64
-	padRaw         []int64
-	padAxes        []int64
-	padBegins      []int64
-	padEnds        []int64
-	padConstFloat  float32
-	padConstInt    int64
-	padConstBool   bool
-	sizeCount      int64
-	triluK         int64
-	bytes          int64
-	workspace      int64
+	step            operators.Step
+	inputs          []*tensor.Tensor
+	extInputs       []extValue
+	limits          Limits
+	dataType        DataType
+	shape           []int64
+	axes            []int64
+	permutation     []int64
+	shapeValues     []int64
+	sliceStarts     []int64
+	sliceEnds       []int64
+	sliceAxes       []int64
+	sliceSteps      []int64
+	sliceAxisStart  []int64
+	sliceAxisStep   []int64
+	padRaw          []int64
+	padAxes         []int64
+	padBegins       []int64
+	padEnds         []int64
+	padConstFloat   float32
+	padConstInt     int64
+	padConstBool    bool
+	padConstInt32   int32
+	padConstFloat16 uint16
+	sizeCount       int64
+	triluK          int64
+	bytes           int64
+	workspace       int64
 }
 
 func (c *shapeCall) plan(ctx context.Context) (err error) {
@@ -340,7 +346,7 @@ func (c *shapeCall) plan(ctx context.Context) (err error) {
 		return c.planShape(ctx, nil)
 	}
 
-	_, inShape, _ := valueSlotMeta(c.inputs[0], boolAt(c.boolInputs, 0))
+	_, inShape, _ := valueSlotMeta(c.inputs[0], extAt(c.extInputs, 0))
 	if c.step.Operator == "Trilu" {
 		if len(c.inputs) > 1 && c.inputs[1] != nil {
 			var kVals []int64
@@ -353,6 +359,7 @@ func (c *shapeCall) plan(ctx context.Context) (err error) {
 
 		return c.planShape(ctx, inShape)
 	}
+
 	if c.step.Operator == "Cast" {
 		return c.planShape(ctx, inShape)
 	}
@@ -362,7 +369,7 @@ func (c *shapeCall) plan(ctx context.Context) (err error) {
 			return err
 		}
 
-		if len(c.inputs) > 2 && (c.inputs[2] != nil || boolAt(c.boolInputs, 2) != nil) {
+		if len(c.inputs) > 2 && (c.inputs[2] != nil || !extAt(c.extInputs, 2).isZero()) {
 			switch c.dataType {
 			case Float32:
 				var vals []float32
@@ -379,7 +386,11 @@ func (c *shapeCall) plan(ctx context.Context) (err error) {
 
 				c.padConstInt = vals[0]
 			case Bool:
-				c.padConstBool = c.boolInputs[2].values[0]
+				c.padConstBool = c.extInputs[2].bools.values[0]
+			case Int32:
+				c.padConstInt32 = c.extInputs[2].int32s.values[0]
+			case Float16:
+				c.padConstFloat16 = c.extInputs[2].float16s.values[0]
 			}
 		}
 
@@ -476,7 +487,7 @@ func (c *shapeCall) planShape(ctx context.Context, left []int64) (err error) {
 				return err
 			}
 
-			slotType, slotShape, _ := valueSlotMeta(c.inputs[index], boolAt(c.boolInputs, index))
+			slotType, slotShape, _ := valueSlotMeta(c.inputs[index], extAt(c.extInputs, index))
 			if slotType != c.dataType {
 				return fmt.Errorf("%w: Concat types differ", ErrInvalidModel)
 			}
@@ -589,29 +600,29 @@ func (c *shapeCall) planPad(left []int64) (err error) {
 }
 
 func (c *shapeCall) run(ctx context.Context, destination *tensor.Tensor) (out *tensor.Tensor, err error) {
-	var boolOut *boolTensor
-	if out, boolOut, err = c.runValue(ctx, destination); err != nil {
+	var extOut extValue
+	if out, extOut, err = c.runValue(ctx, destination); err != nil {
 		return nil, err
 	}
 
-	if boolOut != nil {
-		return nil, fmt.Errorf("%w: shape call produced bool tensor", ErrInvalidModel)
+	if !extOut.isZero() {
+		return nil, fmt.Errorf("%w: shape call produced extended tensor %v", ErrInvalidModel, extOut.dataType())
 	}
 
 	return out, nil
 }
 
-func (c *shapeCall) runValue(ctx context.Context, destination *tensor.Tensor) (out *tensor.Tensor, boolOut *boolTensor, err error) {
+func (c *shapeCall) runValue(ctx context.Context, destination *tensor.Tensor) (out *tensor.Tensor, extOut extValue, err error) {
 	if err = ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, extOut, err
 	}
 
 	if c.step.Operator == "Shape" {
 		if out, err = tensor.FromInt64(c.shape, c.shapeValues); err != nil {
-			return nil, nil, fmt.Errorf("construct Shape destination: %w", err)
+			return nil, extOut, fmt.Errorf("construct Shape destination: %w", err)
 		}
 
-		return out, nil, ctx.Err()
+		return out, extOut, ctx.Err()
 	}
 
 	if c.step.Operator == "ConstantOfShape" {
@@ -636,39 +647,75 @@ func (c *shapeCall) runValue(ctx context.Context, destination *tensor.Tensor) (o
 
 	if c.step.Operator == "Size" {
 		if out, err = tensor.FromInt64(nil, []int64{c.sizeCount}); err != nil {
-			return nil, nil, fmt.Errorf("construct Size destination: %w", err)
+			return nil, extOut, fmt.Errorf("construct Size destination: %w", err)
 		}
 
-		return out, nil, ctx.Err()
+		return out, extOut, ctx.Err()
 	}
 
 	if c.step.Operator == "Trilu" {
 		return c.runTrilu(ctx)
 	}
 
-	if c.dataType == Bool {
-		switch c.step.Operator {
-		case "Flatten", "Reshape", "Squeeze", "Unsqueeze":
-			boolOut, err = newBoolTensor(c.shape, c.boolInputs[0].values)
-		case "Transpose":
-			boolOut, err = transposeBool(ctx, c.boolInputs[0].values, c.boolInputs[0].shape, c.shape, c.permutation)
-		case "Gather":
-			boolOut, err = gatherBool(ctx, c.boolInputs[0].values, c.boolInputs[0].shape, c.inputs[1], c.shape, c.step.Axis)
-		case "Concat":
-			boolOut, err = concatBool(ctx, c.boolInputs, c.shape, c.step.Axis)
+	if isExtDataType(c.dataType) {
+		switch c.dataType {
+		case Bool:
+			inSlices := make([][]bool, len(c.extInputs))
+			inShapes := make([][]int64, len(c.extInputs))
+			for idx, ext := range c.extInputs {
+				if ext.bools != nil {
+					inSlices[idx] = ext.bools.values
+					inShapes[idx] = ext.bools.shape
+				}
+			}
+
+			var outVals []bool
+			if outVals, err = runExtShapeSlice(ctx, c.step.Operator, inSlices, inShapes, c.inputs, c.shape, c.permutation, c.step.Axis); err != nil {
+				return nil, extOut, err
+			}
+
+			extOut.bools = newOwnedBoolTensor(c.shape, outVals)
+		case Int32:
+			inSlices := make([][]int32, len(c.extInputs))
+			inShapes := make([][]int64, len(c.extInputs))
+			for idx, ext := range c.extInputs {
+				if ext.int32s != nil {
+					inSlices[idx] = ext.int32s.values
+					inShapes[idx] = ext.int32s.shape
+				}
+			}
+
+			var outVals []int32
+			if outVals, err = runExtShapeSlice(ctx, c.step.Operator, inSlices, inShapes, c.inputs, c.shape, c.permutation, c.step.Axis); err != nil {
+				return nil, extOut, err
+			}
+
+			extOut.int32s = newOwnedScalarTensor(Int32, c.shape, outVals)
+		case Float16:
+			inSlices := make([][]uint16, len(c.extInputs))
+			inShapes := make([][]int64, len(c.extInputs))
+			for idx, ext := range c.extInputs {
+				if ext.float16s != nil {
+					inSlices[idx] = ext.float16s.values
+					inShapes[idx] = ext.float16s.shape
+				}
+			}
+
+			var outVals []uint16
+			if outVals, err = runExtShapeSlice(ctx, c.step.Operator, inSlices, inShapes, c.inputs, c.shape, c.permutation, c.step.Axis); err != nil {
+				return nil, extOut, err
+			}
+
+			extOut.float16s = newOwnedScalarTensor(Float16, c.shape, outVals)
 		}
 
-		if err != nil {
-			return nil, nil, err
-		}
-
-		return nil, boolOut, ctx.Err()
+		return nil, extOut, ctx.Err()
 	}
 
 	out = destination
 	if out == nil {
 		if out, err = tensor.New(c.dataType, c.shape); err != nil {
-			return nil, nil, fmt.Errorf("allocate shape destination: %w", err)
+			return nil, extOut, fmt.Errorf("allocate shape destination: %w", err)
 		}
 	}
 
@@ -689,168 +736,226 @@ func (c *shapeCall) runValue(ctx context.Context, destination *tensor.Tensor) (o
 		err = tensor.ConcatInto(c.inputs, out, c.step.Axis)
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: shape kernel: %w", ErrInvalidModel, err)
+		return nil, extOut, fmt.Errorf("%w: shape kernel: %w", ErrInvalidModel, err)
 	}
 
-	return out, nil, ctx.Err()
+	return out, extOut, ctx.Err()
 }
 
-func (c *shapeCall) runConstantOfShape(ctx context.Context) (out *tensor.Tensor, boolOut *boolTensor, err error) {
-	if c.dataType == Bool {
-		if c.bytes == 0 || !c.step.FillBool {
-			if boolOut, err = newZeroBoolTensor(c.shape); err != nil {
-				return nil, nil, fmt.Errorf("allocate ConstantOfShape bool destination: %w", err)
-			}
-
-			return nil, boolOut, ctx.Err()
-		}
-
-		vals := make([]bool, int(c.bytes))
-		for index := range vals {
-			if index&65535 == 0 {
-				if err = ctx.Err(); err != nil {
-					return nil, nil, err
-				}
-			}
-
-			vals[index] = true
-		}
-
-		return nil, newOwnedBoolTensor(c.shape, vals), ctx.Err()
+func (c *shapeCall) allocateExtZero(dataType DataType, shape []int64) (extOut extValue, err error) {
+	switch dataType {
+	case Bool:
+		extOut.bools, err = newZeroBoolTensor(shape)
+	case Int32:
+		extOut.int32s, err = newZeroScalarTensor[int32](Int32, shape)
+	case Float16:
+		extOut.float16s, err = newZeroScalarTensor[uint16](Float16, shape)
 	}
 
-	if c.bytes == 0 {
-		if out, err = tensor.New(c.dataType, c.shape); err != nil {
-			return nil, nil, fmt.Errorf("allocate ConstantOfShape destination: %w", err)
-		}
+	return extOut, err
+}
 
-		return out, nil, ctx.Err()
-	}
-
-	if c.dataType == Float32 {
-		if math.Float32bits(c.step.FillFloat32) == 0 {
-			if out, err = tensor.New(Float32, c.shape); err != nil {
-				return nil, nil, fmt.Errorf("allocate ConstantOfShape destination: %w", err)
-			}
-
-			return out, nil, ctx.Err()
-		}
-
-		elemCount := int(c.bytes / 4)
-		vals := make([]float32, elemCount)
-		fill := c.step.FillFloat32
-		for index := range vals {
-			if index&65535 == 0 {
-				if err = ctx.Err(); err != nil {
-					return nil, nil, err
-				}
-			}
-
-			vals[index] = fill
-		}
-
-		if out, err = tensor.FromFloat32(c.shape, vals); err != nil {
-			return nil, nil, fmt.Errorf("construct ConstantOfShape float32 destination: %w", err)
-		}
-
-		return out, nil, ctx.Err()
-	}
-
-	if c.step.FillInt64 == 0 {
-		if out, err = tensor.New(Int64, c.shape); err != nil {
-			return nil, nil, fmt.Errorf("allocate ConstantOfShape destination: %w", err)
-		}
-
-		return out, nil, ctx.Err()
-	}
-
-	elemCount := int(c.bytes / 8)
-	vals := make([]int64, elemCount)
-	fill := c.step.FillInt64
+func fillSlice[T any](ctx context.Context, count int, fill T) (vals []T, err error) {
+	vals = make([]T, count)
 	for index := range vals {
 		if index&65535 == 0 {
 			if err = ctx.Err(); err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 		}
 
 		vals[index] = fill
 	}
 
-	if out, err = tensor.FromInt64(c.shape, vals); err != nil {
-		return nil, nil, fmt.Errorf("construct ConstantOfShape int64 destination: %w", err)
-	}
-
-	return out, nil, ctx.Err()
+	return vals, ctx.Err()
 }
 
-func (c *shapeCall) runSlice(ctx context.Context) (out *tensor.Tensor, boolOut *boolTensor, err error) {
+func (c *shapeCall) runConstantOfShape(ctx context.Context) (out *tensor.Tensor, extOut extValue, err error) {
 	if c.bytes == 0 {
-		if c.dataType == Bool {
-			if boolOut, err = newZeroBoolTensor(c.shape); err != nil {
-				return nil, nil, fmt.Errorf("allocate Slice bool destination: %w", err)
+		if isExtDataType(c.dataType) {
+			if extOut, err = c.allocateExtZero(c.dataType, c.shape); err != nil {
+				return nil, extOut, fmt.Errorf("allocate ConstantOfShape destination: %w", err)
 			}
 
-			return nil, boolOut, ctx.Err()
+			return nil, extOut, ctx.Err()
 		}
 
 		if out, err = tensor.New(c.dataType, c.shape); err != nil {
-			return nil, nil, fmt.Errorf("allocate Slice destination: %w", err)
+			return nil, extOut, fmt.Errorf("allocate ConstantOfShape destination: %w", err)
 		}
 
-		return out, nil, ctx.Err()
+		return out, extOut, ctx.Err()
 	}
 
-	if c.dataType == Bool {
-		inShape := c.boolInputs[0].shape
-		outLen := int(c.bytes)
+	switch c.dataType {
+	case Bool:
+		if !c.step.FillBool {
+			if extOut.bools, err = newZeroBoolTensor(c.shape); err != nil {
+				return nil, extOut, fmt.Errorf("allocate ConstantOfShape bool destination: %w", err)
+			}
+
+			return nil, extOut, ctx.Err()
+		}
+
+		var vals []bool
+		if vals, err = fillSlice(ctx, int(c.bytes), true); err != nil {
+			return nil, extOut, err
+		}
+
+		extOut.bools = newOwnedBoolTensor(c.shape, vals)
+		return nil, extOut, ctx.Err()
+	case Int32:
+		if c.step.FillInt32 == 0 {
+			if extOut.int32s, err = newZeroScalarTensor[int32](Int32, c.shape); err != nil {
+				return nil, extOut, fmt.Errorf("allocate ConstantOfShape int32 destination: %w", err)
+			}
+
+			return nil, extOut, ctx.Err()
+		}
+
+		var vals []int32
+		if vals, err = fillSlice(ctx, int(c.bytes/4), c.step.FillInt32); err != nil {
+			return nil, extOut, err
+		}
+
+		extOut.int32s = newOwnedScalarTensor(Int32, c.shape, vals)
+		return nil, extOut, ctx.Err()
+	case Float16:
+		if c.step.FillFloat16 == 0 {
+			if extOut.float16s, err = newZeroScalarTensor[uint16](Float16, c.shape); err != nil {
+				return nil, extOut, fmt.Errorf("allocate ConstantOfShape float16 destination: %w", err)
+			}
+
+			return nil, extOut, ctx.Err()
+		}
+
+		var vals []uint16
+		if vals, err = fillSlice(ctx, int(c.bytes/2), c.step.FillFloat16); err != nil {
+			return nil, extOut, err
+		}
+
+		extOut.float16s = newOwnedScalarTensor(Float16, c.shape, vals)
+		return nil, extOut, ctx.Err()
+	case Float32:
+		if math.Float32bits(c.step.FillFloat32) == 0 {
+			if out, err = tensor.New(Float32, c.shape); err != nil {
+				return nil, extOut, fmt.Errorf("allocate ConstantOfShape destination: %w", err)
+			}
+
+			return out, extOut, ctx.Err()
+		}
+
+		var vals []float32
+		if vals, err = fillSlice(ctx, int(c.bytes/4), c.step.FillFloat32); err != nil {
+			return nil, extOut, err
+		}
+
+		if out, err = tensor.FromFloat32(c.shape, vals); err != nil {
+			return nil, extOut, fmt.Errorf("construct ConstantOfShape float32 destination: %w", err)
+		}
+
+		return out, extOut, ctx.Err()
+	default:
+		if c.step.FillInt64 == 0 {
+			if out, err = tensor.New(Int64, c.shape); err != nil {
+				return nil, extOut, fmt.Errorf("allocate ConstantOfShape destination: %w", err)
+			}
+
+			return out, extOut, ctx.Err()
+		}
+
+		var vals []int64
+		if vals, err = fillSlice(ctx, int(c.bytes/8), c.step.FillInt64); err != nil {
+			return nil, extOut, err
+		}
+
+		if out, err = tensor.FromInt64(c.shape, vals); err != nil {
+			return nil, extOut, fmt.Errorf("construct ConstantOfShape int64 destination: %w", err)
+		}
+
+		return out, extOut, ctx.Err()
+	}
+}
+
+func (c *shapeCall) runSlice(ctx context.Context) (out *tensor.Tensor, extOut extValue, err error) {
+	if c.bytes == 0 {
+		if isExtDataType(c.dataType) {
+			if extOut, err = c.allocateExtZero(c.dataType, c.shape); err != nil {
+				return nil, extOut, fmt.Errorf("allocate Slice destination: %w", err)
+			}
+
+			return nil, extOut, ctx.Err()
+		}
+
+		if out, err = tensor.New(c.dataType, c.shape); err != nil {
+			return nil, extOut, fmt.Errorf("allocate Slice destination: %w", err)
+		}
+
+		return out, extOut, ctx.Err()
+	}
+
+	_, inShape, _ := valueSlotMeta(c.inputs[0], extAt(c.extInputs, 0))
+	switch c.dataType {
+	case Bool:
 		var outVals []bool
-		if outVals, err = sliceCopy(ctx, c.boolInputs[0].values, inShape, c.shape, outLen, c.sliceAxisStart, c.sliceAxisStep); err != nil {
-			return nil, nil, err
+		if outVals, err = sliceCopy(ctx, c.extInputs[0].bools.values, inShape, c.shape, int(c.bytes), c.sliceAxisStart, c.sliceAxisStep); err != nil {
+			return nil, extOut, err
 		}
 
-		return nil, newOwnedBoolTensor(c.shape, outVals), ctx.Err()
-	}
+		extOut.bools = newOwnedBoolTensor(c.shape, outVals)
+		return nil, extOut, ctx.Err()
+	case Int32:
+		var outVals []int32
+		if outVals, err = sliceCopy(ctx, c.extInputs[0].int32s.values, inShape, c.shape, int(c.bytes/4), c.sliceAxisStart, c.sliceAxisStep); err != nil {
+			return nil, extOut, err
+		}
 
-	inShape := c.inputs[0].Shape()
-	if c.dataType == Float32 {
+		extOut.int32s = newOwnedScalarTensor(Int32, c.shape, outVals)
+		return nil, extOut, ctx.Err()
+	case Float16:
+		var outVals []uint16
+		if outVals, err = sliceCopy(ctx, c.extInputs[0].float16s.values, inShape, c.shape, int(c.bytes/2), c.sliceAxisStart, c.sliceAxisStep); err != nil {
+			return nil, extOut, err
+		}
+
+		extOut.float16s = newOwnedScalarTensor(Float16, c.shape, outVals)
+		return nil, extOut, ctx.Err()
+	case Float32:
 		var inVals []float32
 		if inVals, err = c.inputs[0].Float32Values(); err != nil {
-			return nil, nil, fmt.Errorf("%w: read Slice float32 input: %w", ErrInvalidModel, err)
+			return nil, extOut, fmt.Errorf("%w: read Slice float32 input: %w", ErrInvalidModel, err)
 		}
 
-		outLen := int(c.bytes / 4)
 		var outVals []float32
-		if outVals, err = sliceCopy(ctx, inVals, inShape, c.shape, outLen, c.sliceAxisStart, c.sliceAxisStep); err != nil {
-			return nil, nil, err
+		if outVals, err = sliceCopy(ctx, inVals, inShape, c.shape, int(c.bytes/4), c.sliceAxisStart, c.sliceAxisStep); err != nil {
+			return nil, extOut, err
 		}
 
 		if out, err = tensor.FromFloat32(c.shape, outVals); err != nil {
-			return nil, nil, fmt.Errorf("construct Slice float32 destination: %w", err)
+			return nil, extOut, fmt.Errorf("construct Slice float32 destination: %w", err)
 		}
 
-		return out, nil, ctx.Err()
-	}
+		return out, extOut, ctx.Err()
+	default:
+		var inVals []int64
+		if inVals, err = c.inputs[0].Int64Values(); err != nil {
+			return nil, extOut, fmt.Errorf("%w: read Slice int64 input: %w", ErrInvalidModel, err)
+		}
 
-	var inVals []int64
-	if inVals, err = c.inputs[0].Int64Values(); err != nil {
-		return nil, nil, fmt.Errorf("%w: read Slice int64 input: %w", ErrInvalidModel, err)
-	}
+		var outVals []int64
+		if outVals, err = sliceCopy(ctx, inVals, inShape, c.shape, int(c.bytes/8), c.sliceAxisStart, c.sliceAxisStep); err != nil {
+			return nil, extOut, err
+		}
 
-	outLen := int(c.bytes / 8)
-	var outVals []int64
-	if outVals, err = sliceCopy(ctx, inVals, inShape, c.shape, outLen, c.sliceAxisStart, c.sliceAxisStep); err != nil {
-		return nil, nil, err
-	}
+		if out, err = tensor.FromInt64(c.shape, outVals); err != nil {
+			return nil, extOut, fmt.Errorf("construct Slice int64 destination: %w", err)
+		}
 
-	if out, err = tensor.FromInt64(c.shape, outVals); err != nil {
-		return nil, nil, fmt.Errorf("construct Slice int64 destination: %w", err)
+		return out, extOut, ctx.Err()
 	}
-
-	return out, nil, ctx.Err()
 }
 
-func sliceCopy[T float32 | int64 | bool](
+func sliceCopy[T float32 | int64 | bool | int32 | uint16](
 	ctx context.Context,
 	inVals []T,
 	inShape []int64,
@@ -928,255 +1033,292 @@ func sliceCopy[T float32 | int64 | bool](
 	return outVals, ctx.Err()
 }
 
-func (c *shapeCall) runCast(ctx context.Context) (out *tensor.Tensor, boolOut *boolTensor, err error) {
+func castSlice[S, D any](ctx context.Context, in []S, fn func(S) D) (out []D, err error) {
+	out = make([]D, len(in))
+	for index, value := range in {
+		if index&65535 == 0 {
+			if err = ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+
+		out[index] = fn(value)
+	}
+
+	return out, ctx.Err()
+}
+
+func boolToNum[D int64 | int32 | float32](value bool) (out D) {
+	if value {
+		return 1
+	}
+
+	return 0
+}
+
+func (c *shapeCall) runCast(ctx context.Context) (out *tensor.Tensor, extOut extValue, err error) {
 	if c.bytes == 0 {
-		if c.dataType == Bool {
-			if boolOut, err = newZeroBoolTensor(c.shape); err != nil {
-				return nil, nil, fmt.Errorf("allocate Cast bool destination: %w", err)
+		if isExtDataType(c.dataType) {
+			if extOut, err = c.allocateExtZero(c.dataType, c.shape); err != nil {
+				return nil, extOut, fmt.Errorf("allocate Cast destination: %w", err)
 			}
 
-			return nil, boolOut, ctx.Err()
+			return nil, extOut, ctx.Err()
 		}
 
 		if out, err = tensor.New(c.dataType, c.shape); err != nil {
-			return nil, nil, fmt.Errorf("allocate Cast destination: %w", err)
+			return nil, extOut, fmt.Errorf("allocate Cast destination: %w", err)
 		}
 
-		return out, nil, ctx.Err()
+		return out, extOut, ctx.Err()
 	}
 
-	srcType, _, _ := valueSlotMeta(c.inputs[0], boolAt(c.boolInputs, 0))
-	switch {
-	case srcType == Float32 && c.dataType == Float32:
-		var inVals []float32
-		if inVals, err = c.inputs[0].Float32Values(); err != nil {
-			return nil, nil, fmt.Errorf("%w: read Cast float32 input: %w", ErrInvalidModel, err)
+	srcType, _, _ := valueSlotMeta(c.inputs[0], extAt(c.extInputs, 0))
+	var (
+		srcF32 []float32
+		srcI64 []int64
+		srcB   []bool
+		srcI32 []int32
+		srcF16 []uint16
+	)
+
+	switch srcType {
+	case Float32:
+		if srcF32, err = c.inputs[0].Float32Values(); err != nil {
+			return nil, extOut, fmt.Errorf("%w: read Cast float32 input: %w", ErrInvalidModel, err)
+		}
+	case Int64:
+		if srcI64, err = c.inputs[0].Int64Values(); err != nil {
+			return nil, extOut, fmt.Errorf("%w: read Cast int64 input: %w", ErrInvalidModel, err)
+		}
+	case Bool:
+		srcB = c.extInputs[0].bools.values
+	case Int32:
+		srcI32 = c.extInputs[0].int32s.values
+	case Float16:
+		srcF16 = c.extInputs[0].float16s.values
+	}
+
+	switch c.dataType {
+	case Float32:
+		var outVals []float32
+		switch srcType {
+		case Float32:
+			outVals = srcF32
+		case Float16:
+			outVals, err = castSlice(ctx, srcF16, float16ToFloat32)
+		case Int64:
+			outVals, err = castSlice(ctx, srcI64, func(v int64) float32 { return float32(v) })
+		case Int32:
+			outVals, err = castSlice(ctx, srcI32, func(v int32) float32 { return float32(v) })
+		case Bool:
+			outVals, err = castSlice(ctx, srcB, boolToNum[float32])
 		}
 
-		if out, err = tensor.FromFloat32(c.shape, inVals); err != nil {
-			return nil, nil, fmt.Errorf("construct Cast float32 destination: %w", err)
-		}
-
-		return out, nil, ctx.Err()
-	case srcType == Int64 && c.dataType == Int64:
-		var inVals []int64
-		if inVals, err = c.inputs[0].Int64Values(); err != nil {
-			return nil, nil, fmt.Errorf("%w: read Cast int64 input: %w", ErrInvalidModel, err)
-		}
-
-		if out, err = tensor.FromInt64(c.shape, inVals); err != nil {
-			return nil, nil, fmt.Errorf("construct Cast int64 destination: %w", err)
-		}
-
-		return out, nil, ctx.Err()
-	case srcType == Bool && c.dataType == Bool:
-		if boolOut, err = newBoolTensor(c.shape, c.boolInputs[0].values); err != nil {
-			return nil, nil, fmt.Errorf("construct Cast bool destination: %w", err)
-		}
-
-		return nil, boolOut, ctx.Err()
-	case srcType == Int64 && c.dataType == Float32:
-		var inVals []int64
-		if inVals, err = c.inputs[0].Int64Values(); err != nil {
-			return nil, nil, fmt.Errorf("%w: read Cast int64 input: %w", ErrInvalidModel, err)
-		}
-
-		outVals := make([]float32, len(inVals))
-		for index, value := range inVals {
-			if index&65535 == 0 {
-				if err = ctx.Err(); err != nil {
-					return nil, nil, err
-				}
-			}
-
-			outVals[index] = float32(value)
+		if err != nil {
+			return nil, extOut, err
 		}
 
 		if out, err = tensor.FromFloat32(c.shape, outVals); err != nil {
-			return nil, nil, fmt.Errorf("construct Cast float32 destination: %w", err)
+			return nil, extOut, fmt.Errorf("construct Cast float32 destination: %w", err)
 		}
 
-		return out, nil, ctx.Err()
-	case srcType == Float32 && c.dataType == Int64:
-		var inVals []float32
-		if inVals, err = c.inputs[0].Float32Values(); err != nil {
-			return nil, nil, fmt.Errorf("%w: read Cast float32 input: %w", ErrInvalidModel, err)
-		}
-
-		outVals := make([]int64, len(inVals))
-		for index, value := range inVals {
-			if index&65535 == 0 {
-				if err = ctx.Err(); err != nil {
-					return nil, nil, err
+		return out, extOut, ctx.Err()
+	case Float16:
+		var outBits []uint16
+		switch srcType {
+		case Float16:
+			outBits = slices.Clone(srcF16)
+		case Float32:
+			outBits, err = castSlice(ctx, srcF32, float32ToFloat16)
+		case Int64:
+			outBits, err = castSlice(ctx, srcI64, func(v int64) uint16 { return float32ToFloat16(float32(v)) })
+		case Int32:
+			outBits, err = castSlice(ctx, srcI32, func(v int32) uint16 { return float32ToFloat16(float32(v)) })
+		case Bool:
+			outBits, err = castSlice(ctx, srcB, func(v bool) uint16 {
+				if v {
+					return 0x3C00
 				}
-			}
 
-			outVals[index] = int64(value)
+				return 0
+			})
+		}
+
+		if err != nil {
+			return nil, extOut, err
+		}
+
+		extOut.float16s = newOwnedScalarTensor(Float16, c.shape, outBits)
+		return nil, extOut, ctx.Err()
+	case Int64:
+		var outVals []int64
+		switch srcType {
+		case Int64:
+			outVals = srcI64
+		case Float32:
+			outVals, err = castSlice(ctx, srcF32, func(v float32) int64 { return int64(v) })
+		case Float16:
+			outVals, err = castSlice(ctx, srcF16, func(v uint16) int64 { return int64(float16ToFloat32(v)) })
+		case Int32:
+			outVals, err = castSlice(ctx, srcI32, func(v int32) int64 { return int64(v) })
+		case Bool:
+			outVals, err = castSlice(ctx, srcB, boolToNum[int64])
+		}
+
+		if err != nil {
+			return nil, extOut, err
 		}
 
 		if out, err = tensor.FromInt64(c.shape, outVals); err != nil {
-			return nil, nil, fmt.Errorf("construct Cast int64 destination: %w", err)
+			return nil, extOut, fmt.Errorf("construct Cast int64 destination: %w", err)
 		}
 
-		return out, nil, ctx.Err()
-	case srcType == Float32 && c.dataType == Bool:
-		var inVals []float32
-		if inVals, err = c.inputs[0].Float32Values(); err != nil {
-			return nil, nil, fmt.Errorf("%w: read Cast float32 input: %w", ErrInvalidModel, err)
+		return out, extOut, ctx.Err()
+	case Int32:
+		var outVals []int32
+		switch srcType {
+		case Int32:
+			outVals = slices.Clone(srcI32)
+		case Float32:
+			outVals, err = castSlice(ctx, srcF32, func(v float32) int32 { return int32(v) })
+		case Float16:
+			outVals, err = castSlice(ctx, srcF16, func(v uint16) int32 { return int32(float16ToFloat32(v)) })
+		case Int64:
+			outVals, err = castSlice(ctx, srcI64, func(v int64) int32 { return int32(v) })
+		case Bool:
+			outVals, err = castSlice(ctx, srcB, boolToNum[int32])
 		}
 
-		outVals := make([]bool, len(inVals))
-		for index, value := range inVals {
-			if index&65535 == 0 {
-				if err = ctx.Err(); err != nil {
-					return nil, nil, err
-				}
-			}
-
-			outVals[index] = value != 0
+		if err != nil {
+			return nil, extOut, err
 		}
 
-		return nil, newOwnedBoolTensor(c.shape, outVals), ctx.Err()
-	case srcType == Int64 && c.dataType == Bool:
-		var inVals []int64
-		if inVals, err = c.inputs[0].Int64Values(); err != nil {
-			return nil, nil, fmt.Errorf("%w: read Cast int64 input: %w", ErrInvalidModel, err)
-		}
-
-		outVals := make([]bool, len(inVals))
-		for index, value := range inVals {
-			if index&65535 == 0 {
-				if err = ctx.Err(); err != nil {
-					return nil, nil, err
-				}
-			}
-
-			outVals[index] = value != 0
-		}
-
-		return nil, newOwnedBoolTensor(c.shape, outVals), ctx.Err()
-	case srcType == Bool && c.dataType == Float32:
-		inVals := c.boolInputs[0].values
-		outVals := make([]float32, len(inVals))
-		for index, value := range inVals {
-			if index&65535 == 0 {
-				if err = ctx.Err(); err != nil {
-					return nil, nil, err
-				}
-			}
-
-			if value {
-				outVals[index] = 1
-			}
-		}
-
-		if out, err = tensor.FromFloat32(c.shape, outVals); err != nil {
-			return nil, nil, fmt.Errorf("construct Cast float32 destination: %w", err)
-		}
-
-		return out, nil, ctx.Err()
+		extOut.int32s = newOwnedScalarTensor(Int32, c.shape, outVals)
+		return nil, extOut, ctx.Err()
 	default:
-		inVals := c.boolInputs[0].values
-		outVals := make([]int64, len(inVals))
-		for index, value := range inVals {
-			if index&65535 == 0 {
-				if err = ctx.Err(); err != nil {
-					return nil, nil, err
-				}
-			}
-
-			if value {
-				outVals[index] = 1
-			}
+		var outVals []bool
+		switch srcType {
+		case Bool:
+			outVals = slices.Clone(srcB)
+		case Float32:
+			outVals, err = castSlice(ctx, srcF32, func(v float32) bool { return v != 0 })
+		case Float16:
+			outVals, err = castSlice(ctx, srcF16, func(v uint16) bool { return (v & 0x7FFF) != 0 })
+		case Int64:
+			outVals, err = castSlice(ctx, srcI64, func(v int64) bool { return v != 0 })
+		case Int32:
+			outVals, err = castSlice(ctx, srcI32, func(v int32) bool { return v != 0 })
 		}
 
-		if out, err = tensor.FromInt64(c.shape, outVals); err != nil {
-			return nil, nil, fmt.Errorf("construct Cast int64 destination: %w", err)
+		if err != nil {
+			return nil, extOut, err
 		}
 
-		return out, nil, ctx.Err()
+		extOut.bools = newOwnedBoolTensor(c.shape, outVals)
+		return nil, extOut, ctx.Err()
 	}
 }
 
-func (c *shapeCall) runPad(ctx context.Context) (out *tensor.Tensor, boolOut *boolTensor, err error) {
+func (c *shapeCall) runPad(ctx context.Context) (out *tensor.Tensor, extOut extValue, err error) {
 	if c.bytes == 0 {
-		if c.dataType == Bool {
-			if boolOut, err = newZeroBoolTensor(c.shape); err != nil {
-				return nil, nil, fmt.Errorf("allocate Pad bool destination: %w", err)
+		if isExtDataType(c.dataType) {
+			if extOut, err = c.allocateExtZero(c.dataType, c.shape); err != nil {
+				return nil, extOut, fmt.Errorf("allocate Pad destination: %w", err)
 			}
 
-			return nil, boolOut, ctx.Err()
+			return nil, extOut, ctx.Err()
 		}
 
 		if out, err = tensor.New(c.dataType, c.shape); err != nil {
-			return nil, nil, fmt.Errorf("allocate Pad destination: %w", err)
+			return nil, extOut, fmt.Errorf("allocate Pad destination: %w", err)
 		}
 
-		return out, nil, ctx.Err()
+		return out, extOut, ctx.Err()
 	}
 
-	if c.dataType == Bool {
-		inShape := c.boolInputs[0].shape
+	_, inShape, _ := valueSlotMeta(c.inputs[0], extAt(c.extInputs, 0))
+	switch c.dataType {
+	case Bool:
 		var outVals []bool
 		if len(c.shape) == 0 {
-			outVals = slices.Clone(c.boolInputs[0].values)
+			outVals = slices.Clone(c.extInputs[0].bools.values)
 		} else {
-			outLen := int(c.bytes)
-			if outVals, err = padCopy(ctx, c.boolInputs[0].values, inShape, c.shape, outLen, c.padBegins, c.step.PadMode, c.padConstBool); err != nil {
-				return nil, nil, err
+			if outVals, err = padCopy(ctx, c.extInputs[0].bools.values, inShape, c.shape, int(c.bytes), c.padBegins, c.step.PadMode, c.padConstBool); err != nil {
+				return nil, extOut, err
 			}
 		}
 
-		return nil, newOwnedBoolTensor(c.shape, outVals), ctx.Err()
-	}
+		extOut.bools = newOwnedBoolTensor(c.shape, outVals)
+		return nil, extOut, ctx.Err()
+	case Int32:
+		var outVals []int32
+		if len(c.shape) == 0 {
+			outVals = slices.Clone(c.extInputs[0].int32s.values)
+		} else {
+			if outVals, err = padCopy(ctx, c.extInputs[0].int32s.values, inShape, c.shape, int(c.bytes/4), c.padBegins, c.step.PadMode, c.padConstInt32); err != nil {
+				return nil, extOut, err
+			}
+		}
 
-	inShape := c.inputs[0].Shape()
-	if c.dataType == Float32 {
+		extOut.int32s = newOwnedScalarTensor(Int32, c.shape, outVals)
+		return nil, extOut, ctx.Err()
+	case Float16:
+		var outVals []uint16
+		if len(c.shape) == 0 {
+			outVals = slices.Clone(c.extInputs[0].float16s.values)
+		} else {
+			if outVals, err = padCopy(ctx, c.extInputs[0].float16s.values, inShape, c.shape, int(c.bytes/2), c.padBegins, c.step.PadMode, c.padConstFloat16); err != nil {
+				return nil, extOut, err
+			}
+		}
+
+		extOut.float16s = newOwnedScalarTensor(Float16, c.shape, outVals)
+		return nil, extOut, ctx.Err()
+	case Float32:
 		var inVals []float32
 		if inVals, err = c.inputs[0].Float32Values(); err != nil {
-			return nil, nil, fmt.Errorf("%w: read Pad float32 input: %w", ErrInvalidModel, err)
+			return nil, extOut, fmt.Errorf("%w: read Pad float32 input: %w", ErrInvalidModel, err)
 		}
 
 		var outVals []float32
 		if len(c.shape) == 0 {
 			outVals = inVals
 		} else {
-			outLen := int(c.bytes / 4)
-			if outVals, err = padCopy(ctx, inVals, inShape, c.shape, outLen, c.padBegins, c.step.PadMode, c.padConstFloat); err != nil {
-				return nil, nil, err
+			if outVals, err = padCopy(ctx, inVals, inShape, c.shape, int(c.bytes/4), c.padBegins, c.step.PadMode, c.padConstFloat); err != nil {
+				return nil, extOut, err
 			}
 		}
 
 		if out, err = tensor.FromFloat32(c.shape, outVals); err != nil {
-			return nil, nil, fmt.Errorf("construct Pad float32 destination: %w", err)
+			return nil, extOut, fmt.Errorf("construct Pad float32 destination: %w", err)
 		}
 
-		return out, nil, ctx.Err()
-	}
-
-	var inVals []int64
-	if inVals, err = c.inputs[0].Int64Values(); err != nil {
-		return nil, nil, fmt.Errorf("%w: read Pad int64 input: %w", ErrInvalidModel, err)
-	}
-
-	var outVals []int64
-	if len(c.shape) == 0 {
-		outVals = inVals
-	} else {
-		outLen := int(c.bytes / 8)
-		if outVals, err = padCopy(ctx, inVals, inShape, c.shape, outLen, c.padBegins, c.step.PadMode, c.padConstInt); err != nil {
-			return nil, nil, err
+		return out, extOut, ctx.Err()
+	default:
+		var inVals []int64
+		if inVals, err = c.inputs[0].Int64Values(); err != nil {
+			return nil, extOut, fmt.Errorf("%w: read Pad int64 input: %w", ErrInvalidModel, err)
 		}
-	}
 
-	if out, err = tensor.FromInt64(c.shape, outVals); err != nil {
-		return nil, nil, fmt.Errorf("construct Pad int64 destination: %w", err)
-	}
+		var outVals []int64
+		if len(c.shape) == 0 {
+			outVals = inVals
+		} else {
+			if outVals, err = padCopy(ctx, inVals, inShape, c.shape, int(c.bytes/8), c.padBegins, c.step.PadMode, c.padConstInt); err != nil {
+				return nil, extOut, err
+			}
+		}
 
-	return out, nil, ctx.Err()
+		if out, err = tensor.FromInt64(c.shape, outVals); err != nil {
+			return nil, extOut, fmt.Errorf("construct Pad int64 destination: %w", err)
+		}
+
+		return out, extOut, ctx.Err()
+	}
 }
 
-func padCopy[T float32 | int64 | bool](
+func padCopy[T float32 | int64 | bool | int32 | uint16](
 	ctx context.Context,
 	inVals []T,
 	inShape []int64,
@@ -1348,85 +1490,105 @@ func padSourceIndex(outIdx, inDim, padBegin int64, mode string) (src int64, vali
 	return mod, true
 }
 
-func (c *shapeCall) runExpand(ctx context.Context) (out *tensor.Tensor, boolOut *boolTensor, err error) {
+func (c *shapeCall) runExpand(ctx context.Context) (out *tensor.Tensor, extOut extValue, err error) {
 	if c.bytes == 0 {
-		if c.dataType == Bool {
-			if boolOut, err = newZeroBoolTensor(c.shape); err != nil {
-				return nil, nil, fmt.Errorf("allocate Expand bool destination: %w", err)
+		if isExtDataType(c.dataType) {
+			if extOut, err = c.allocateExtZero(c.dataType, c.shape); err != nil {
+				return nil, extOut, fmt.Errorf("allocate Expand destination: %w", err)
 			}
 
-			return nil, boolOut, ctx.Err()
+			return nil, extOut, ctx.Err()
 		}
 
 		if out, err = tensor.New(c.dataType, c.shape); err != nil {
-			return nil, nil, fmt.Errorf("allocate Expand destination: %w", err)
+			return nil, extOut, fmt.Errorf("allocate Expand destination: %w", err)
 		}
 
-		return out, nil, ctx.Err()
+		return out, extOut, ctx.Err()
 	}
 
-	if c.dataType == Bool {
-		inShape := c.boolInputs[0].shape
+	_, inShape, _ := valueSlotMeta(c.inputs[0], extAt(c.extInputs, 0))
+	switch c.dataType {
+	case Bool:
 		var outVals []bool
 		if len(c.shape) == 0 {
-			outVals = slices.Clone(c.boolInputs[0].values)
+			outVals = slices.Clone(c.extInputs[0].bools.values)
 		} else {
-			outLen := int(c.bytes)
-			if outVals, err = expandCopy(ctx, c.boolInputs[0].values, inShape, c.shape, outLen); err != nil {
-				return nil, nil, err
+			if outVals, err = expandCopy(ctx, c.extInputs[0].bools.values, inShape, c.shape, int(c.bytes)); err != nil {
+				return nil, extOut, err
 			}
 		}
 
-		return nil, newOwnedBoolTensor(c.shape, outVals), ctx.Err()
-	}
+		extOut.bools = newOwnedBoolTensor(c.shape, outVals)
+		return nil, extOut, ctx.Err()
+	case Int32:
+		var outVals []int32
+		if len(c.shape) == 0 {
+			outVals = slices.Clone(c.extInputs[0].int32s.values)
+		} else {
+			if outVals, err = expandCopy(ctx, c.extInputs[0].int32s.values, inShape, c.shape, int(c.bytes/4)); err != nil {
+				return nil, extOut, err
+			}
+		}
 
-	inShape := c.inputs[0].Shape()
-	if c.dataType == Float32 {
+		extOut.int32s = newOwnedScalarTensor(Int32, c.shape, outVals)
+		return nil, extOut, ctx.Err()
+	case Float16:
+		var outVals []uint16
+		if len(c.shape) == 0 {
+			outVals = slices.Clone(c.extInputs[0].float16s.values)
+		} else {
+			if outVals, err = expandCopy(ctx, c.extInputs[0].float16s.values, inShape, c.shape, int(c.bytes/2)); err != nil {
+				return nil, extOut, err
+			}
+		}
+
+		extOut.float16s = newOwnedScalarTensor(Float16, c.shape, outVals)
+		return nil, extOut, ctx.Err()
+	case Float32:
 		var inVals []float32
 		if inVals, err = c.inputs[0].Float32Values(); err != nil {
-			return nil, nil, fmt.Errorf("%w: read Expand float32 input: %w", ErrInvalidModel, err)
+			return nil, extOut, fmt.Errorf("%w: read Expand float32 input: %w", ErrInvalidModel, err)
 		}
 
 		var outVals []float32
 		if len(c.shape) == 0 {
 			outVals = inVals
 		} else {
-			outLen := int(c.bytes / 4)
-			if outVals, err = expandCopy(ctx, inVals, inShape, c.shape, outLen); err != nil {
-				return nil, nil, err
+			if outVals, err = expandCopy(ctx, inVals, inShape, c.shape, int(c.bytes/4)); err != nil {
+				return nil, extOut, err
 			}
 		}
 
 		if out, err = tensor.FromFloat32(c.shape, outVals); err != nil {
-			return nil, nil, fmt.Errorf("construct Expand float32 destination: %w", err)
+			return nil, extOut, fmt.Errorf("construct Expand float32 destination: %w", err)
 		}
 
-		return out, nil, ctx.Err()
-	}
-
-	var inVals []int64
-	if inVals, err = c.inputs[0].Int64Values(); err != nil {
-		return nil, nil, fmt.Errorf("%w: read Expand int64 input: %w", ErrInvalidModel, err)
-	}
-
-	var outVals []int64
-	if len(c.shape) == 0 {
-		outVals = inVals
-	} else {
-		outLen := int(c.bytes / 8)
-		if outVals, err = expandCopy(ctx, inVals, inShape, c.shape, outLen); err != nil {
-			return nil, nil, err
+		return out, extOut, ctx.Err()
+	default:
+		var inVals []int64
+		if inVals, err = c.inputs[0].Int64Values(); err != nil {
+			return nil, extOut, fmt.Errorf("%w: read Expand int64 input: %w", ErrInvalidModel, err)
 		}
-	}
 
-	if out, err = tensor.FromInt64(c.shape, outVals); err != nil {
-		return nil, nil, fmt.Errorf("construct Expand int64 destination: %w", err)
-	}
+		var outVals []int64
+		if len(c.shape) == 0 {
+			outVals = inVals
+		} else {
+			if outVals, err = expandCopy(ctx, inVals, inShape, c.shape, int(c.bytes/8)); err != nil {
+				return nil, extOut, err
+			}
+		}
 
-	return out, nil, ctx.Err()
+		if out, err = tensor.FromInt64(c.shape, outVals); err != nil {
+			return nil, extOut, fmt.Errorf("construct Expand int64 destination: %w", err)
+		}
+
+		return out, extOut, ctx.Err()
+	}
 }
 
-func expandCopy[T float32 | int64 | bool](
+func expandCopy[T float32 | int64 | bool | int32 | uint16](
 	ctx context.Context,
 	inVals []T,
 	inShape []int64,
@@ -1501,13 +1663,33 @@ func expandCopy[T float32 | int64 | bool](
 	return outVals, ctx.Err()
 }
 
-func transposeBool(ctx context.Context, inVals []bool, inShape, outShape, permutation []int64) (out *boolTensor, err error) {
-	if len(inVals) == 0 {
-		return newZeroBoolTensor(outShape)
+func runExtShapeSlice[T bool | int32 | uint16](
+	ctx context.Context,
+	operator string,
+	inSlices [][]T,
+	inShapes [][]int64,
+	inputs []*tensor.Tensor,
+	outShape []int64,
+	permutation []int64,
+	rawAxis int64,
+) (outVals []T, err error) {
+	switch operator {
+	case "Flatten", "Reshape", "Squeeze", "Unsqueeze":
+		return slices.Clone(inSlices[0]), nil
+	case "Transpose":
+		return transposeSlice(ctx, inSlices[0], inShapes[0], outShape, permutation)
+	case "Gather":
+		return gatherSlice(ctx, inSlices[0], inShapes[0], inputs[1], outShape, rawAxis)
+	case "Concat":
+		return concatSlice(ctx, inSlices, inShapes, outShape, rawAxis)
+	default:
+		return nil, fmt.Errorf("%w: unsupported extended shape operator %q", ErrUnsupported, operator)
 	}
+}
 
-	if len(inShape) == 0 {
-		return newBoolTensor(outShape, inVals)
+func transposeSlice[T bool | int32 | uint16](ctx context.Context, inVals []T, inShape, outShape, permutation []int64) (outVals []T, err error) {
+	if len(inVals) == 0 || len(inShape) == 0 {
+		return slices.Clone(inVals), nil
 	}
 
 	rank := len(inShape)
@@ -1524,7 +1706,7 @@ func transposeBool(ctx context.Context, inVals []bool, inShape, outShape, permut
 	}
 
 	outLen := len(inVals)
-	outVals := make([]bool, outLen)
+	outVals = make([]T, outLen)
 	coords := make([]int64, rank)
 	inPos := 0
 	for outPos := 0; outPos < outLen; outPos++ {
@@ -1547,10 +1729,10 @@ func transposeBool(ctx context.Context, inVals []bool, inShape, outShape, permut
 		}
 	}
 
-	return newOwnedBoolTensor(outShape, outVals), ctx.Err()
+	return outVals, ctx.Err()
 }
 
-func gatherBool(ctx context.Context, dataVals []bool, dataShape []int64, indicesTensor *tensor.Tensor, outShape []int64, rawAxis int64) (out *boolTensor, err error) {
+func gatherSlice[T bool | int32 | uint16](ctx context.Context, dataVals []T, dataShape []int64, indicesTensor *tensor.Tensor, outShape []int64, rawAxis int64) (outVals []T, err error) {
 	var axis int
 	if axis, err = tensor.NormalizeAxis(rawAxis, len(dataShape)); err != nil {
 		return nil, fmt.Errorf("%w: Gather axis: %w", ErrInvalidModel, err)
@@ -1562,7 +1744,7 @@ func gatherBool(ctx context.Context, dataVals []bool, dataShape []int64, indices
 	}
 
 	if elements == 0 {
-		return newZeroBoolTensor(outShape)
+		return []T{}, nil
 	}
 
 	var rawIndices []int64
@@ -1594,7 +1776,7 @@ func gatherBool(ctx context.Context, dataVals []bool, dataShape []int64, indices
 		inner *= dataShape[a]
 	}
 
-	outVals := make([]bool, int(elements))
+	outVals = make([]T, int(elements))
 	innerInt := int(inner)
 	dstPos := 0
 	for o := int64(0); o < outer; o++ {
@@ -1611,10 +1793,10 @@ func gatherBool(ctx context.Context, dataVals []bool, dataShape []int64, indices
 		}
 	}
 
-	return newOwnedBoolTensor(outShape, outVals), ctx.Err()
+	return outVals, ctx.Err()
 }
 
-func concatBool(ctx context.Context, boolInputs []*boolTensor, outShape []int64, rawAxis int64) (out *boolTensor, err error) {
+func concatSlice[T bool | int32 | uint16](ctx context.Context, inSlices [][]T, inShapes [][]int64, outShape []int64, rawAxis int64) (outVals []T, err error) {
 	var axis int
 	if axis, err = tensor.NormalizeAxis(rawAxis, len(outShape)); err != nil {
 		return nil, fmt.Errorf("%w: Concat axis: %w", ErrInvalidModel, err)
@@ -1626,7 +1808,7 @@ func concatBool(ctx context.Context, boolInputs []*boolTensor, outShape []int64,
 	}
 
 	if elements == 0 {
-		return newZeroBoolTensor(outShape)
+		return []T{}, nil
 	}
 
 	outer := int64(1)
@@ -1639,7 +1821,7 @@ func concatBool(ctx context.Context, boolInputs []*boolTensor, outShape []int64,
 		inner *= outShape[a]
 	}
 
-	outVals := make([]bool, int(elements))
+	outVals = make([]T, int(elements))
 	dstPos := 0
 	for o := int64(0); o < outer; o++ {
 		if o&4095 == 0 {
@@ -1648,82 +1830,99 @@ func concatBool(ctx context.Context, boolInputs []*boolTensor, outShape []int64,
 			}
 		}
 
-		for _, in := range boolInputs {
-			chunk := int(in.shape[axis] * inner)
+		for idx, inVals := range inSlices {
+			chunk := int(inShapes[idx][axis] * inner)
 			if chunk == 0 {
 				continue
 			}
 
 			srcStart := int(o) * chunk
-			copy(outVals[dstPos:dstPos+chunk], in.values[srcStart:srcStart+chunk])
+			copy(outVals[dstPos:dstPos+chunk], inVals[srcStart:srcStart+chunk])
 			dstPos += chunk
 		}
 	}
 
-	return newOwnedBoolTensor(outShape, outVals), ctx.Err()
+	return outVals, ctx.Err()
 }
 
-func (c *shapeCall) runTrilu(ctx context.Context) (out *tensor.Tensor, boolOut *boolTensor, err error) {
+func (c *shapeCall) runTrilu(ctx context.Context) (out *tensor.Tensor, extOut extValue, err error) {
 	if c.bytes == 0 {
-		if c.dataType == Bool {
-			if boolOut, err = newZeroBoolTensor(c.shape); err != nil {
-				return nil, nil, fmt.Errorf("allocate Trilu bool destination: %w", err)
+		if isExtDataType(c.dataType) {
+			if extOut, err = c.allocateExtZero(c.dataType, c.shape); err != nil {
+				return nil, extOut, fmt.Errorf("allocate Trilu destination: %w", err)
 			}
 
-			return nil, boolOut, ctx.Err()
+			return nil, extOut, ctx.Err()
 		}
 
 		if out, err = tensor.New(c.dataType, c.shape); err != nil {
-			return nil, nil, fmt.Errorf("allocate Trilu destination: %w", err)
+			return nil, extOut, fmt.Errorf("allocate Trilu destination: %w", err)
 		}
 
-		return out, nil, ctx.Err()
+		return out, extOut, ctx.Err()
 	}
 
 	switch c.dataType {
 	case Float32:
 		var inVals []float32
 		if inVals, err = c.inputs[0].Float32Values(); err != nil {
-			return nil, nil, fmt.Errorf("%w: read Trilu float32 input: %w", ErrInvalidModel, err)
+			return nil, extOut, fmt.Errorf("%w: read Trilu float32 input: %w", ErrInvalidModel, err)
 		}
 
 		var outVals []float32
 		if outVals, err = triluCopy(ctx, inVals, c.shape, c.step.TriluUpper, c.triluK); err != nil {
-			return nil, nil, err
+			return nil, extOut, err
 		}
 
 		if out, err = tensor.FromFloat32(c.shape, outVals); err != nil {
-			return nil, nil, fmt.Errorf("construct Trilu float32 destination: %w", err)
+			return nil, extOut, fmt.Errorf("construct Trilu float32 destination: %w", err)
 		}
 
-		return out, nil, ctx.Err()
+		return out, extOut, ctx.Err()
 	case Int64:
 		var inVals []int64
 		if inVals, err = c.inputs[0].Int64Values(); err != nil {
-			return nil, nil, fmt.Errorf("%w: read Trilu int64 input: %w", ErrInvalidModel, err)
+			return nil, extOut, fmt.Errorf("%w: read Trilu int64 input: %w", ErrInvalidModel, err)
 		}
 
 		var outVals []int64
 		if outVals, err = triluCopy(ctx, inVals, c.shape, c.step.TriluUpper, c.triluK); err != nil {
-			return nil, nil, err
+			return nil, extOut, err
 		}
 
 		if out, err = tensor.FromInt64(c.shape, outVals); err != nil {
-			return nil, nil, fmt.Errorf("construct Trilu int64 destination: %w", err)
+			return nil, extOut, fmt.Errorf("construct Trilu int64 destination: %w", err)
 		}
 
-		return out, nil, ctx.Err()
+		return out, extOut, ctx.Err()
+	case Int32:
+		var outVals []int32
+		if outVals, err = triluCopy(ctx, c.extInputs[0].int32s.values, c.shape, c.step.TriluUpper, c.triluK); err != nil {
+			return nil, extOut, err
+		}
+
+		extOut.int32s = newOwnedScalarTensor(Int32, c.shape, outVals)
+		return nil, extOut, ctx.Err()
+	case Float16:
+		var outVals []uint16
+		if outVals, err = triluCopy(ctx, c.extInputs[0].float16s.values, c.shape, c.step.TriluUpper, c.triluK); err != nil {
+			return nil, extOut, err
+		}
+
+		extOut.float16s = newOwnedScalarTensor(Float16, c.shape, outVals)
+		return nil, extOut, ctx.Err()
 	default:
 		var outVals []bool
-		if outVals, err = triluCopy(ctx, c.boolInputs[0].values, c.shape, c.step.TriluUpper, c.triluK); err != nil {
-			return nil, nil, err
+		if outVals, err = triluCopy(ctx, c.extInputs[0].bools.values, c.shape, c.step.TriluUpper, c.triluK); err != nil {
+			return nil, extOut, err
 		}
 
-		return nil, newOwnedBoolTensor(c.shape, outVals), ctx.Err()
+		extOut.bools = newOwnedBoolTensor(c.shape, outVals)
+		return nil, extOut, ctx.Err()
 	}
 }
 
-func triluCopy[T float32 | int64 | bool](ctx context.Context, inVals []T, shape []int64, upper bool, k int64) (outVals []T, err error) {
+func triluCopy[T float32 | int64 | bool | int32 | uint16](ctx context.Context, inVals []T, shape []int64, upper bool, k int64) (outVals []T, err error) {
 	rows := int(shape[len(shape)-2])
 	cols := int(shape[len(shape)-1])
 	matElems := rows * cols

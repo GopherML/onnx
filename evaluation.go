@@ -132,8 +132,8 @@ func (e *evaluation) bind(inputs map[string]*Tensor) (err error) {
 		}
 
 		var (
-			backend     *tensor.Tensor
-			boolBackend *boolTensor
+			backend    *tensor.Tensor
+			extBackend extValue
 		)
 
 		if provided, exists := inputs[value.Name]; value.Input && exists {
@@ -146,10 +146,10 @@ func (e *evaluation) bind(inputs map[string]*Tensor) (err error) {
 			}
 
 			backend = provided.value
-			boolBackend = provided.bools
+			extBackend = extValue{bools: provided.bools, int32s: provided.int32s, float16s: provided.float16s}
 		} else if value.Default != nil {
-			if value.Default.DataType() == Bool {
-				if boolBackend, err = e.constantBoolValue(value.Default); err != nil {
+			if isExtDataType(value.Default.DataType()) {
+				if extBackend, err = e.constantExtValue(value.Default); err != nil {
 					return operationError("run", err, value.Name)
 				}
 			} else if backend, err = e.constantValue(value.Default); err != nil {
@@ -164,12 +164,12 @@ func (e *evaluation) bind(inputs map[string]*Tensor) (err error) {
 			kind = ErrInvalidArgument
 		}
 
-		if boolBackend != nil {
-			if err = e.checkValueShape(value, Bool, boolBackend.shape, kind); err != nil {
+		if !extBackend.isZero() {
+			if err = e.checkValueShape(value, extBackend.dataType(), extBackend.shape(), kind); err != nil {
 				return operationError("run", err, value.Name)
 			}
 
-			e.storage.setBool(index, boolBackend)
+			e.storage.setExt(index, extBackend)
 			continue
 		}
 
@@ -260,22 +260,22 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 	}
 
 	var (
-		backend     *tensor.Tensor
-		boolBackend *boolTensor
+		backend    *tensor.Tensor
+		extBackend extValue
 	)
 
 	e.storage.slot, e.storage.fresh = -1, false
 
 	switch step.Operator {
 	case "Identity":
-		if e.storage.bools != nil && e.storage.bools[step.Inputs[0]] != nil {
-			boolBackend = e.storage.bools[step.Inputs[0]]
+		if e.storage.ext != nil && !e.storage.ext[step.Inputs[0]].isZero() {
+			extBackend = e.storage.ext[step.Inputs[0]]
 		} else {
 			backend = e.storage.values[step.Inputs[0]]
 		}
 	case "Constant":
-		if step.Constant.DataType() == Bool {
-			if boolBackend, err = e.constantBoolValue(step.Constant); err != nil {
+		if isExtDataType(step.Constant.DataType()) {
+			if extBackend, err = e.constantExtValue(step.Constant); err != nil {
 				return err
 			}
 		} else if backend, err = e.constantValue(step.Constant); err != nil {
@@ -283,8 +283,8 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 		}
 	default:
 		var call *numericalCall
-		inputs, boolInputs := e.nodeSlotArguments(step.Inputs)
-		if position >= 0 && position < len(e.plan.calls) && e.plan.calls[position] != nil && boolInputs == nil {
+		inputs, extInputs := e.nodeSlotArguments(step.Inputs)
+		if position >= 0 && position < len(e.plan.calls) && e.plan.calls[position] != nil && extInputs == nil {
 			e.storage.slot = position
 			if backend, err = e.plan.calls[position].run(e, inputs); err != nil {
 				return err
@@ -313,7 +313,7 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 
 		if operators.IsShapeOperator(step.Operator) {
 			var shape *shapeCall
-			if shape, err = newShapeCallWithBools(step, inputs, boolInputs, e.plan.limits); err != nil {
+			if shape, err = newShapeCallWithExt(step, inputs, extInputs, e.plan.limits); err != nil {
 				return err
 			}
 
@@ -327,7 +327,7 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 			}
 
 			var destination *tensor.Tensor
-			if shape.dataType == Bool || shape.step.Operator == "Shape" || shape.step.Operator == "Size" ||
+			if isExtDataType(shape.dataType) || shape.step.Operator == "Shape" || shape.step.Operator == "Size" ||
 				shape.step.Operator == "Slice" || shape.step.Operator == "ConstantOfShape" ||
 				shape.step.Operator == "Cast" || shape.step.Operator == "Pad" ||
 				shape.step.Operator == "Expand" || shape.step.Operator == "Trilu" {
@@ -340,36 +340,42 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 				return err
 			}
 
-			if backend, boolBackend, err = shape.runValue(e.ctx, destination); err != nil {
+			if backend, extBackend, err = shape.runValue(e.ctx, destination); err != nil {
 				return err
 			}
 
 			break
 		}
 
-		if call, err = newNumericalCall(step, inputs, e.plan.limits); err != nil {
+		if call, err = newNumericalCallWithExt(step, inputs, extInputs, e.plan.limits); err != nil {
 			return err
 		}
 
 		call.preparedWeight = e.plan.preparedWeight(position)
 		var destination *tensor.Tensor
-		if destination, err = e.storage.destination(call.dataType, call.shape, call.bytes, call.workspace); err != nil {
+		if isExtDataType(call.dataType) {
+			err = e.storage.reserve(call.bytes, call.workspace)
+		} else {
+			destination, err = e.storage.destination(call.dataType, call.shape, call.bytes, call.workspace)
+		}
+
+		if err != nil {
 			return err
 		}
 
 		defer e.budget.releaseWorkspace()
-		if backend, err = call.run(e.ctx, destination); err != nil {
+		if backend, extBackend, err = call.runValue(e.ctx, destination); err != nil {
 			return err
 		}
 	}
 
 	index := step.Outputs[0]
-	if boolBackend != nil {
-		if err = e.checkValueShape(e.plan.values[index], Bool, boolBackend.shape, ErrInvalidModel); err != nil {
+	if !extBackend.isZero() {
+		if err = e.checkValueShape(e.plan.values[index], extBackend.dataType(), extBackend.shape(), ErrInvalidModel); err != nil {
 			return operationError("run", err, e.plan.values[index].Name)
 		}
 
-		e.storage.setBool(index, boolBackend)
+		e.storage.setExt(index, extBackend)
 		return nil
 	}
 
@@ -546,9 +552,9 @@ func (e *evaluation) normalize(step operators.Step) (err error) {
 }
 
 func (e *evaluation) split(step operators.Step) (err error) {
-	inputs, boolInputs := e.nodeSlotArguments(step.Inputs)
+	inputs, extInputs := e.nodeSlotArguments(step.Inputs)
 	var call *splitCall
-	if call, err = newSplitCallWithBools(step, inputs, boolInputs, e.plan.limits); err != nil {
+	if call, err = newSplitCallWithExt(step, inputs, extInputs, e.plan.limits); err != nil {
 		return err
 	}
 
@@ -564,11 +570,11 @@ func (e *evaluation) split(step operators.Step) (err error) {
 	}
 
 	var (
-		outputs     []*tensor.Tensor
-		boolOutputs []*boolTensor
+		outputs    []*tensor.Tensor
+		extOutputs []extValue
 	)
 
-	if outputs, boolOutputs, err = call.runValues(e.ctx); err != nil {
+	if outputs, extOutputs, err = call.runValues(e.ctx); err != nil {
 		return err
 	}
 
@@ -577,12 +583,12 @@ func (e *evaluation) split(step operators.Step) (err error) {
 			continue
 		}
 
-		if len(boolOutputs) > 0 {
-			if err = e.checkValueShape(e.plan.values[index], Bool, boolOutputs[slot].shape, ErrInvalidModel); err != nil {
+		if len(extOutputs) > 0 {
+			if err = e.checkValueShape(e.plan.values[index], extOutputs[slot].dataType(), extOutputs[slot].shape(), ErrInvalidModel); err != nil {
 				return operationError("run", err, e.plan.values[index].Name)
 			}
 
-			e.storage.setBool(index, boolOutputs[slot])
+			e.storage.setExt(index, extOutputs[slot])
 			continue
 		}
 
@@ -597,9 +603,9 @@ func (e *evaluation) split(step operators.Step) (err error) {
 }
 
 func (e *evaluation) evalEqual(step operators.Step) (err error) {
-	inputs, boolInputs := e.nodeSlotArguments(step.Inputs)
+	inputs, extInputs := e.nodeSlotArguments(step.Inputs)
 	var call *equalCall
-	if call, err = newEqualCall(step, inputs, boolInputs, e.plan.limits); err != nil {
+	if call, err = newEqualCall(step, inputs, extInputs, e.plan.limits); err != nil {
 		return err
 	}
 
@@ -622,14 +628,14 @@ func (e *evaluation) evalEqual(step operators.Step) (err error) {
 		return operationError("run", err, e.plan.values[index].Name)
 	}
 
-	e.storage.setBool(index, outBool)
+	e.storage.setExt(index, extValue{bools: outBool})
 	return nil
 }
 
 func (e *evaluation) evalLogic(step operators.Step) (err error) {
-	inputs, boolInputs := e.nodeSlotArguments(step.Inputs)
+	inputs, extInputs := e.nodeSlotArguments(step.Inputs)
 	var call *logicCall
-	if call, err = newLogicCall(step, inputs, boolInputs, e.plan.limits); err != nil {
+	if call, err = newLogicCall(step, inputs, extInputs, e.plan.limits); err != nil {
 		return err
 	}
 
@@ -652,14 +658,14 @@ func (e *evaluation) evalLogic(step operators.Step) (err error) {
 		return operationError("run", err, e.plan.values[index].Name)
 	}
 
-	e.storage.setBool(index, outBool)
+	e.storage.setExt(index, extValue{bools: outBool})
 	return nil
 }
 
 func (e *evaluation) evalWhere(step operators.Step) (err error) {
-	inputs, boolInputs := e.nodeSlotArguments(step.Inputs)
+	inputs, extInputs := e.nodeSlotArguments(step.Inputs)
 	var call *whereCall
-	if call, err = newWhereCall(step, inputs, boolInputs, e.plan.limits); err != nil {
+	if call, err = newWhereCall(step, inputs, extInputs, e.plan.limits); err != nil {
 		return err
 	}
 
@@ -674,20 +680,20 @@ func (e *evaluation) evalWhere(step operators.Step) (err error) {
 
 	var (
 		outNumeric *tensor.Tensor
-		outBool    *boolTensor
+		outExt     extValue
 	)
 
-	if outNumeric, outBool, err = call.run(e.ctx); err != nil {
+	if outNumeric, outExt, err = call.run(e.ctx); err != nil {
 		return err
 	}
 
 	index := step.Outputs[0]
-	if outBool != nil {
-		if err = e.checkValueShape(e.plan.values[index], Bool, outBool.shape, ErrInvalidModel); err != nil {
+	if !outExt.isZero() {
+		if err = e.checkValueShape(e.plan.values[index], outExt.dataType(), outExt.shape(), ErrInvalidModel); err != nil {
 			return operationError("run", err, e.plan.values[index].Name)
 		}
 
-		e.storage.setBool(index, outBool)
+		e.storage.setExt(index, outExt)
 		return nil
 	}
 
@@ -735,26 +741,26 @@ func (e *evaluation) evalResize(step operators.Step) (err error) {
 	return nil
 }
 
-func (e *evaluation) nodeSlotArguments(indices []int) (inputs []*tensor.Tensor, boolInputs []*boolTensor) {
+func (e *evaluation) nodeSlotArguments(indices []int) (inputs []*tensor.Tensor, extInputs []extValue) {
 	inputs = e.nodeArguments(len(indices))
 	for slot, valueIndex := range indices {
 		if valueIndex < 0 {
 			continue
 		}
 
-		if e.storage.bools != nil && e.storage.bools[valueIndex] != nil {
-			if boolInputs == nil {
-				boolInputs = make([]*boolTensor, len(indices))
+		if e.storage.ext != nil && !e.storage.ext[valueIndex].isZero() {
+			if extInputs == nil {
+				extInputs = make([]extValue, len(indices))
 			}
 
-			boolInputs[slot] = e.storage.bools[valueIndex]
+			extInputs[slot] = e.storage.ext[valueIndex]
 			continue
 		}
 
 		inputs[slot] = e.storage.values[valueIndex]
 	}
 
-	return inputs, boolInputs
+	return inputs, extInputs
 }
 
 // nodeArguments reuses invocation-local storage while handlers run synchronously.
@@ -861,27 +867,51 @@ func (e *evaluation) constantValue(constant *graph.Constant) (out *tensor.Tensor
 	return out, nil
 }
 
-func (e *evaluation) constantBoolValue(constant *graph.Constant) (out *boolTensor, err error) {
+func (e *evaluation) constantExtValue(constant *graph.Constant) (out extValue, err error) {
 	if err = e.ctx.Err(); err != nil {
-		return nil, err
+		return out, err
 	}
 
 	if err = e.storage.reserve(constant.ByteSize(), 0); err != nil {
-		return nil, err
+		return out, err
 	}
 
 	defer e.budget.releaseWorkspace()
-	var values []bool
-	if values, err = constant.BoolValues(); err != nil {
-		return nil, err
-	}
+	shape := constant.Shape()
+	switch constant.DataType() {
+	case Bool:
+		var values []bool
+		if values, err = constant.BoolValues(); err != nil {
+			return out, err
+		}
 
-	if out, err = newBoolTensor(constant.Shape(), values); err != nil {
-		return nil, err
+		if out.bools, err = newBoolTensor(shape, values); err != nil {
+			return out, err
+		}
+	case Int32:
+		var values []int32
+		if values, err = constant.Int32Values(); err != nil {
+			return out, err
+		}
+
+		if out.int32s, err = newScalarTensor(Int32, shape, values); err != nil {
+			return out, err
+		}
+	case Float16:
+		var bits []uint16
+		if bits, err = constant.Float16Values(); err != nil {
+			return out, err
+		}
+
+		if out.float16s, err = newScalarTensor(Float16, shape, bits); err != nil {
+			return out, err
+		}
+	default:
+		return out, fmt.Errorf("%w: constant data type %v unsupported", ErrUnsupported, constant.DataType())
 	}
 
 	if err = e.ctx.Err(); err != nil {
-		return nil, err
+		return extValue{}, err
 	}
 
 	return out, nil
@@ -901,9 +931,9 @@ func (e *evaluation) publish(indices []int) (outputs []NamedTensor, err error) {
 		}
 
 		name := e.plan.values[valueIndex].Name
-		if e.storage.bools != nil && e.storage.bools[valueIndex] != nil {
+		if e.storage.ext != nil && !e.storage.ext[valueIndex].isZero() {
 			var value *Tensor
-			if value, err = e.cloneBoolOutput(e.storage.bools[valueIndex]); err != nil {
+			if value, err = e.cloneExtOutput(e.storage.ext[valueIndex]); err != nil {
 				return nil, operationError("run", err, name)
 			}
 
@@ -935,22 +965,21 @@ func (e *evaluation) publish(indices []int) (outputs []NamedTensor, err error) {
 	return outputs, nil
 }
 
-func (e *evaluation) cloneBoolOutput(source *boolTensor) (out *Tensor, err error) {
+func (e *evaluation) cloneExtOutput(source extValue) (out *Tensor, err error) {
 	if err = e.storage.reserve(source.byteSize(), 0); err != nil {
 		return nil, err
 	}
 
 	defer e.budget.releaseWorkspace()
-	var value Tensor
-	if value.bools, err = source.clone(); err != nil {
-		return nil, fmt.Errorf("clone requested bool output: %w", err)
+	if out, err = source.cloneTensor(); err != nil {
+		return nil, err
 	}
 
 	if err = e.ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	return &value, nil
+	return out, nil
 }
 
 func (e *evaluation) cloneOutput(source *tensor.Tensor) (out *Tensor, err error) {
@@ -980,8 +1009,8 @@ func (e *evaluation) nodeError(step operators.Step, cause error) (out *Error) {
 		if index >= 0 {
 			if e.storage.values[index] != nil {
 				shape = e.storage.values[index].Shape()
-			} else if e.storage.bools != nil && e.storage.bools[index] != nil {
-				shape = e.storage.bools[index].shapeCopy()
+			} else if e.storage.ext != nil && !e.storage.ext[index].isZero() {
+				shape = e.storage.ext[index].shapeCopy()
 			} else if e.metal != nil {
 				shape = e.metal.shapeOf(index)
 			}

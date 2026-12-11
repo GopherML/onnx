@@ -222,3 +222,45 @@ func setDynamicRank(info *onnxpb.ValueInfoProto, rank int) {
 
 	info.Type.GetTensorType().Shape = &onnxpb.TensorShapeProto{Dim: dims}
 }
+
+func TestEqualInt32AndFloat16(t *testing.T) {
+	runEqual := func(elemType int32, a, b *Tensor, wantShape []int64, wantVals []bool) {
+		t.Helper()
+		wire := makeONNX12Model(
+			19,
+			[]*onnxpb.ValueInfoProto{
+				makeONNX12ValueInfo("a", elemType, nil, false),
+				makeONNX12ValueInfo("b", elemType, nil, false),
+			},
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 9, nil, false)},
+			nil,
+			[]*onnxpb.NodeProto{{Name: proto.String("eq"), OpType: proto.String("Equal"), Input: []string{"a", "b"}, Output: []string{"y"}}},
+		)
+		setDynamicRank(wire.Graph.Input[0], a.Rank())
+		setDynamicRank(wire.Graph.Input[1], b.Rank())
+		sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+		out, err := sess.Run(context.Background(), map[string]*Tensor{"a": a, "b": b}, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assertBools(t, out[0].Tensor, wantShape, wantVals)
+	}
+
+	runEqual(
+		6,
+		int32TensorFixture(t, []int64{2, 2}, []int32{1, -2, 3, 4}),
+		int32TensorFixture(t, []int64{1, 2}, []int32{1, 4}),
+		[]int64{2, 2},
+		[]bool{true, false, false, true},
+	)
+
+	// IEEE-754 float16: -0.0 == +0.0 is true; NaN == NaN is false.
+	runEqual(
+		10,
+		float16TensorFixture(t, []int64{4}, []uint16{0x0000, 0x3C00, 0x7E00, 0x7C00}),
+		float16TensorFixture(t, []int64{4}, []uint16{0x8000, 0x3C00, 0x7E00, 0xFC00}),
+		[]int64{4},
+		[]bool{true, true, false, false},
+	)
+}

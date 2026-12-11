@@ -37,6 +37,26 @@ func TestTensorInvalidBackend(t *testing.T) {
 		t.Fatalf("invalid bool backend validation: %v", err)
 	}
 
+	var uninitInt32 scalarTensor[int32]
+	badInt32 := Tensor{int32s: &uninitInt32}
+	if err := badInt32.Validate(); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("invalid int32 backend validation: %v", err)
+	}
+
+	var uninitFloat16 scalarTensor[uint16]
+	badFloat16 := Tensor{float16s: &uninitFloat16}
+	if err := badFloat16.Validate(); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("invalid float16 backend validation: %v", err)
+	}
+
+	if values, err := value.Int32Values(); values != nil || !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("invalid backend int32 accessor: %v, %v", values, err)
+	}
+
+	if values, err := value.Float16Values(); values != nil || !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("invalid backend float16 accessor: %v, %v", values, err)
+	}
+
 	if cloned, err := value.Clone(); cloned != nil || !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("invalid backend clone: %v, %v", cloned, err)
 	}
@@ -56,6 +76,10 @@ func TestTensorCloneStorage(t *testing.T) {
 		{name: "int empty", dataType: Int64, shape: []int64{0, 3}},
 		{name: "bool scalar", dataType: Bool},
 		{name: "bool empty", dataType: Bool, shape: []int64{0, 3}},
+		{name: "int32 scalar", dataType: Int32},
+		{name: "int32 empty", dataType: Int32, shape: []int64{0, 3}},
+		{name: "float16 scalar", dataType: Float16},
+		{name: "float16 empty", dataType: Float16, shape: []int64{0, 3}},
 	}
 
 	for _, tt := range tests {
@@ -74,7 +98,11 @@ func TestTensorCloneStorage(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if (tt.dataType == Bool && cloned.bools == value.bools) || (tt.dataType != Bool && cloned.value == value.value) || cloned.DataType() != tt.dataType || !reflect.DeepEqual(cloned.Shape(), value.Shape()) {
+			sameStorage := (tt.dataType == Bool && cloned.bools == value.bools) ||
+				(tt.dataType == Int32 && cloned.int32s == value.int32s) ||
+				(tt.dataType == Float16 && cloned.float16s == value.float16s) ||
+				((tt.dataType == Float32 || tt.dataType == Int64) && cloned.value == value.value)
+			if sameStorage || cloned.DataType() != tt.dataType || !reflect.DeepEqual(cloned.Shape(), value.Shape()) {
 				t.Fatal("clone does not own a separate backend value")
 			}
 		})
