@@ -255,6 +255,10 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 		return e.evalWhere(step)
 	}
 
+	if step.Operator == "Resize" {
+		return e.evalResize(step)
+	}
+
 	var (
 		backend     *tensor.Tensor
 		boolBackend *boolTensor
@@ -692,6 +696,42 @@ func (e *evaluation) evalWhere(step operators.Step) (err error) {
 	}
 
 	e.storage.values[index] = outNumeric
+	return nil
+}
+
+func (e *evaluation) evalResize(step operators.Step) (err error) {
+	inputs := e.nodeArguments(len(step.Inputs))
+	for slot, index := range step.Inputs {
+		if index >= 0 {
+			inputs[slot] = e.storage.values[index]
+		}
+	}
+
+	var call *resizeCall
+	if call, err = newResizeCall(step, inputs, e.plan.limits); err != nil {
+		return err
+	}
+
+	if err = e.storage.reserve(0, call.workspace); err != nil {
+		return err
+	}
+
+	defer e.budget.releaseWorkspace()
+	if err = e.storage.reserve(call.bytes, 0); err != nil {
+		return err
+	}
+
+	var outTensor *tensor.Tensor
+	if outTensor, err = call.run(e.ctx); err != nil {
+		return err
+	}
+
+	index := step.Outputs[0]
+	if err = e.checkValue(e.plan.values[index], outTensor, ErrInvalidModel); err != nil {
+		return operationError("run", err, e.plan.values[index].Name)
+	}
+
+	e.storage.values[index] = outTensor
 	return nil
 }
 

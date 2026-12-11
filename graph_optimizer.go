@@ -468,6 +468,12 @@ func (o *graphOptimizer) tryFoldStep(pos int) (folded bool, err error) {
 		outConst, err = o.evalLogicStep(step, inputs, boolInputs)
 	case step.Operator == "Where":
 		outConst, err = o.evalWhereStep(step, inputs, boolInputs)
+	case step.Operator == "Resize":
+		if boolInputs != nil {
+			return false, nil
+		}
+
+		outConst, err = o.evalResizeStep(step, inputs)
 	case operators.IsShapeOperator(step.Operator):
 		outConst, err = o.evalShapeStep(step, inputs, boolInputs)
 	default:
@@ -1129,6 +1135,32 @@ func (o *graphOptimizer) evalWhereStep(step operators.Step, inputs []*tensor.Ten
 	}
 
 	return graph.NewConstant(name, outNumeric), nil
+}
+
+func (o *graphOptimizer) evalResizeStep(step operators.Step, inputs []*tensor.Tensor) (out *graph.Constant, err error) {
+	var call *resizeCall
+	if call, err = newResizeCall(step, inputs, o.plan.limits); err != nil {
+		return nil, nil
+	}
+
+	if !o.withinFoldBudget(call.bytes, call.workspace) {
+		return nil, nil
+	}
+
+	if !o.matchesStaticOutput(step.Outputs[0], Float32, call.shape) {
+		return nil, nil
+	}
+
+	var outTensor *tensor.Tensor
+	if outTensor, err = call.run(o.ctx); err != nil {
+		if o.ctx.Err() != nil {
+			return nil, o.ctx.Err()
+		}
+
+		return nil, nil
+	}
+
+	return graph.NewConstant(o.plan.values[step.Outputs[0]].Name, outTensor), nil
 }
 
 func (o *graphOptimizer) evalNumericalStep(step operators.Step, inputs []*tensor.Tensor) (out *graph.Constant, err error) {
@@ -2387,7 +2419,7 @@ func isFoldableOperator(operator string) (ok bool) {
 		"ReduceMean", "ReduceSum", "ReduceMax", "ReduceMin",
 		"Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze",
 		"Gather", "Concat", "MatMul", "Gemm", "Shape", "Size",
-		"Slice", "ConstantOfShape", "Cast", "Pad", "Expand", "Trilu",
+		"Slice", "ConstantOfShape", "Cast", "Pad", "Expand", "Trilu", "Resize",
 		"Equal", "Less", "LessOrEqual", "Greater", "GreaterOrEqual", "Not", "And", "Or", "Where":
 		return true
 	}

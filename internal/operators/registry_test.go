@@ -286,6 +286,10 @@ func TestRegistryOpset21NewOperatorSchemas(t *testing.T) {
 		{Operator: "ReduceMax", SchemaVersion: 18, MinOpset: 18, MaxOpset: 19, Status: "implemented"},
 		{Operator: "ReduceMax", SchemaVersion: 20, MinOpset: 20, MaxOpset: 21, Status: "implemented"},
 		{Operator: "Trilu", SchemaVersion: 14, MinOpset: 14, MaxOpset: 21, Status: "implemented"},
+		{Operator: "Resize", SchemaVersion: 11, MinOpset: 11, MaxOpset: 12, Status: "implemented"},
+		{Operator: "Resize", SchemaVersion: 13, MinOpset: 13, MaxOpset: 17, Status: "implemented"},
+		{Operator: "Resize", SchemaVersion: 18, MinOpset: 18, MaxOpset: 18, Status: "implemented"},
+		{Operator: "Resize", SchemaVersion: 19, MinOpset: 19, MaxOpset: 21, Status: "implemented"},
 	}
 
 	registry, err := NewRegistry(records)
@@ -321,6 +325,13 @@ func TestRegistryOpset21NewOperatorSchemas(t *testing.T) {
 		{"ReduceMax", 21, 20},
 		{"Trilu", 14, 14},
 		{"Trilu", 21, 14},
+		{"Resize", 11, 11},
+		{"Resize", 12, 11},
+		{"Resize", 13, 13},
+		{"Resize", 17, 13},
+		{"Resize", 18, 18},
+		{"Resize", 19, 19},
+		{"Resize", 21, 19},
 	} {
 		rec, resolveErr := registry.Resolve("", tt.op, tt.opset)
 		if resolveErr != nil || rec.SchemaVersion != tt.want {
@@ -336,6 +347,8 @@ func TestRegistryOpset21NewOperatorSchemas(t *testing.T) {
 		{"LessOrEqual", 11},
 		{"Trilu", 13},
 		{"Neg", 22},
+		{"Resize", 10},
+		{"Resize", 22},
 	} {
 		if _, resolveErr := registry.Resolve("", tt.op, tt.opset); !errors.Is(resolveErr, graph.ErrUnsupported) {
 			t.Fatalf("Resolve(%s, %d) = %v; want ErrUnsupported", tt.op, tt.opset, resolveErr)

@@ -161,6 +161,8 @@ func hasPlanner(record capability.Record) (supported bool) {
 		return record.SchemaVersion == 11 || record.SchemaVersion == 12 || record.SchemaVersion == 13 || record.SchemaVersion == 18 || record.SchemaVersion == 20
 	case "Trilu":
 		return record.SchemaVersion == 14
+	case "Resize":
+		return record.SchemaVersion == 11 || record.SchemaVersion == 13 || record.SchemaVersion == 18 || record.SchemaVersion == 19
 	}
 
 	return false

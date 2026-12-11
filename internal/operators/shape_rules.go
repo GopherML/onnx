@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/GopherML/neuralnetwork/tensor"
 	"github.com/GopherML/onnx/internal/graph"
@@ -501,4 +502,177 @@ func addInt64Checked(a, b int64) (sum int64, ok bool) {
 	}
 
 	return a + b, true
+}
+
+// ResizeGeometry holds resolved output dimensions, per-axis scales, and resized axis flags.
+type ResizeGeometry struct {
+	OutputShape []int64
+	Scales      []float64
+	Resized     []bool
+}
+
+// ResolveResizeAxes returns the normalized target axes for a Resize tensor of rank.
+func ResolveResizeAxes(rank int, step Step) (axes []int, err error) {
+	if rank < 1 {
+		return nil, fmt.Errorf("%w: Resize input X must have rank >= 1", graph.ErrInvalidModel)
+	}
+
+	if !step.AxesSet {
+		axes = make([]int, rank)
+		for index := range axes {
+			axes[index] = index
+		}
+
+		return axes, nil
+	}
+
+	if len(step.Axes) == 0 {
+		return nil, fmt.Errorf("%w: Resize axes attribute must not be empty", graph.ErrInvalidModel)
+	}
+
+	return NormalizeAxes(step.Axes, rank)
+}
+
+// ResolveResizeGeometry validates Resize scales/sizes and computes the output shape
+// and per-axis effective coordinate scales for a concrete input shape.
+func ResolveResizeGeometry(
+	inputShape []int64,
+	step Step,
+	scales []float32,
+	hasScales bool,
+	sizes []int64,
+	hasSizes bool,
+	maxDim int64,
+) (geo ResizeGeometry, err error) {
+	rank := len(inputShape)
+	if rank < 1 {
+		return geo, fmt.Errorf("%w: Resize input X must have rank >= 1", graph.ErrInvalidModel)
+	}
+
+	if hasScales == hasSizes {
+		return geo, fmt.Errorf("%w: Resize requires exactly one non-empty scales or sizes input", graph.ErrInvalidModel)
+	}
+
+	var normAxes []int
+	if normAxes, err = ResolveResizeAxes(rank, step); err != nil {
+		return geo, err
+	}
+
+	geo.OutputShape = slices.Clone(inputShape)
+	geo.Scales = make([]float64, rank)
+	geo.Resized = make([]bool, rank)
+	for axis := range geo.Scales {
+		geo.Scales[axis] = 1.0
+	}
+
+	for _, axis := range normAxes {
+		geo.Resized[axis] = true
+	}
+
+	if hasScales {
+		if len(scales) != len(normAxes) {
+			return geo, fmt.Errorf("%w: Resize scales length %d differs from target axis count %d", graph.ErrInvalidModel, len(scales), len(normAxes))
+		}
+
+		for index, axis := range normAxes {
+			s := float64(scales[index])
+			if math.IsNaN(s) || math.IsInf(s, 0) || s <= 0 {
+				return geo, fmt.Errorf("%w: Resize scale[%d]=%v must be finite and positive", graph.ErrInvalidModel, index, scales[index])
+			}
+
+			scaled := math.Floor(float64(inputShape[axis]) * s)
+			if math.IsNaN(scaled) || scaled < 0 {
+				return geo, fmt.Errorf("%w: Resize output dimension invalid", graph.ErrInvalidModel)
+			}
+
+			if math.IsInf(scaled, 0) || scaled > float64(maxDim) {
+				return geo, fmt.Errorf("%w: Resize output dimension exceeds limit %d", graph.ErrLimit, maxDim)
+			}
+
+			geo.OutputShape[axis] = int64(scaled)
+			geo.Scales[axis] = s
+		}
+
+		return geo, nil
+	}
+
+	if len(sizes) != len(normAxes) {
+		return geo, fmt.Errorf("%w: Resize sizes length %d differs from target axis count %d", graph.ErrInvalidModel, len(sizes), len(normAxes))
+	}
+
+	for index, axis := range normAxes {
+		if sizes[index] < 0 {
+			return geo, fmt.Errorf("%w: Resize size[%d]=%d must be nonnegative", graph.ErrInvalidModel, index, sizes[index])
+		}
+
+		if sizes[index] > maxDim {
+			return geo, fmt.Errorf("%w: Resize size[%d]=%d exceeds limit %d", graph.ErrLimit, index, sizes[index], maxDim)
+		}
+
+		if inputShape[axis] == 0 && sizes[index] > 0 {
+			return geo, fmt.Errorf("%w: Resize cannot resize zero-length axis %d to %d", graph.ErrInvalidModel, axis, sizes[index])
+		}
+	}
+
+	policy := step.ResizeKeepAspectRatio
+	if policy == "" || policy == "stretch" {
+		for index, axis := range normAxes {
+			geo.OutputShape[axis] = sizes[index]
+			if inputShape[axis] > 0 {
+				geo.Scales[axis] = float64(sizes[index]) / float64(inputShape[axis])
+			}
+		}
+
+		return geo, nil
+	}
+
+	if policy != "not_larger" && policy != "not_smaller" {
+		return geo, fmt.Errorf("%w: invalid Resize keep_aspect_ratio_policy %q", graph.ErrInvalidModel, policy)
+	}
+
+	var (
+		hasRatio    bool
+		commonScale float64
+	)
+
+	for index, axis := range normAxes {
+		if inputShape[axis] == 0 {
+			continue
+		}
+
+		ratio := float64(sizes[index]) / float64(inputShape[axis])
+		if !hasRatio {
+			commonScale = ratio
+			hasRatio = true
+		} else if policy == "not_larger" {
+			commonScale = min(commonScale, ratio)
+		} else {
+			commonScale = max(commonScale, ratio)
+		}
+	}
+
+	if !hasRatio {
+		for _, axis := range normAxes {
+			geo.OutputShape[axis] = 0
+		}
+
+		return geo, nil
+	}
+
+	for _, axis := range normAxes {
+		if inputShape[axis] == 0 {
+			geo.OutputShape[axis] = 0
+			continue
+		}
+
+		outFloat := math.Round(commonScale * float64(inputShape[axis]))
+		if outFloat > float64(maxDim) {
+			return geo, fmt.Errorf("%w: Resize output dimension exceeds limit %d", graph.ErrLimit, maxDim)
+		}
+
+		geo.OutputShape[axis] = int64(outFloat)
+		geo.Scales[axis] = commonScale
+	}
+
+	return geo, nil
 }

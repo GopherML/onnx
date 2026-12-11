@@ -939,6 +939,31 @@ func checkSpecialAttrValue(opType string, attr *onnxpb.AttributeProto) (reason s
 				return fmt.Sprintf("Gelu approximate=%q unsupported", val)
 			}
 		}
+	case "Resize":
+		switch name {
+		case "mode":
+			val := string(attr.GetS())
+			if val == "cubic" {
+				return "Resize mode=\"cubic\" unsupported"
+			}
+
+			if val != "nearest" && val != "linear" {
+				return fmt.Sprintf("Resize mode=%q invalid", val)
+			}
+		case "coordinate_transformation_mode":
+			val := string(attr.GetS())
+			if val == "tf_crop_and_resize" {
+				return "Resize coordinate_transformation_mode=\"tf_crop_and_resize\" unsupported"
+			}
+		case "antialias":
+			if attr.GetI() != 0 {
+				return fmt.Sprintf("Resize antialias=%d unsupported (require 0)", attr.GetI())
+			}
+		case "exclude_outside":
+			if attr.GetI() != 0 {
+				return fmt.Sprintf("Resize exclude_outside=%d unsupported (require 0)", attr.GetI())
+			}
+		}
 	}
 
 	return ""
@@ -1034,7 +1059,13 @@ func acceptsOperatorInputDType(op string, schemaVersion int64, slot int, allowed
 			return true
 		case (op == "Reshape" || op == "Squeeze" || op == "Unsqueeze" || op == "Gather" || op == "Trilu") && slot == 1:
 			return true
+		case op == "Resize" && slot == 3:
+			return true
 		}
+	}
+
+	if op == "Resize" && slot == 3 {
+		return dt == int32(onnxpb.TensorProto_INT64)
 	}
 
 	if (op == "Reshape" || op == "Squeeze" || op == "Unsqueeze" || op == "Gather" || op == "Trilu") && slot == 1 {

@@ -200,6 +200,47 @@ func Test_Analyzer_GapClassifications(t *testing.T) {
 			},
 			wantLoadErrorSub: "unsupported",
 		},
+		{
+			name: "resize unsupported mode and antialias",
+			model: &onnxpb.ModelProto{
+				IrVersion: proto.Int64(9),
+				OpsetImport: []*onnxpb.OperatorSetIdProto{
+					{Domain: proto.String(""), Version: proto.Int64(19)},
+				},
+				Graph: &onnxpb.GraphProto{
+					Name: proto.String("resize_attr_probe"),
+					Input: []*onnxpb.ValueInfoProto{
+						tensorValueInfoFixed("x", onnxpb.TensorProto_FLOAT, []int64{1, 1, 2, 2}),
+					},
+					Output: []*onnxpb.ValueInfoProto{
+						tensorValueInfoFixed("y", onnxpb.TensorProto_FLOAT, []int64{1, 1, 4, 4}),
+					},
+					Node: []*onnxpb.NodeProto{
+						{
+							OpType: proto.String("Resize"),
+							Input:  []string{"x", "", "scales"},
+							Output: []string{"y"},
+							Attribute: []*onnxpb.AttributeProto{
+								{Name: proto.String("mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("cubic")},
+								{Name: proto.String("antialias"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)},
+							},
+						},
+					},
+					Initializer: []*onnxpb.TensorProto{
+						{
+							Name:      proto.String("scales"),
+							DataType:  proto.Int32(int32(onnxpb.TensorProto_FLOAT)),
+							Dims:      []int64{4},
+							FloatData: []float32{1, 1, 2, 2},
+						},
+					},
+				},
+			},
+			wantClassByOp: map[string]string{
+				"Resize": ClassUnsupportedAttr,
+			},
+			wantLoadErrorSub: "unsupported",
+		},
 	}
 
 	var (
