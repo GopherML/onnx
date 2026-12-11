@@ -1,0 +1,231 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/GopherML/onnx"
+)
+
+func Test_NewGoldenSuite_Errors(t *testing.T) {
+	dir := t.TempDir()
+
+	badJSON := filepath.Join(dir, "bad.json")
+	if err := os.WriteFile(badJSON, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	emptyIO := filepath.Join(dir, "empty.json")
+	if err := os.WriteFile(emptyIO, []byte(`{"model":"m.onnx","case":"c"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name string
+		path string
+		sub  string
+	}{
+		{name: "missing_file", path: filepath.Join(dir, "nope.json"), sub: "read golden"},
+		{name: "invalid_json", path: badJSON, sub: "decode golden"},
+		{name: "empty_inputs_outputs", path: emptyIO, sub: "inputs and outputs required"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := NewGoldenSuite(tt.path)
+			if err == nil || !strings.Contains(err.Error(), tt.sub) {
+				t.Fatalf("NewGoldenSuite(%q) err = %v, want substring %q", tt.path, err, tt.sub)
+			}
+		})
+	}
+}
+
+func Test_GoldenSuite_Verify_And_Compare(t *testing.T) {
+	modelPath := filepath.Join("..", "..", "testdata", "profile", "identity.onnx")
+	model, err := onnx.LoadFile(context.Background(), modelPath, onnx.Options{})
+	if err != nil {
+		t.Fatalf("onnx.LoadFile() err = %v", err)
+	}
+	defer func() { _ = model.Close() }()
+
+	t.Run("nil_model", func(t *testing.T) {
+		suite := &GoldenSuite{path: "g.json", Case: "nil"}
+		rep := suite.Verify(context.Background(), nil, "default", "cpu")
+		if rep.Error != "model is nil" {
+			t.Fatalf("Error = %q, want %q", rep.Error, "model is nil")
+		}
+	})
+
+	t.Run("bad_input_dtype", func(t *testing.T) {
+		suite := &GoldenSuite{
+			path:   "g.json",
+			Case:   "bad_in",
+			Inputs: []GoldenTensor{{Name: "x", DType: "float64"}},
+		}
+		rep := suite.Verify(context.Background(), model, "default", "cpu")
+		if !strings.Contains(rep.Error, "unsupported golden dtype") {
+			t.Fatalf("Error = %q, want unsupported golden dtype", rep.Error)
+		}
+	})
+
+	t.Run("session_run_error_wrong_input_name", func(t *testing.T) {
+		suite := &GoldenSuite{
+			path:    "g.json",
+			Case:    "bad_run",
+			Inputs:  []GoldenTensor{{Name: "wrong", DType: "float32", Shape: []int64{1}, Float32Data: []float32{1}}},
+			Outputs: []GoldenTensor{{Name: "y", DType: "float32", Shape: []int64{1}, Float32Data: []float32{1}}},
+		}
+		rep := suite.Verify(context.Background(), model, "default", "cpu")
+		if !strings.Contains(rep.Error, "session.Run:") {
+			t.Fatalf("Error = %q, want session.Run error", rep.Error)
+		}
+	})
+
+	t.Run("missing_expected_output", func(t *testing.T) {
+		suite := &GoldenSuite{
+			path:    "g.json",
+			Case:    "missing_out",
+			Inputs:  []GoldenTensor{{Name: "x", DType: "float32", Shape: []int64{1, 2}, Float32Data: []float32{1, 2}}},
+			Outputs: []GoldenTensor{{Name: "missing", DType: "float32", Shape: []int64{1, 2}, Float32Data: []float32{1, 2}}},
+		}
+		rep := suite.Verify(context.Background(), model, "default", "cpu")
+		if !strings.Contains(rep.Error, `missing output "missing"`) {
+			t.Fatalf("Error = %q, want missing output", rep.Error)
+		}
+	})
+
+	t.Run("output_mismatch_marks_parity_false", func(t *testing.T) {
+		suite := &GoldenSuite{
+			path:    "g.json",
+			Case:    "mismatch",
+			Inputs:  []GoldenTensor{{Name: "x", DType: "float32", Shape: []int64{1, 2}, Float32Data: []float32{1, 2}}},
+			Outputs: []GoldenTensor{{Name: "y", DType: "float32", Shape: []int64{1, 2}, Float32Data: []float32{1, 9}}},
+		}
+		rep := suite.Verify(context.Background(), model, "default", "cpu")
+		if rep.Error != "" || rep.Matched {
+			t.Fatalf("Verify() = (Matched=%t, Error=%q), want (false, empty)", rep.Matched, rep.Error)
+		}
+	})
+
+	t.Run("compare_output_shape_error", func(t *testing.T) {
+		suite := &GoldenSuite{
+			path:    "g.json",
+			Case:    "bad_shape",
+			Inputs:  []GoldenTensor{{Name: "x", DType: "float32", Shape: []int64{1, 2}, Float32Data: []float32{1, 2}}},
+			Outputs: []GoldenTensor{{Name: "y", DType: "float32", Shape: []int64{2, 1}, Float32Data: []float32{1, 2}}},
+		}
+		rep := suite.Verify(context.Background(), model, "default", "cpu")
+		if !strings.Contains(rep.Error, "shape mismatch") {
+			t.Fatalf("Error = %q, want shape mismatch", rep.Error)
+		}
+	})
+}
+
+func Test_Golden_AllDTypesAndCompareBranches(t *testing.T) {
+	f32, err := toONNXTensor(GoldenTensor{Name: "f32", DType: "float32", Shape: []int64{3}, Float32Data: []float32{float32(math.NaN()), 1.0, 2.0}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	i64, err := toONNXTensor(GoldenTensor{Name: "i64", DType: "int64", Shape: []int64{2}, Int64Data: []int64{10, 20}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	i32, err := toONNXTensor(GoldenTensor{Name: "i32", DType: "int32", Shape: []int64{2}, Int32Data: []int32{1, 2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f16, err := toONNXTensor(GoldenTensor{Name: "f16", DType: "float16", Shape: []int64{2}, Float16Data: []uint16{0x3c00, 0x4000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	b, err := toONNXTensor(GoldenTensor{Name: "b", DType: "bool", Shape: []int64{2}, BoolData: []bool{true, false}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Int64 exact and mismatch
+	s, err := compareTensor(GoldenTensor{Name: "i64", DType: "int64", Shape: []int64{2}, Int64Data: []int64{10, 22}}, i64)
+	if err != nil || s.Matched || s.MaxAbsDiff != 2 {
+		t.Fatalf("int64 mismatch = (%+v, %v)", s, err)
+	}
+
+	// Bool exact and mismatch
+	s, err = compareTensor(GoldenTensor{Name: "b", DType: "bool", Shape: []int64{2}, BoolData: []bool{true, false}}, b)
+	if err != nil || !s.Matched {
+		t.Fatalf("bool match = (%+v, %v)", s, err)
+	}
+
+	// Float32 with matching NaN vs non-NaN mismatch
+	s, err = compareTensor(GoldenTensor{Name: "f32", DType: "float32", Shape: []int64{3}, Float32Data: []float32{float32(math.NaN()), 1.0, 2.0}}, f32)
+	if err != nil || !s.Matched {
+		t.Fatalf("float32 NaN match = (%+v, %v)", s, err)
+	}
+
+	s, err = compareTensor(GoldenTensor{Name: "f32", DType: "float32", Shape: []int64{3}, Float32Data: []float32{0.0, 1.0, 2.0}}, f32)
+	if err != nil || s.Matched {
+		t.Fatalf("float32 NaN mismatch = (%+v, %v)", s, err)
+	}
+
+	// Dtype mismatches and unsupported expected dtype
+	mismatchCases := []struct {
+		name     string
+		expected GoldenTensor
+		actual   *onnx.Tensor
+		sub      string
+	}{
+		{name: "int64_mismatch", expected: GoldenTensor{DType: "int64", Shape: []int64{2}}, actual: i32, sub: "dtype mismatch"},
+		{name: "int32_mismatch", expected: GoldenTensor{DType: "int32", Shape: []int64{2}}, actual: i64, sub: "dtype mismatch"},
+		{name: "float16_mismatch", expected: GoldenTensor{DType: "float16", Shape: []int64{3}}, actual: f32, sub: "dtype mismatch"},
+		{name: "float32_mismatch", expected: GoldenTensor{DType: "float32", Shape: []int64{2}}, actual: f16, sub: "dtype mismatch"},
+		{name: "bool_mismatch", expected: GoldenTensor{DType: "bool", Shape: []int64{2}}, actual: i32, sub: "dtype mismatch"},
+		{name: "unsupported_dtype", expected: GoldenTensor{DType: "uint8", Shape: []int64{2}}, actual: i32, sub: "unsupported expected dtype"},
+	}
+
+	for _, tt := range mismatchCases {
+		t.Run(tt.name, func(t *testing.T) {
+			_, cmpErr := compareTensor(tt.expected, tt.actual)
+			if cmpErr == nil || !strings.Contains(cmpErr.Error(), tt.sub) {
+				t.Fatalf("compareTensor() err = %v, want %q", cmpErr, tt.sub)
+			}
+		})
+	}
+
+	// Slice length mismatch helpers
+	if _, err = compareIntSlice(OutputParitySummary{}, []int64{1}, []int64{1, 2}); err == nil {
+		t.Fatalf("expected compareIntSlice length mismatch")
+	}
+
+	if _, err = compareFloat32(OutputParitySummary{}, []float32{1}, []float32{1, 2}); err == nil {
+		t.Fatalf("expected compareFloat32 length mismatch")
+	}
+
+	// GoldenSuite round-trip save/load
+	raw, err := json.Marshal(GoldenSuite{
+		Model:   "m.onnx",
+		Case:    "ok",
+		Inputs:  []GoldenTensor{{Name: "x", DType: "int32", Shape: []int64{2}, Int32Data: []int32{1, 2}}},
+		Outputs: []GoldenTensor{{Name: "y", DType: "int32", Shape: []int64{2}, Int32Data: []int32{1, 2}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p := filepath.Join(t.TempDir(), "suite.json")
+	if err = os.WriteFile(p, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := NewGoldenSuite(p)
+	if err != nil || loaded.Case != "ok" {
+		t.Fatalf("NewGoldenSuite() = (%+v, %v)", loaded, err)
+	}
+}
