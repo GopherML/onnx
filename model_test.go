@@ -168,7 +168,7 @@ func TestLoadRejectsWholeModel(t *testing.T) {
 		node      bool
 	}{
 		{"opset low", func(model *onnxpb.ModelProto) { model.OpsetImport[0].Version = proto.Int64(10) }, ErrUnsupported, false},
-		{"opset high", func(model *onnxpb.ModelProto) { model.OpsetImport[0].Version = proto.Int64(21) }, ErrUnsupported, false},
+		{"opset high", func(model *onnxpb.ModelProto) { model.OpsetImport[0].Version = proto.Int64(22) }, ErrUnsupported, false},
 		{"ir low", func(model *onnxpb.ModelProto) { model.IrVersion = proto.Int64(5) }, ErrUnsupported, false},
 		{"ir high", func(model *onnxpb.ModelProto) { model.IrVersion = proto.Int64(11) }, ErrUnsupported, false},
 		{"missing input reference", func(model *onnxpb.ModelProto) { model.Graph.Node[0].Input[0] = "absent" }, ErrInvalidModel, false},

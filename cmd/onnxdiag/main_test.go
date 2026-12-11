@@ -131,8 +131,8 @@ func Test_Analyzer_GapClassifications(t *testing.T) {
 					},
 					Node: []*onnxpb.NodeProto{
 						{
-							OpType: proto.String("Less"),
-							Input:  []string{"ids", "ids"},
+							OpType: proto.String("NonZero"),
+							Input:  []string{"ids"},
 							Output: []string{"out"},
 						},
 						{
@@ -144,7 +144,7 @@ func Test_Analyzer_GapClassifications(t *testing.T) {
 				},
 			},
 			wantClassByOp: map[string]string{
-				"Less":     ClassUnsupportedOp,
+				"NonZero":  ClassUnsupportedOp,
 				"Identity": ClassUnsupportedOpset,
 			},
 			wantNonLeadingAxis: []int{1},

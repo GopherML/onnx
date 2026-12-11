@@ -1432,3 +1432,238 @@ func TestBoolCastAndShapeOperators(t *testing.T) {
 		assertBools(t, outputs[0].Tensor, []int64{4, 2}, []bool{true, false, false, true, true, false, false, true})
 	})
 }
+
+func TestSizeAndTriluOps(t *testing.T) {
+	t.Run("size", func(t *testing.T) {
+		tests := []struct {
+			name  string
+			opset int64
+			dt    int32
+			input *Tensor
+			want  int64
+		}{
+			{"float32_2d", 11, 1, floatTensor(t, []int64{2, 3}, []float32{1, 2, 3, 4, 5, 6}), 6},
+			{"int64_scalar", 21, 7, intTensor(t, nil, []int64{42}), 1},
+			{"bool_empty", 13, 9, boolTensorFixture(t, []int64{2, 0, 4}, nil), 0},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				wire := makeONNX12Model(
+					tt.opset,
+					[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("x", tt.dt, nil, false)},
+					[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 7, []int64{}, true)},
+					nil,
+					[]*onnxpb.NodeProto{{Name: proto.String("sz"), OpType: proto.String("Size"), Input: []string{"x"}, Output: []string{"y"}}},
+				)
+				setDynamicRank(wire.Graph.Input[0], tt.input.Rank())
+				sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+				out, err := sess.Run(context.Background(), map[string]*Tensor{"x": tt.input}, RunOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				assertInt64s(t, out[0].Tensor, []int64{}, []int64{tt.want})
+			})
+		}
+	})
+
+	t.Run("trilu_float32_int64_bool", func(t *testing.T) {
+		type testcase struct {
+			name      string
+			opset     int64
+			upper     *int64
+			k         *int64
+			input     *Tensor
+			wantShape []int64
+			wantF32   []float32
+			wantI64   []int64
+			wantBool  []bool
+		}
+
+		zero := int64(0)
+		one := int64(1)
+		negOne := int64(-1)
+		bigPos := int64(math.MaxInt64)
+		bigNeg := int64(math.MinInt64)
+
+		tests := []testcase{
+			{
+				name:      "float32_default_upper_no_k",
+				opset:     14,
+				input:     floatTensor(t, []int64{3, 3}, []float32{1, 2, 3, 4, 5, 6, 7, 8, 9}),
+				wantShape: []int64{3, 3},
+				wantF32:   []float32{1, 2, 3, 0, 5, 6, 0, 0, 9},
+			},
+			{
+				name:      "float32_upper_k1",
+				opset:     21,
+				upper:     &one,
+				k:         &one,
+				input:     floatTensor(t, []int64{3, 3}, []float32{1, 2, 3, 4, 5, 6, 7, 8, 9}),
+				wantShape: []int64{3, 3},
+				wantF32:   []float32{0, 2, 3, 0, 0, 6, 0, 0, 0},
+			},
+			{
+				name:      "float32_lower_k_neg1",
+				opset:     21,
+				upper:     &zero,
+				k:         &negOne,
+				input:     floatTensor(t, []int64{3, 3}, []float32{1, 2, 3, 4, 5, 6, 7, 8, 9}),
+				wantShape: []int64{3, 3},
+				wantF32:   []float32{0, 0, 0, 4, 0, 0, 7, 8, 0},
+			},
+			{
+				name:      "int64_batched_lower_k1",
+				opset:     17,
+				upper:     &zero,
+				k:         &one,
+				input:     intTensor(t, []int64{2, 2, 3}, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}),
+				wantShape: []int64{2, 2, 3},
+				wantI64:   []int64{1, 2, 0, 4, 5, 6, 7, 8, 0, 10, 11, 12},
+			},
+			{
+				name:      "bool_upper_k_neg1",
+				opset:     21,
+				upper:     &one,
+				k:         &negOne,
+				input:     boolTensorFixture(t, []int64{2, 2}, []bool{true, true, true, true}),
+				wantShape: []int64{2, 2},
+				wantBool:  []bool{true, true, true, true},
+			},
+			{
+				name:      "int64_extreme_k_min_max",
+				opset:     21,
+				upper:     &one,
+				k:         &bigPos,
+				input:     intTensor(t, []int64{2, 2}, []int64{1, 2, 3, 4}),
+				wantShape: []int64{2, 2},
+				wantI64:   []int64{0, 0, 0, 0},
+			},
+			{
+				name:      "int64_extreme_k_min_lower",
+				opset:     21,
+				upper:     &zero,
+				k:         &bigNeg,
+				input:     intTensor(t, []int64{2, 2}, []int64{1, 2, 3, 4}),
+				wantShape: []int64{2, 2},
+				wantI64:   []int64{0, 0, 0, 0},
+			},
+			{
+				name:      "empty_batched",
+				opset:     21,
+				upper:     &one,
+				input:     floatTensor(t, []int64{2, 0, 3}, nil),
+				wantShape: []int64{2, 0, 3},
+				wantF32:   []float32{},
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				dt := int32(onnxpb.TensorProto_FLOAT)
+				switch tt.input.DataType() {
+				case Int64:
+					dt = int32(onnxpb.TensorProto_INT64)
+				case Bool:
+					dt = int32(onnxpb.TensorProto_BOOL)
+				}
+
+				inInfos := []*onnxpb.ValueInfoProto{makeONNX12ValueInfo("x", dt, nil, false)}
+				setDynamicRank(inInfos[0], tt.input.Rank())
+				inNames := []string{"x"}
+				feed := map[string]*Tensor{"x": tt.input}
+				if tt.k != nil {
+					inInfos = append(inInfos, makeONNX12ValueInfo("k", 7, []int64{}, true))
+					inNames = append(inNames, "k")
+					feed["k"] = intTensor(t, nil, []int64{*tt.k})
+				}
+
+				var attrs []*onnxpb.AttributeProto
+				if tt.upper != nil {
+					attrs = append(attrs, &onnxpb.AttributeProto{Name: proto.String("upper"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(*tt.upper)})
+				}
+
+				outInfo := makeONNX12ValueInfo("y", dt, nil, false)
+				setDynamicRank(outInfo, tt.input.Rank())
+				wire := makeONNX12Model(
+					tt.opset,
+					inInfos,
+					[]*onnxpb.ValueInfoProto{outInfo},
+					nil,
+					[]*onnxpb.NodeProto{{Name: proto.String("trilu"), OpType: proto.String("Trilu"), Input: inNames, Output: []string{"y"}, Attribute: attrs}},
+				)
+
+				sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+				out, err := sess.Run(context.Background(), feed, RunOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				switch tt.input.DataType() {
+				case Float32:
+					assertFloats(t, out[0].Tensor, tt.wantShape, tt.wantF32)
+				case Int64:
+					assertInt64s(t, out[0].Tensor, tt.wantShape, tt.wantI64)
+				case Bool:
+					assertBools(t, out[0].Tensor, tt.wantShape, tt.wantBool)
+				}
+			})
+		}
+	})
+
+	t.Run("trilu_rejections", func(t *testing.T) {
+		wire13 := makeONNX12Model(
+			13,
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("x", 1, []int64{2, 2}, true)},
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 1, []int64{2, 2}, true)},
+			nil,
+			[]*onnxpb.NodeProto{{Name: proto.String("trilu"), OpType: proto.String("Trilu"), Input: []string{"x"}, Output: []string{"y"}}},
+		)
+		if model, err := LoadBytes(context.Background(), modelBytes(t, wire13), Options{}); model != nil || !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("Trilu opset 13 = %v, %v; want ErrUnsupported", model, err)
+		}
+
+		wireRank1 := makeONNX12Model(
+			14,
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("x", 1, []int64{4}, true)},
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 1, []int64{4}, true)},
+			nil,
+			[]*onnxpb.NodeProto{{Name: proto.String("trilu"), OpType: proto.String("Trilu"), Input: []string{"x"}, Output: []string{"y"}}},
+		)
+		if model, err := LoadBytes(context.Background(), modelBytes(t, wireRank1), Options{}); model != nil || !errors.Is(err, ErrInvalidModel) {
+			t.Fatalf("Trilu rank 1 = %v, %v; want ErrInvalidModel", model, err)
+		}
+
+		wireUpper2 := makeONNX12Model(
+			21,
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("x", 1, []int64{2, 2}, true)},
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 1, []int64{2, 2}, true)},
+			nil,
+			[]*onnxpb.NodeProto{{
+				Name:      proto.String("trilu"),
+				OpType:    proto.String("Trilu"),
+				Input:     []string{"x"},
+				Output:    []string{"y"},
+				Attribute: []*onnxpb.AttributeProto{{Name: proto.String("upper"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(2)}},
+			}},
+		)
+		if model, err := LoadBytes(context.Background(), modelBytes(t, wireUpper2), Options{}); model != nil || !errors.Is(err, ErrInvalidModel) {
+			t.Fatalf("Trilu upper=2 = %v, %v; want ErrInvalidModel", model, err)
+		}
+
+		wireBadK := makeONNX12Model(
+			21,
+			[]*onnxpb.ValueInfoProto{
+				makeONNX12ValueInfo("x", 1, []int64{2, 2}, true),
+				makeONNX12ValueInfo("k", 7, []int64{1}, true),
+			},
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 1, []int64{2, 2}, true)},
+			nil,
+			[]*onnxpb.NodeProto{{Name: proto.String("trilu"), OpType: proto.String("Trilu"), Input: []string{"x", "k"}, Output: []string{"y"}}},
+		)
+		if model, err := LoadBytes(context.Background(), modelBytes(t, wireBadK), Options{}); model != nil || !errors.Is(err, ErrInvalidModel) {
+			t.Fatalf("Trilu non-scalar k = %v, %v; want ErrInvalidModel", model, err)
+		}
+	})
+}

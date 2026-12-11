@@ -133,6 +133,34 @@ func hasPlanner(record capability.Record) (supported bool) {
 		return record.SchemaVersion == 11 || record.SchemaVersion == 13 || record.SchemaVersion == 19
 	case "Where":
 		return record.SchemaVersion == 9 || record.SchemaVersion == 16
+	case "Neg", "Reciprocal", "Abs", "Exp", "Log", "Floor":
+		return record.SchemaVersion == 6 || record.SchemaVersion == 13
+	case "Sin", "Cos":
+		return record.SchemaVersion == 7
+	case "HardSigmoid":
+		return record.SchemaVersion == 6
+	case "HardSwish":
+		return record.SchemaVersion == 14
+	case "Min", "Max":
+		return record.SchemaVersion == 8 || record.SchemaVersion == 12 || record.SchemaVersion == 13
+	case "Less", "Greater":
+		return record.SchemaVersion == 9 || record.SchemaVersion == 13
+	case "LessOrEqual", "GreaterOrEqual":
+		return record.SchemaVersion == 12 || record.SchemaVersion == 16
+	case "Not":
+		return record.SchemaVersion == 1
+	case "And", "Or":
+		return record.SchemaVersion == 7
+	case "Size":
+		return record.SchemaVersion == 1 || record.SchemaVersion == 13
+	case "Range":
+		return record.SchemaVersion == 11
+	case "ReduceSum":
+		return record.SchemaVersion == 11 || record.SchemaVersion == 13
+	case "ReduceMax", "ReduceMin":
+		return record.SchemaVersion == 11 || record.SchemaVersion == 12 || record.SchemaVersion == 13 || record.SchemaVersion == 18 || record.SchemaVersion == 20
+	case "Trilu":
+		return record.SchemaVersion == 14
 	}
 
 	return false

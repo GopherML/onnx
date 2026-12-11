@@ -12,8 +12,20 @@ import (
 // IsShapeOperator identifies the implemented shape and indexing handlers.
 func IsShapeOperator(operator string) (shape bool) {
 	switch operator {
-	case "Shape", "Flatten", "Transpose", "Reshape", "Squeeze", "Unsqueeze", "Gather", "Concat", "Slice", "ConstantOfShape", "Cast", "Pad", "Expand":
+	case "Shape", "Size", "Flatten", "Transpose", "Reshape", "Squeeze", "Unsqueeze", "Gather", "Concat", "Slice", "ConstantOfShape", "Cast", "Pad", "Expand", "Trilu":
 		return true
+	}
+	return false
+}
+
+// IsAxesInputReduce reports whether the reduction schema receives axes via
+// optional input[1] instead of an axes attribute.
+func IsAxesInputReduce(operator string, schemaVersion int64) (axesInput bool) {
+	switch operator {
+	case "ReduceSum":
+		return schemaVersion >= 13
+	case "ReduceMean", "ReduceMax", "ReduceMin":
+		return schemaVersion >= 18
 	}
 	return false
 }
@@ -407,6 +419,76 @@ func ResolveBroadcastShape(shapes ...[]int64) (shape []int64, err error) {
 	}
 
 	return shape, nil
+}
+
+// ResolveRangeFloat32 computes and bounds the element count of a float32 Range.
+func ResolveRangeFloat32(start, limit, delta float32, maxDim int64) (count int64, err error) {
+	if math.IsNaN(float64(start)) || math.IsNaN(float64(limit)) || math.IsNaN(float64(delta)) {
+		return 0, fmt.Errorf("%w: Range arguments must not be NaN", graph.ErrInvalidModel)
+	}
+
+	if delta == 0 {
+		return 0, fmt.Errorf("%w: Range delta must be nonzero", graph.ErrInvalidModel)
+	}
+
+	if math.IsInf(float64(start), 0) || math.IsInf(float64(limit), 0) {
+		return 0, fmt.Errorf("%w: Range start and limit must be finite", graph.ErrInvalidModel)
+	}
+
+	q := (float64(limit) - float64(start)) / float64(delta)
+	if math.IsNaN(q) {
+		return 0, fmt.Errorf("%w: Range element count is undefined", graph.ErrInvalidModel)
+	}
+
+	if q <= 0 {
+		return 0, nil
+	}
+
+	if math.IsInf(q, 1) {
+		return 0, fmt.Errorf("%w: Range output length overflows limit", graph.ErrLimit)
+	}
+
+	ceiled := math.Ceil(q)
+	if ceiled > float64(maxDim) {
+		return 0, fmt.Errorf("%w: Range output length exceeds limit %d", graph.ErrLimit, maxDim)
+	}
+
+	return int64(ceiled), nil
+}
+
+// ResolveRangeInt64 computes and bounds the exact element count of an int64 Range.
+func ResolveRangeInt64(start, limit, delta int64, maxDim int64) (count int64, err error) {
+	if delta == 0 {
+		return 0, fmt.Errorf("%w: Range delta must be nonzero", graph.ErrInvalidModel)
+	}
+
+	var (
+		diff uint64
+		step uint64
+	)
+
+	if delta > 0 {
+		if limit <= start {
+			return 0, nil
+		}
+
+		diff = uint64(limit) - uint64(start)
+		step = uint64(delta)
+	} else {
+		if limit >= start {
+			return 0, nil
+		}
+
+		diff = uint64(start) - uint64(limit)
+		step = uint64(-delta)
+	}
+
+	n := (diff-1)/step + 1
+	if maxDim < 0 || n > uint64(maxDim) {
+		return 0, fmt.Errorf("%w: Range output length %d exceeds limit %d", graph.ErrLimit, n, maxDim)
+	}
+
+	return int64(n), nil
 }
 
 func addInt64Checked(a, b int64) (sum int64, ok bool) {

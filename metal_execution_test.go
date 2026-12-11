@@ -6788,3 +6788,176 @@ func TestMetalSyntheticMiniLMAndViTSingleScope(t *testing.T) {
 		}
 	})
 }
+
+func TestMetalCompatOpsFallbackAndCorpusParity(t *testing.T) {
+	requireMetal(t)
+
+	t.Run("gpu_resident_to_cpu_fallback_ops_and_back", func(t *testing.T) {
+		// Relu (GPU) -> Exp -> Sin -> HardSwish -> Max(x, 0.25) -> ReduceSum -> Trilu -> Greater(0) -> Where -> Add (GPU)
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(10),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(21)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("metal_compat_fallback_chain"),
+				Input: []*onnxpb.ValueInfoProto{
+					tensorValueInfoFixedProto("x", onnxpb.TensorProto_FLOAT, []int64{2, 3, 3}),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					tensorValueInfoFixedProto("y", onnxpb.TensorProto_FLOAT, []int64{1, 3, 3}),
+					tensorValueInfoFixedProto("sz", onnxpb.TensorProto_INT64, []int64{}),
+					tensorValueInfoFixedProto("rng", onnxpb.TensorProto_INT64, []int64{3}),
+					tensorValueInfoFixedProto("logic_out", onnxpb.TensorProto_BOOL, []int64{2, 3, 3}),
+				},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("floor_val", nil, []float32{0.25}),
+					makeFloatInitializer("zero_f", nil, []float32{0.0}),
+					makeFloatInitializer("one_f", nil, []float32{1.0}),
+					{Name: proto.String("axes0"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{0}},
+					{Name: proto.String("k0"), DataType: proto.Int32(7), Int64Data: []int64{0}},
+					{Name: proto.String("r_start"), DataType: proto.Int32(7), Int64Data: []int64{0}},
+					{Name: proto.String("r_limit"), DataType: proto.Int32(7), Int64Data: []int64{3}},
+					{Name: proto.String("r_delta"), DataType: proto.Int32(7), Int64Data: []int64{1}},
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("gpu_relu"), OpType: proto.String("Relu"), Input: []string{"x"}, Output: []string{"r"}},
+					{Name: proto.String("sz_node"), OpType: proto.String("Size"), Input: []string{"r"}, Output: []string{"sz"}},
+					{Name: proto.String("rng_node"), OpType: proto.String("Range"), Input: []string{"r_start", "r_limit", "r_delta"}, Output: []string{"rng"}},
+					{Name: proto.String("exp_node"), OpType: proto.String("Exp"), Input: []string{"r"}, Output: []string{"e"}},
+					{Name: proto.String("sin_node"), OpType: proto.String("Sin"), Input: []string{"e"}, Output: []string{"s"}},
+					{Name: proto.String("hs_node"), OpType: proto.String("HardSwish"), Input: []string{"s"}, Output: []string{"hs"}},
+					{Name: proto.String("max_node"), OpType: proto.String("Max"), Input: []string{"hs", "floor_val"}, Output: []string{"mx"}},
+					{Name: proto.String("tr_node"), OpType: proto.String("Trilu"), Input: []string{"mx", "k0"}, Output: []string{"tr"}},
+					{Name: proto.String("gt_node"), OpType: proto.String("Greater"), Input: []string{"tr", "zero_f"}, Output: []string{"gt"}},
+					{Name: proto.String("not_node"), OpType: proto.String("Not"), Input: []string{"gt"}, Output: []string{"ngt"}},
+					{Name: proto.String("or_node"), OpType: proto.String("Or"), Input: []string{"gt", "ngt"}, Output: []string{"logic_out"}},
+					{Name: proto.String("wh_node"), OpType: proto.String("Where"), Input: []string{"logic_out", "tr", "zero_f"}, Output: []string{"sel"}},
+					{Name: proto.String("rsum"), OpType: proto.String("ReduceSum"), Input: []string{"sel", "axes0"}, Output: []string{"sum0"}},
+					{Name: proto.String("gpu_add"), OpType: proto.String("Add"), Input: []string{"sum0", "one_f"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		cpuSess := modelSession(t, loadedModel(t, data, Options{}))
+		gpuSess := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+		inputs := map[string]*Tensor{
+			"x": floatTensor(t, []int64{2, 3, 3}, deterministicFloats(18, 9501)),
+		}
+
+		cpuOut, err := cpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOut[:1], gpuOut[:1], 1e-5, 1e-5)
+		assertInt64s(t, gpuOut[1].Tensor, []int64{}, []int64{18})
+		assertInt64s(t, gpuOut[2].Tensor, []int64{3}, []int64{0, 1, 2})
+		wantLogic, err := cpuOut[3].Tensor.BoolValues()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assertBools(t, gpuOut[3].Tensor, cpuOut[3].Tensor.Shape(), wantLogic)
+
+		stats, err := gpuSess.GPUStats()
+		if err != nil || stats.HostFallbackOps == 0 || stats.HostDownloads == 0 || stats.DeviceOps == 0 {
+			t.Fatalf("expected mixed Metal GPU + CPU fallback stats, got %+v err=%v", stats, err)
+		}
+	})
+
+	t.Run("corpus_layer_normalization_default_axis_expanded_cpu_and_metal", func(t *testing.T) {
+		modelData, err := os.ReadFile("testdata/corpus/models/test_layer_normalization_default_axis_expanded.onnx")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Read corpus golden values (from corpus_values directory directly).
+		inX := readCorpusTensorPB(t, "testdata/corpus/values/test_layer_normalization_default_axis/input_0.pb")
+		inW := readCorpusTensorPB(t, "testdata/corpus/values/test_layer_normalization_default_axis/input_1.pb")
+		inB := readCorpusTensorPB(t, "testdata/corpus/values/test_layer_normalization_default_axis/input_2.pb")
+		wantY := readCorpusTensorPB(t, "testdata/corpus/values/test_layer_normalization_default_axis/output_0.pb")
+		wantMean := readCorpusTensorPB(t, "testdata/corpus/values/test_layer_normalization_default_axis/output_1.pb")
+		wantInvStd := readCorpusTensorPB(t, "testdata/corpus/values/test_layer_normalization_default_axis/output_2.pb")
+
+		inputs := map[string]*Tensor{"X": inX, "W": inW, "B": inB}
+		cpuSess := modelSession(t, loadedModel(t, modelData, Options{}))
+		gpuSess := modelSession(t, loadedModel(t, modelData, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+
+		cpuOut, err := cpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		wantAll := []NamedTensor{
+			{Name: "Y", Tensor: wantY},
+			{Name: "Mean", Tensor: wantMean},
+			{Name: "InvStdDev", Tensor: wantInvStd},
+		}
+		compareOutputsAgainstCPU(t, wantAll, cpuOut, 1e-4, 1e-4)
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-4, 1e-4)
+	})
+
+	t.Run("corpus_constant_pad_opset21_cpu_and_metal", func(t *testing.T) {
+		modelData, err := os.ReadFile("testdata/corpus/models/test_constant_pad.onnx")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cpuSess := modelSession(t, loadedModel(t, modelData, Options{}))
+		gpuSess := modelSession(t, loadedModel(t, modelData, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+
+		inputs := map[string]*Tensor{
+			"x":     floatTensor(t, []int64{1, 3, 4, 5}, deterministicFloats(60, 9601)),
+			"pads":  intTensor(t, []int64{8}, []int64{0, 0, 1, 3, 0, 0, 2, 4}),
+			"value": floatTensor(t, nil, []float32{3.5}),
+		}
+
+		cpuOut, err := cpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 0, 0)
+	})
+}
+
+func readCorpusTensorPB(t *testing.T, path string) (out *Tensor) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wire onnxpb.TensorProto
+	if err = proto.Unmarshal(raw, &wire); err != nil {
+		t.Fatal(err)
+	}
+
+	out = &Tensor{}
+	if len(wire.RawData) > 0 {
+		count := len(wire.RawData) / 4
+		vals := make([]float32, count)
+		for i := range vals {
+			vals[i] = math.Float32frombits(binary.LittleEndian.Uint32(wire.RawData[i*4 : (i+1)*4]))
+		}
+
+		return floatTensor(t, wire.Dims, vals)
+	}
+
+	return floatTensor(t, wire.Dims, wire.FloatData)
+}

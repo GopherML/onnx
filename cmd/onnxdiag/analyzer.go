@@ -455,7 +455,7 @@ func (a *Analyzer) collectBlockingGaps(report *Report) {
 		if !imp.ProfileAccepted {
 			report.BlockingGaps = append(report.BlockingGaps, BlockingGap{
 				Category: "ENVELOPE",
-				Detail:   fmt.Sprintf("opset import domain=%q version=%d rejected by profile (requires empty domain opset 11..20)", imp.Domain, imp.Version),
+				Detail:   fmt.Sprintf("opset import domain=%q version=%d rejected by profile (requires empty domain opset 11..21)", imp.Domain, imp.Version),
 			})
 		}
 	}
@@ -996,7 +996,7 @@ func checkNodeDTypes(node *onnxpb.NodeProto, record capability.Record, inTypes, 
 			continue
 		}
 
-		if !acceptsOperatorDTypeList(record.DataTypes, dt) {
+		if !acceptsOperatorOutputDType(op, record.DataTypes, dt) {
 			reasons = append(reasons, fmt.Sprintf("output[%d] dtype %s unsupported (allowed: %v)", slot, dtypeName(dt), record.DataTypes))
 		}
 	}
@@ -1004,10 +1004,23 @@ func checkNodeDTypes(node *onnxpb.NodeProto, record capability.Record, inTypes, 
 	return reasons
 }
 
+func acceptsOperatorOutputDType(op string, allowed []string, dt int32) (accepted bool) {
+	switch op {
+	case "Less", "LessOrEqual", "Greater", "GreaterOrEqual":
+		return dt == int32(onnxpb.TensorProto_BOOL)
+	case "Shape", "Size":
+		return dt == int32(onnxpb.TensorProto_INT64)
+	}
+
+	return acceptsOperatorDTypeList(allowed, dt)
+}
+
 func acceptsOperatorInputDType(op string, schemaVersion int64, slot int, allowed []string, dt int32) (accepted bool) {
 	if dt == int32(onnxpb.TensorProto_INT64) {
 		switch {
-		case op == "ReduceMean" && schemaVersion == 18 && slot == 1:
+		case (op == "ReduceMean" || op == "ReduceMax" || op == "ReduceMin") && schemaVersion >= 18 && slot == 1:
+			return true
+		case op == "ReduceSum" && schemaVersion >= 13 && slot == 1:
 			return true
 		case op == "Slice" && slot > 0:
 			return true
@@ -1019,12 +1032,20 @@ func acceptsOperatorInputDType(op string, schemaVersion int64, slot int, allowed
 			return true
 		case op == "Expand" && slot == 1:
 			return true
-		case (op == "Reshape" || op == "Squeeze" || op == "Unsqueeze" || op == "Gather") && slot == 1:
+		case (op == "Reshape" || op == "Squeeze" || op == "Unsqueeze" || op == "Gather" || op == "Trilu") && slot == 1:
 			return true
 		}
 	}
 
-	if (op == "Reshape" || op == "Squeeze" || op == "Unsqueeze" || op == "Gather") && slot == 1 {
+	if (op == "Reshape" || op == "Squeeze" || op == "Unsqueeze" || op == "Gather" || op == "Trilu") && slot == 1 {
+		return dt == int32(onnxpb.TensorProto_INT64)
+	}
+
+	if (op == "ReduceMean" || op == "ReduceMax" || op == "ReduceMin") && schemaVersion >= 18 && slot == 1 {
+		return dt == int32(onnxpb.TensorProto_INT64)
+	}
+
+	if op == "ReduceSum" && schemaVersion >= 13 && slot == 1 {
 		return dt == int32(onnxpb.TensorProto_INT64)
 	}
 
