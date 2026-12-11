@@ -9,18 +9,18 @@ import (
 	"github.com/GopherML/onnx/internal/operators"
 )
 
-func newWhereCall(step operators.Step, inputs []*tensor.Tensor, boolInputs []*boolTensor, limits Limits) (out *whereCall, err error) {
+func newWhereCall(step operators.Step, inputs []*tensor.Tensor, extInputs []extValue, limits Limits) (out *whereCall, err error) {
 	if len(inputs) != 3 {
 		return nil, fmt.Errorf("%w: Where requires three inputs", ErrInvalidModel)
 	}
 
-	condType, condShape, condBytes := valueSlotMeta(inputs[0], boolAt(boolInputs, 0))
+	condType, condShape, condBytes := valueSlotMeta(inputs[0], extAt(extInputs, 0))
 	if condType != Bool {
 		return nil, fmt.Errorf("%w: Where condition input must be bool", ErrInvalidModel)
 	}
 
-	xType, xShape, xBytes := valueSlotMeta(inputs[1], boolAt(boolInputs, 1))
-	yType, yShape, yBytes := valueSlotMeta(inputs[2], boolAt(boolInputs, 2))
+	xType, xShape, xBytes := valueSlotMeta(inputs[1], extAt(extInputs, 1))
+	yType, yShape, yBytes := valueSlotMeta(inputs[2], extAt(extInputs, 2))
 	if xType == Invalid || yType == Invalid {
 		return nil, fmt.Errorf("%w: Where requires valid X and Y inputs", ErrInvalidModel)
 	}
@@ -29,14 +29,14 @@ func newWhereCall(step operators.Step, inputs []*tensor.Tensor, boolInputs []*bo
 		return nil, fmt.Errorf("%w: Where X and Y input types differ (%v vs %v)", ErrInvalidModel, xType, yType)
 	}
 
-	if xType != Float32 && xType != Int64 && xType != Bool {
+	if !isSupportedShapeDataType(xType) {
 		return nil, fmt.Errorf("%w: Where input type %v unsupported", ErrInvalidModel, xType)
 	}
 
 	var c whereCall
 	c.step = step
 	c.inputs = inputs
-	c.boolInputs = boolInputs
+	c.extInputs = extInputs
 	c.dataType = xType
 	c.condShape = condShape
 	c.xShape = xShape
@@ -74,41 +74,54 @@ func newWhereCall(step operators.Step, inputs []*tensor.Tensor, boolInputs []*bo
 }
 
 type whereCall struct {
-	step       operators.Step
-	inputs     []*tensor.Tensor
-	boolInputs []*boolTensor
-	dataType   DataType
-	condShape  []int64
-	xShape     []int64
-	yShape     []int64
-	shape      []int64
-	elements   int64
-	bytes      int64
-	workspace  int64
+	step      operators.Step
+	inputs    []*tensor.Tensor
+	extInputs []extValue
+	dataType  DataType
+	condShape []int64
+	xShape    []int64
+	yShape    []int64
+	shape     []int64
+	elements  int64
+	bytes     int64
+	workspace int64
 }
 
-func (c *whereCall) run(ctx context.Context) (numeric *tensor.Tensor, boolOut *boolTensor, err error) {
+func (c *whereCall) run(ctx context.Context) (numeric *tensor.Tensor, extOut extValue, err error) {
 	if err = ctx.Err(); err != nil {
-		return nil, nil, err
+		return nil, extOut, err
 	}
 
 	if c.elements == 0 {
-		if c.dataType == Bool {
-			if boolOut, err = newZeroBoolTensor(c.shape); err != nil {
-				return nil, nil, fmt.Errorf("allocate Where bool destination: %w", err)
+		switch c.dataType {
+		case Bool:
+			if extOut.bools, err = newZeroBoolTensor(c.shape); err != nil {
+				return nil, extOut, fmt.Errorf("allocate Where bool destination: %w", err)
 			}
 
-			return nil, boolOut, ctx.Err()
+			return nil, extOut, ctx.Err()
+		case Int32:
+			if extOut.int32s, err = newZeroScalarTensor[int32](Int32, c.shape); err != nil {
+				return nil, extOut, fmt.Errorf("allocate Where int32 destination: %w", err)
+			}
+
+			return nil, extOut, ctx.Err()
+		case Float16:
+			if extOut.float16s, err = newZeroScalarTensor[uint16](Float16, c.shape); err != nil {
+				return nil, extOut, fmt.Errorf("allocate Where float16 destination: %w", err)
+			}
+
+			return nil, extOut, ctx.Err()
 		}
 
 		if numeric, err = tensor.New(c.dataType, c.shape); err != nil {
-			return nil, nil, fmt.Errorf("allocate Where destination: %w", err)
+			return nil, extOut, fmt.Errorf("allocate Where destination: %w", err)
 		}
 
-		return numeric, nil, ctx.Err()
+		return numeric, extOut, ctx.Err()
 	}
 
-	condVals := c.boolInputs[0].values
+	condVals := c.extInputs[0].bools.values
 	outLen := int(c.elements)
 
 	switch c.dataType {
@@ -120,22 +133,22 @@ func (c *whereCall) run(ctx context.Context) (numeric *tensor.Tensor, boolOut *b
 		)
 
 		if xVals, err = c.inputs[1].Float32Values(); err != nil {
-			return nil, nil, fmt.Errorf("%w: read Where float32 X input: %w", ErrInvalidModel, err)
+			return nil, extOut, fmt.Errorf("%w: read Where float32 X input: %w", ErrInvalidModel, err)
 		}
 
 		if yVals, err = c.inputs[2].Float32Values(); err != nil {
-			return nil, nil, fmt.Errorf("%w: read Where float32 Y input: %w", ErrInvalidModel, err)
+			return nil, extOut, fmt.Errorf("%w: read Where float32 Y input: %w", ErrInvalidModel, err)
 		}
 
 		if outVals, err = whereSlices(ctx, condVals, xVals, yVals, c.condShape, c.xShape, c.yShape, c.shape, outLen); err != nil {
-			return nil, nil, err
+			return nil, extOut, err
 		}
 
 		if numeric, err = tensor.FromFloat32(c.shape, outVals); err != nil {
-			return nil, nil, fmt.Errorf("construct Where float32 destination: %w", err)
+			return nil, extOut, fmt.Errorf("construct Where float32 destination: %w", err)
 		}
 
-		return numeric, nil, ctx.Err()
+		return numeric, extOut, ctx.Err()
 	case Int64:
 		var (
 			xVals   []int64
@@ -144,33 +157,50 @@ func (c *whereCall) run(ctx context.Context) (numeric *tensor.Tensor, boolOut *b
 		)
 
 		if xVals, err = c.inputs[1].Int64Values(); err != nil {
-			return nil, nil, fmt.Errorf("%w: read Where int64 X input: %w", ErrInvalidModel, err)
+			return nil, extOut, fmt.Errorf("%w: read Where int64 X input: %w", ErrInvalidModel, err)
 		}
 
 		if yVals, err = c.inputs[2].Int64Values(); err != nil {
-			return nil, nil, fmt.Errorf("%w: read Where int64 Y input: %w", ErrInvalidModel, err)
+			return nil, extOut, fmt.Errorf("%w: read Where int64 Y input: %w", ErrInvalidModel, err)
 		}
 
 		if outVals, err = whereSlices(ctx, condVals, xVals, yVals, c.condShape, c.xShape, c.yShape, c.shape, outLen); err != nil {
-			return nil, nil, err
+			return nil, extOut, err
 		}
 
 		if numeric, err = tensor.FromInt64(c.shape, outVals); err != nil {
-			return nil, nil, fmt.Errorf("construct Where int64 destination: %w", err)
+			return nil, extOut, fmt.Errorf("construct Where int64 destination: %w", err)
 		}
 
-		return numeric, nil, ctx.Err()
+		return numeric, extOut, ctx.Err()
+	case Int32:
+		var outVals []int32
+		if outVals, err = whereSlices(ctx, condVals, c.extInputs[1].int32s.values, c.extInputs[2].int32s.values, c.condShape, c.xShape, c.yShape, c.shape, outLen); err != nil {
+			return nil, extOut, err
+		}
+
+		extOut.int32s = newOwnedScalarTensor(Int32, c.shape, outVals)
+		return nil, extOut, ctx.Err()
+	case Float16:
+		var outVals []uint16
+		if outVals, err = whereSlices(ctx, condVals, c.extInputs[1].float16s.values, c.extInputs[2].float16s.values, c.condShape, c.xShape, c.yShape, c.shape, outLen); err != nil {
+			return nil, extOut, err
+		}
+
+		extOut.float16s = newOwnedScalarTensor(Float16, c.shape, outVals)
+		return nil, extOut, ctx.Err()
 	default:
 		var outVals []bool
-		if outVals, err = whereSlices(ctx, condVals, c.boolInputs[1].values, c.boolInputs[2].values, c.condShape, c.xShape, c.yShape, c.shape, outLen); err != nil {
-			return nil, nil, err
+		if outVals, err = whereSlices(ctx, condVals, c.extInputs[1].bools.values, c.extInputs[2].bools.values, c.condShape, c.xShape, c.yShape, c.shape, outLen); err != nil {
+			return nil, extOut, err
 		}
 
-		return nil, newOwnedBoolTensor(c.shape, outVals), ctx.Err()
+		extOut.bools = newOwnedBoolTensor(c.shape, outVals)
+		return nil, extOut, ctx.Err()
 	}
 }
 
-func whereSlices[T float32 | int64 | bool](
+func whereSlices[T float32 | int64 | bool | int32 | uint16](
 	ctx context.Context,
 	condVals []bool,
 	xVals []T,

@@ -3078,7 +3078,7 @@ func (m *metalEvaluation) materialize(e *evaluation, valueIndex int) (out *tenso
 
 func (m *metalEvaluation) materializeInputs(e *evaluation, step operators.Step) (err error) {
 	for _, valueIndex := range step.Inputs {
-		if valueIndex < 0 || e.storage.values[valueIndex] != nil {
+		if valueIndex < 0 || e.storage.values[valueIndex] != nil || (e.storage.ext != nil && !e.storage.ext[valueIndex].isZero()) {
 			continue
 		}
 
@@ -3204,8 +3204,8 @@ func (m *metalEvaluation) valueMeta(e *evaluation, valueIndex int) (dataType Dat
 		return e.storage.values[valueIndex].DataType(), e.storage.values[valueIndex].Shape()
 	}
 
-	if e.storage.bools != nil && e.storage.bools[valueIndex] != nil {
-		return Bool, e.storage.bools[valueIndex].shapeCopy()
+	if e.storage.ext != nil && !e.storage.ext[valueIndex].isZero() {
+		return e.storage.ext[valueIndex].dataType(), e.storage.ext[valueIndex].shapeCopy()
 	}
 
 	return Invalid, nil

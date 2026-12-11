@@ -14,4 +14,8 @@ const (
 	Int64 = tensor.Int64
 	// Bool stores boolean values without numeric conversion.
 	Bool DataType = 3
+	// Int32 stores signed 32-bit integers without conversion.
+	Int32 DataType = 4
+	// Float16 stores IEEE 754 binary16 bit patterns as uint16 values.
+	Float16 DataType = 5
 )

@@ -88,6 +88,10 @@ func readInfo(wire *onnxpb.ValueInfoProto, required, input bool, limits Limits) 
 		info.DataType = tensor.Int64
 	case int32(onnxpb.TensorProto_BOOL):
 		info.DataType = Bool
+	case int32(onnxpb.TensorProto_INT32):
+		info.DataType = Int32
+	case int32(onnxpb.TensorProto_FLOAT16):
+		info.DataType = Float16
 	case int32(onnxpb.TensorProto_UNDEFINED):
 		return info, fmt.Errorf("%w: tensor element type required", ErrInvalidModel)
 	default:

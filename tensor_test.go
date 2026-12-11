@@ -29,6 +29,12 @@ func TestTensorConstruction(t *testing.T) {
 		{name: "bool scalar", dataType: onnx.Bool, elements: 1, bytes: 1},
 		{name: "bool empty", dataType: onnx.Bool, shape: []int64{0, 3}},
 		{name: "bool matrix", dataType: onnx.Bool, shape: []int64{2, 3}, elements: 6, bytes: 6},
+		{name: "int32 scalar", dataType: onnx.Int32, elements: 1, bytes: 4},
+		{name: "int32 empty", dataType: onnx.Int32, shape: []int64{0, 3}},
+		{name: "int32 matrix", dataType: onnx.Int32, shape: []int64{2, 3}, elements: 6, bytes: 24},
+		{name: "float16 scalar", dataType: onnx.Float16, elements: 1, bytes: 2},
+		{name: "float16 empty", dataType: onnx.Float16, shape: []int64{0, 3}},
+		{name: "float16 matrix", dataType: onnx.Float16, shape: []int64{2, 3}, elements: 6, bytes: 12},
 	}
 
 	for _, tt := range tests {
@@ -87,6 +93,40 @@ func TestTensorConstruction(t *testing.T) {
 
 				if _, err = value.Int64Values(); !errors.Is(err, onnx.ErrInvalidArgument) {
 					t.Fatalf("integer accessor accepted bool storage: %v", err)
+				}
+
+				return
+			}
+
+			if tt.dataType == onnx.Int32 {
+				var int32s []int32
+				if int32s, err = value.Int32Values(); err != nil {
+					t.Fatal(err)
+				}
+
+				if !reflect.DeepEqual(int32s, make([]int32, tt.elements)) {
+					t.Fatalf("nonzero initial int32 values: %v", int32s)
+				}
+
+				if _, err = value.Float32Values(); !errors.Is(err, onnx.ErrInvalidArgument) {
+					t.Fatalf("float accessor accepted int32 storage: %v", err)
+				}
+
+				return
+			}
+
+			if tt.dataType == onnx.Float16 {
+				var bits []uint16
+				if bits, err = value.Float16Values(); err != nil {
+					t.Fatal(err)
+				}
+
+				if !reflect.DeepEqual(bits, make([]uint16, tt.elements)) {
+					t.Fatalf("nonzero initial float16 bits: %v", bits)
+				}
+
+				if _, err = value.Int32Values(); !errors.Is(err, onnx.ErrInvalidArgument) {
+					t.Fatalf("int32 accessor accepted float16 storage: %v", err)
 				}
 
 				return
@@ -449,6 +489,64 @@ func TestTensorBoolTypedAndOwnership(t *testing.T) {
 	} {
 		if badVal, badErr := bad(); badVal != nil || !errors.Is(badErr, onnx.ErrInvalidArgument) {
 			t.Fatalf("invalid bool tensor = %v, %v; want ErrInvalidArgument", badVal, badErr)
+		}
+	}
+}
+
+func TestTensorInt32AndFloat16API(t *testing.T) {
+	iShape := []int64{2, 2}
+	iInput := []int32{-7, 0, 42, math.MaxInt32}
+	iTensor, err := onnx.NewInt32(iShape, iInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	iInput[0] = 99
+	iShape[0] = 99
+	if !reflect.DeepEqual(iTensor.Shape(), []int64{2, 2}) || iTensor.ByteSize() != 16 || iTensor.Len() != 4 {
+		t.Fatalf("int32 tensor metadata mutated: shape=%v bytes=%d len=%d", iTensor.Shape(), iTensor.ByteSize(), iTensor.Len())
+	}
+
+	gotI, err := iTensor.Int32Values()
+	if err != nil || !reflect.DeepEqual(gotI, []int32{-7, 0, 42, math.MaxInt32}) {
+		t.Fatalf("Int32Values = %v, %v", gotI, err)
+	}
+
+	gotI[0] = 123
+	if gotI2, err2 := iTensor.Int32Values(); err2 != nil || !reflect.DeepEqual(gotI2, []int32{-7, 0, 42, math.MaxInt32}) {
+		t.Fatalf("Int32Values borrowed storage: %v, %v", gotI2, err2)
+	}
+
+	f16Shape := []int64{2, 2}
+	f16Input := []uint16{0x0000, 0x8000, 0x3C00, 0x7E00}
+	f16Tensor, err := onnx.NewFloat16(f16Shape, f16Input)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f16Input[0] = 0x3C00
+	f16Shape[0] = 99
+	if !reflect.DeepEqual(f16Tensor.Shape(), []int64{2, 2}) || f16Tensor.ByteSize() != 8 || f16Tensor.Len() != 4 {
+		t.Fatalf("float16 tensor metadata mutated: shape=%v bytes=%d len=%d", f16Tensor.Shape(), f16Tensor.ByteSize(), f16Tensor.Len())
+	}
+
+	gotF16, err := f16Tensor.Float16Values()
+	if err != nil || !reflect.DeepEqual(gotF16, []uint16{0x0000, 0x8000, 0x3C00, 0x7E00}) {
+		t.Fatalf("Float16Values = %v, %v", gotF16, err)
+	}
+
+	for _, bad := range []func() (*onnx.Tensor, error){
+		func() (*onnx.Tensor, error) { return onnx.NewInt32(nil, nil) },
+		func() (*onnx.Tensor, error) { return onnx.NewInt32([]int64{2}, []int32{1}) },
+		func() (*onnx.Tensor, error) { return onnx.NewInt32([]int64{-1}, nil) },
+		func() (*onnx.Tensor, error) { return onnx.NewTensor(onnx.Int32, []int64{math.MaxInt64 / 2}) },
+		func() (*onnx.Tensor, error) { return onnx.NewFloat16(nil, nil) },
+		func() (*onnx.Tensor, error) { return onnx.NewFloat16([]int64{2}, []uint16{0x3C00}) },
+		func() (*onnx.Tensor, error) { return onnx.NewFloat16([]int64{-1}, nil) },
+		func() (*onnx.Tensor, error) { return onnx.NewTensor(onnx.Float16, []int64{math.MaxInt64}) },
+	} {
+		if badVal, badErr := bad(); badVal != nil || !errors.Is(badErr, onnx.ErrInvalidArgument) {
+			t.Fatalf("invalid int32/float16 tensor = %v, %v; want ErrInvalidArgument", badVal, badErr)
 		}
 	}
 }

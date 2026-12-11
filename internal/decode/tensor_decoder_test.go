@@ -680,3 +680,153 @@ func TestTensorDecoderBool(t *testing.T) {
 		t.Fatalf("Decode(BOOL) = %v, %v; want ErrUnsupported", numeric, decodeErr)
 	}
 }
+
+func TestDecodeInt32AndFloat16(t *testing.T) {
+	ctx := context.Background()
+
+	type testcase struct {
+		name        string
+		wire        *onnxpb.TensorProto
+		resolver    ExternalDataResolver
+		wantType    tensor.DataType
+		wantShape   []int64
+		wantInt32   []int32
+		wantFloat16 []uint16
+		wantErr     error
+	}
+
+	tests := []testcase{
+		{
+			name: "int32_raw_le",
+			wire: &onnxpb.TensorProto{
+				DataType: proto.Int32(int32(onnxpb.TensorProto_INT32)),
+				Dims:     []int64{2},
+				RawData:  []byte{0xff, 0xff, 0xff, 0xff, 0x2a, 0x00, 0x00, 0x00},
+			},
+			wantType:  Int32,
+			wantShape: []int64{2},
+			wantInt32: []int32{-1, 42},
+		},
+		{
+			name: "int32_typed_data",
+			wire: &onnxpb.TensorProto{
+				DataType:  proto.Int32(int32(onnxpb.TensorProto_INT32)),
+				Dims:      []int64{1, 3},
+				Int32Data: []int32{-100, 0, 123456},
+			},
+			wantType:  Int32,
+			wantShape: []int64{1, 3},
+			wantInt32: []int32{-100, 0, 123456},
+		},
+		{
+			name: "int32_empty",
+			wire: &onnxpb.TensorProto{
+				DataType: proto.Int32(int32(onnxpb.TensorProto_INT32)),
+				Dims:     []int64{0, 2},
+			},
+			wantType:  Int32,
+			wantShape: []int64{0, 2},
+			wantInt32: []int32{},
+		},
+		{
+			name: "float16_raw_le",
+			wire: &onnxpb.TensorProto{
+				DataType: proto.Int32(int32(onnxpb.TensorProto_FLOAT16)),
+				Dims:     []int64{3},
+				RawData:  []byte{0x00, 0x3c, 0x00, 0x80, 0x00, 0x7e},
+			},
+			wantType:    Float16,
+			wantShape:   []int64{3},
+			wantFloat16: []uint16{0x3c00, 0x8000, 0x7e00},
+		},
+		{
+			name: "float16_int32_data_low16",
+			wire: &onnxpb.TensorProto{
+				DataType:  proto.Int32(int32(onnxpb.TensorProto_FLOAT16)),
+				Dims:      []int64{2},
+				Int32Data: []int32{0x3c00, 0x7c00},
+			},
+			wantType:    Float16,
+			wantShape:   []int64{2},
+			wantFloat16: []uint16{0x3c00, 0x7c00},
+		},
+		{
+			name: "float16_external",
+			wire: &onnxpb.TensorProto{
+				DataType:     proto.Int32(int32(onnxpb.TensorProto_FLOAT16)),
+				Dims:         []int64{2},
+				DataLocation: onnxpb.TensorProto_EXTERNAL.Enum(),
+				ExternalData: []*onnxpb.StringStringEntryProto{
+					{Key: proto.String("location"), Value: proto.String("w.bin")},
+					{Key: proto.String("offset"), Value: proto.String("0")},
+					{Key: proto.String("length"), Value: proto.String("4")},
+				},
+			},
+			resolver:    &rangeResolver{reader: &rangeReader{data: []byte{0x00, 0x3c, 0x00, 0xc0}}},
+			wantType:    Float16,
+			wantShape:   []int64{2},
+			wantFloat16: []uint16{0x3c00, 0xc000},
+		},
+		{
+			name: "int32_raw_length_mismatch",
+			wire: &onnxpb.TensorProto{
+				DataType: proto.Int32(int32(onnxpb.TensorProto_INT32)),
+				Dims:     []int64{2},
+				RawData:  []byte{1, 2, 3, 4},
+			},
+			wantErr: ErrInvalidTensor,
+		},
+		{
+			name: "float16_raw_length_mismatch",
+			wire: &onnxpb.TensorProto{
+				DataType: proto.Int32(int32(onnxpb.TensorProto_FLOAT16)),
+				Dims:     []int64{2},
+				RawData:  []byte{1, 2},
+			},
+			wantErr: ErrInvalidTensor,
+		},
+		{
+			name: "float16_incompatible_float_data",
+			wire: &onnxpb.TensorProto{
+				DataType:  proto.Int32(int32(onnxpb.TensorProto_FLOAT16)),
+				Dims:      []int64{1},
+				FloatData: []float32{1.0},
+			},
+			wantErr: ErrInvalidTensor,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			decoder, err := NewTensorDecoderWithResolver(ctx, tt.wire, 16, TensorLimits{}, tt.resolver)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			decoded, err := decoder.DecodeTensor(ctx, tt.wire)
+			if tt.wantErr != nil {
+				if !errors.Is(err, tt.wantErr) {
+					t.Fatalf("DecodeTensor error = %v, want %v", err, tt.wantErr)
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("DecodeTensor error = %v", err)
+			}
+
+			if decoded.DataType != tt.wantType || !reflect.DeepEqual(decoded.Shape, tt.wantShape) {
+				t.Fatalf("DecodeTensor meta = (%v, %v), want (%v, %v)", decoded.DataType, decoded.Shape, tt.wantType, tt.wantShape)
+			}
+
+			if tt.wantInt32 != nil && !reflect.DeepEqual(decoded.Int32s, tt.wantInt32) {
+				t.Fatalf("Int32s = %v, want %v", decoded.Int32s, tt.wantInt32)
+			}
+
+			if tt.wantFloat16 != nil && !reflect.DeepEqual(decoded.Float16s, tt.wantFloat16) {
+				t.Fatalf("Float16s = %v, want %v", decoded.Float16s, tt.wantFloat16)
+			}
+		})
+	}
+}

@@ -2582,3 +2582,80 @@ func TestReduceSumMaxMinOps(t *testing.T) {
 		}
 	})
 }
+
+func TestInt32ArithmeticAndMinMax(t *testing.T) {
+	t.Run("binary_unary_minmax", func(t *testing.T) {
+		wire := makeONNX12Model(
+			21,
+			[]*onnxpb.ValueInfoProto{
+				makeONNX12ValueInfo("a", 6, []int64{2, 2}, true),
+				makeONNX12ValueInfo("b", 6, []int64{1, 2}, true),
+			},
+			[]*onnxpb.ValueInfoProto{
+				makeONNX12ValueInfo("add_y", 6, []int64{2, 2}, true),
+				makeONNX12ValueInfo("sub_y", 6, []int64{2, 2}, true),
+				makeONNX12ValueInfo("mul_y", 6, []int64{2, 2}, true),
+				makeONNX12ValueInfo("div_y", 6, []int64{2, 2}, true),
+				makeONNX12ValueInfo("neg_y", 6, []int64{2, 2}, true),
+				makeONNX12ValueInfo("abs_y", 6, []int64{2, 2}, true),
+				makeONNX12ValueInfo("min_y", 6, []int64{2, 2}, true),
+				makeONNX12ValueInfo("max_y", 6, []int64{2, 2}, true),
+			},
+			nil,
+			[]*onnxpb.NodeProto{
+				{Name: proto.String("add"), OpType: proto.String("Add"), Input: []string{"a", "b"}, Output: []string{"add_y"}},
+				{Name: proto.String("sub"), OpType: proto.String("Sub"), Input: []string{"a", "b"}, Output: []string{"sub_y"}},
+				{Name: proto.String("mul"), OpType: proto.String("Mul"), Input: []string{"a", "b"}, Output: []string{"mul_y"}},
+				{Name: proto.String("div"), OpType: proto.String("Div"), Input: []string{"a", "b"}, Output: []string{"div_y"}},
+				{Name: proto.String("neg"), OpType: proto.String("Neg"), Input: []string{"a"}, Output: []string{"neg_y"}},
+				{Name: proto.String("abs"), OpType: proto.String("Abs"), Input: []string{"a"}, Output: []string{"abs_y"}},
+				{Name: proto.String("mn"), OpType: proto.String("Min"), Input: []string{"a", "b"}, Output: []string{"min_y"}},
+				{Name: proto.String("mx"), OpType: proto.String("Max"), Input: []string{"a", "b"}, Output: []string{"max_y"}},
+			},
+		)
+		sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+		out, err := sess.Run(context.Background(), map[string]*Tensor{
+			"a": int32TensorFixture(t, []int64{2, 2}, []int32{-7, 8, -3, 12}),
+			"b": int32TensorFixture(t, []int64{1, 2}, []int32{2, -3}),
+		}, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assertInt32s(t, out[0].Tensor, []int64{2, 2}, []int32{-5, 5, -1, 9})
+		assertInt32s(t, out[1].Tensor, []int64{2, 2}, []int32{-9, 11, -5, 15})
+		assertInt32s(t, out[2].Tensor, []int64{2, 2}, []int32{-14, -24, -6, -36})
+		assertInt32s(t, out[3].Tensor, []int64{2, 2}, []int32{-3, -2, -1, -4})
+		assertInt32s(t, out[4].Tensor, []int64{2, 2}, []int32{7, -8, 3, -12})
+		assertInt32s(t, out[5].Tensor, []int64{2, 2}, []int32{7, 8, 3, 12})
+		assertInt32s(t, out[6].Tensor, []int64{2, 2}, []int32{-7, -3, -3, -3})
+		assertInt32s(t, out[7].Tensor, []int64{2, 2}, []int32{2, 8, 2, 12})
+	})
+
+	t.Run("div_by_zero_and_minint32_overflow", func(t *testing.T) {
+		wire := makeONNX12Model(
+			21,
+			[]*onnxpb.ValueInfoProto{
+				makeONNX12ValueInfo("a", 6, []int64{1}, true),
+				makeONNX12ValueInfo("b", 6, []int64{1}, true),
+			},
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 6, []int64{1}, true)},
+			nil,
+			[]*onnxpb.NodeProto{{Name: proto.String("div"), OpType: proto.String("Div"), Input: []string{"a", "b"}, Output: []string{"y"}}},
+		)
+		sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+		if _, err := sess.Run(context.Background(), map[string]*Tensor{
+			"a": int32TensorFixture(t, []int64{1}, []int32{5}),
+			"b": int32TensorFixture(t, []int64{1}, []int32{0}),
+		}, RunOptions{}); !errors.Is(err, ErrInvalidModel) {
+			t.Fatalf("int32 div by zero = %v, want ErrInvalidModel", err)
+		}
+
+		if _, err := sess.Run(context.Background(), map[string]*Tensor{
+			"a": int32TensorFixture(t, []int64{1}, []int32{math.MinInt32}),
+			"b": int32TensorFixture(t, []int64{1}, []int32{-1}),
+		}, RunOptions{}); !errors.Is(err, ErrInvalidModel) {
+			t.Fatalf("int32 MinInt32 / -1 = %v, want ErrInvalidModel", err)
+		}
+	})
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"os"
 	"slices"
 	"testing"
 
@@ -1665,5 +1666,356 @@ func TestSizeAndTriluOps(t *testing.T) {
 		if model, err := LoadBytes(context.Background(), modelBytes(t, wireBadK), Options{}); model != nil || !errors.Is(err, ErrInvalidModel) {
 			t.Fatalf("Trilu non-scalar k = %v, %v; want ErrInvalidModel", model, err)
 		}
+	})
+}
+
+func int32TensorFixture(t *testing.T, shape []int64, values []int32) (out *Tensor) {
+	t.Helper()
+	var err error
+	if out, err = NewInt32(shape, values); err != nil {
+		t.Fatal(err)
+	}
+
+	return out
+}
+
+func float16TensorFixture(t *testing.T, shape []int64, bits []uint16) (out *Tensor) {
+	t.Helper()
+	var err error
+	if out, err = NewFloat16(shape, bits); err != nil {
+		t.Fatal(err)
+	}
+
+	return out
+}
+
+func assertFloat32Bits(t *testing.T, tensor *Tensor, wantShape []int64, wantBits []uint32) {
+	t.Helper()
+	if tensor.DataType() != Float32 {
+		t.Fatalf("dtype = %v, want Float32", tensor.DataType())
+	}
+
+	if !slices.Equal(tensor.Shape(), wantShape) {
+		t.Fatalf("shape = %v, want %v", tensor.Shape(), wantShape)
+	}
+
+	got, err := tensor.Float32Values()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(got) != len(wantBits) {
+		t.Fatalf("len = %d, want %d", len(got), len(wantBits))
+	}
+
+	for i, v := range got {
+		if math.Float32bits(v) != wantBits[i] {
+			t.Fatalf("float32[%d] bits = 0x%08x, want 0x%08x", i, math.Float32bits(v), wantBits[i])
+		}
+	}
+}
+
+func assertInt32s(t *testing.T, tensor *Tensor, wantShape []int64, wantValues []int32) {
+	t.Helper()
+	if tensor.DataType() != Int32 {
+		t.Fatalf("dtype = %v, want Int32", tensor.DataType())
+	}
+
+	if !slices.Equal(tensor.Shape(), wantShape) {
+		t.Fatalf("shape = %v, want %v", tensor.Shape(), wantShape)
+	}
+
+	got, err := tensor.Int32Values()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !slices.Equal(got, wantValues) {
+		t.Fatalf("int32 values = %v, want %v", got, wantValues)
+	}
+}
+
+func assertFloat16Bits(t *testing.T, tensor *Tensor, wantShape []int64, wantBits []uint16) {
+	t.Helper()
+	if tensor.DataType() != Float16 {
+		t.Fatalf("dtype = %v, want Float16", tensor.DataType())
+	}
+
+	if !slices.Equal(tensor.Shape(), wantShape) {
+		t.Fatalf("shape = %v, want %v", tensor.Shape(), wantShape)
+	}
+
+	got, err := tensor.Float16Values()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !slices.Equal(got, wantBits) {
+		t.Fatalf("float16 bits = %#x, want %#x", got, wantBits)
+	}
+}
+
+func TestCast5x5MatrixAndSaturateAndCorpus(t *testing.T) {
+	onnxType := func(dt DataType) int32 {
+		switch dt {
+		case Float32:
+			return 1
+		case Int32:
+			return 6
+		case Int64:
+			return 7
+		case Bool:
+			return 9
+		case Float16:
+			return 10
+		default:
+			t.Fatalf("unexpected dt %v", dt)
+			return 0
+		}
+	}
+
+	runCastCase := func(opset int64, src *Tensor, dstType DataType, attrs ...*onnxpb.AttributeProto) *Tensor {
+		t.Helper()
+		allAttrs := []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(int64(onnxType(dstType)))}}
+		allAttrs = append(allAttrs, attrs...)
+		wire := makeONNX12Model(
+			opset,
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("x", onnxType(src.DataType()), nil, false)},
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", onnxType(dstType), nil, false)},
+			nil,
+			[]*onnxpb.NodeProto{{Name: proto.String("cast"), OpType: proto.String("Cast"), Input: []string{"x"}, Output: []string{"y"}, Attribute: allAttrs}},
+		)
+		setDynamicRank(wire.Graph.Input[0], src.Rank())
+		sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+		out, err := sess.Run(context.Background(), map[string]*Tensor{"x": src}, RunOptions{})
+		if err != nil {
+			t.Fatalf("Cast(%v -> %v) err = %v", src.DataType(), dstType, err)
+		}
+
+		return out[0].Tensor
+	}
+
+	// Full 5x5 matrix across {Float32, Float16, Int64, Int32, Bool}.
+	f32In := floatTensor(t, []int64{4}, []float32{0, -1.75, 2.5, 65520})
+	f16In := float16TensorFixture(t, []int64{4}, []uint16{0x8000, 0xBF00, 0x4100, 0x7E00}) // -0.0, -1.75, 2.5, NaN
+	i64In := intTensor(t, []int64{4}, []int64{0, -3, 7, 1<<32 + 5})
+	i32In := int32TensorFixture(t, []int64{4}, []int32{0, -3, 7, 65520})
+	bIn := boolTensorFixture(t, []int64{4}, []bool{false, true, true, false})
+
+	t.Run("from_float32", func(t *testing.T) {
+		assertFloat32Bits(t, runCastCase(21, floatTensor(t, []int64{2}, []float32{math.Float32frombits(0x80000000), math.Float32frombits(0x7fc00001)}), Float32), []int64{2}, []uint32{0x80000000, 0x7fc00001})
+		assertFloat16Bits(t, runCastCase(21, f32In, Float16), []int64{4}, []uint16{0x0000, 0xBF00, 0x4100, 0x7C00})
+		assertInt64s(t, runCastCase(21, floatTensor(t, []int64{4}, []float32{0, -1.75, 2.5, 10}), Int64), []int64{4}, []int64{0, -1, 2, 10})
+		assertInt32s(t, runCastCase(21, floatTensor(t, []int64{4}, []float32{0, -1.75, 2.5, -42.9}), Int32), []int64{4}, []int32{0, -1, 2, -42})
+		assertBools(t, runCastCase(21, floatTensor(t, []int64{4}, []float32{0, math.Float32frombits(0x80000000), -0.5, float32(math.NaN())}), Bool), []int64{4}, []bool{false, false, true, true})
+	})
+
+	t.Run("from_float16", func(t *testing.T) {
+		assertFloat32Bits(t, runCastCase(21, float16TensorFixture(t, []int64{3}, []uint16{0x8000, 0xBF00, 0x7C00}), Float32), []int64{3}, []uint32{0x80000000, math.Float32bits(-1.75), 0x7F800000})
+		assertFloat16Bits(t, runCastCase(21, f16In, Float16), []int64{4}, []uint16{0x8000, 0xBF00, 0x4100, 0x7E00})
+		assertInt64s(t, runCastCase(21, float16TensorFixture(t, []int64{3}, []uint16{0x8000, 0xBF00, 0x4100}), Int64), []int64{3}, []int64{0, -1, 2})
+		assertInt32s(t, runCastCase(21, float16TensorFixture(t, []int64{3}, []uint16{0x8000, 0xBF00, 0x4100}), Int32), []int64{3}, []int32{0, -1, 2})
+		assertBools(t, runCastCase(21, float16TensorFixture(t, []int64{4}, []uint16{0x0000, 0x8000, 0x0001, 0x7E00}), Bool), []int64{4}, []bool{false, false, true, true})
+	})
+
+	t.Run("from_int64", func(t *testing.T) {
+		assertFloats(t, runCastCase(21, intTensor(t, []int64{3}, []int64{0, -3, 7}), Float32), []int64{3}, []float32{0, -3, 7})
+		assertFloat16Bits(t, runCastCase(21, i64In, Float16), []int64{4}, []uint16{0x0000, 0xC200, 0x4700, 0x7C00})
+		assertInt64s(t, runCastCase(21, i64In, Int64), []int64{4}, []int64{0, -3, 7, 1<<32 + 5})
+		assertInt32s(t, runCastCase(21, i64In, Int32), []int64{4}, []int32{0, -3, 7, 5})
+		assertBools(t, runCastCase(21, i64In, Bool), []int64{4}, []bool{false, true, true, true})
+	})
+
+	t.Run("from_int32", func(t *testing.T) {
+		assertFloats(t, runCastCase(21, i32In, Float32), []int64{4}, []float32{0, -3, 7, 65520})
+		assertFloat16Bits(t, runCastCase(21, i32In, Float16), []int64{4}, []uint16{0x0000, 0xC200, 0x4700, 0x7C00})
+		assertInt64s(t, runCastCase(21, i32In, Int64), []int64{4}, []int64{0, -3, 7, 65520})
+		assertInt32s(t, runCastCase(21, i32In, Int32), []int64{4}, []int32{0, -3, 7, 65520})
+		assertBools(t, runCastCase(21, i32In, Bool), []int64{4}, []bool{false, true, true, true})
+	})
+
+	t.Run("from_bool", func(t *testing.T) {
+		assertFloats(t, runCastCase(21, bIn, Float32), []int64{4}, []float32{0, 1, 1, 0})
+		assertFloat16Bits(t, runCastCase(21, bIn, Float16), []int64{4}, []uint16{0x0000, 0x3C00, 0x3C00, 0x0000})
+		assertInt64s(t, runCastCase(21, bIn, Int64), []int64{4}, []int64{0, 1, 1, 0})
+		assertInt32s(t, runCastCase(21, bIn, Int32), []int64{4}, []int32{0, 1, 1, 0})
+		assertBools(t, runCastCase(21, bIn, Bool), []int64{4}, []bool{false, true, true, false})
+	})
+
+	t.Run("saturate_opset21_and_empty", func(t *testing.T) {
+		sat1 := &onnxpb.AttributeProto{Name: proto.String("saturate"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)}
+		sat0 := &onnxpb.AttributeProto{Name: proto.String("saturate"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(0)}
+		overflow := floatTensor(t, []int64{2}, []float32{70000, -70000})
+		assertFloat16Bits(t, runCastCase(21, overflow, Float16, sat1), []int64{2}, []uint16{0x7C00, 0xFC00})
+		assertFloat16Bits(t, runCastCase(21, overflow, Float16, sat0), []int64{2}, []uint16{0x7C00, 0xFC00})
+
+		assertFloat16Bits(t, runCastCase(21, floatTensor(t, []int64{0, 3}, nil), Float16), []int64{0, 3}, []uint16{})
+		assertInt32s(t, runCastCase(21, intTensor(t, []int64{2, 0}, nil), Int32), []int64{2, 0}, []int32{})
+		assertInt32s(t, runCastCase(21, float16TensorFixture(t, nil, []uint16{0xC000}), Int32), []int64{}, []int32{-2})
+	})
+
+	t.Run("corpus_test_cast_FLOAT_to_FLOAT16", func(t *testing.T) {
+		data, err := os.ReadFile("testdata/corpus/models/test_cast_FLOAT_to_FLOAT16.onnx")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sess := modelSession(t, loadedModel(t, data, Options{}))
+		inVals := []float32{0, -0.0, 1, -2.5, 0.0001, 65504, 65520, -65520, float32(math.Inf(1)), float32(math.Inf(-1)), float32(math.NaN()), 3.25}
+		inVals[1] = math.Float32frombits(0x80000000)
+		wantBits := make([]uint16, len(inVals))
+		for i, v := range inVals {
+			wantBits[i] = float32ToFloat16(v)
+		}
+
+		out, err := sess.Run(context.Background(), map[string]*Tensor{
+			"input": floatTensor(t, []int64{3, 4}, inVals),
+		}, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assertFloat16Bits(t, out[0].Tensor, []int64{3, 4}, wantBits)
+	})
+}
+
+func TestShapeAndMovementInt32AndFloat16(t *testing.T) {
+	t.Run("constant_of_shape_int32_and_float16", func(t *testing.T) {
+		wire := makeONNX12Model(
+			17,
+			[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("shape", 7, []int64{1}, true)},
+			[]*onnxpb.ValueInfoProto{
+				makeONNX12ValueInfo("y_i32", 6, []int64{2, 2}, false),
+				makeONNX12ValueInfo("y_f16", 10, []int64{2, 2}, false),
+			},
+			nil,
+			[]*onnxpb.NodeProto{
+				{
+					Name:   proto.String("cos_i32"),
+					OpType: proto.String("ConstantOfShape"),
+					Input:  []string{"shape"},
+					Output: []string{"y_i32"},
+					Attribute: []*onnxpb.AttributeProto{{
+						Name: proto.String("value"),
+						Type: onnxpb.AttributeProto_TENSOR.Enum(),
+						T:    &onnxpb.TensorProto{DataType: proto.Int32(6), Dims: []int64{1}, Int32Data: []int32{-9}},
+					}},
+				},
+				{
+					Name:   proto.String("cos_f16"),
+					OpType: proto.String("ConstantOfShape"),
+					Input:  []string{"shape"},
+					Output: []string{"y_f16"},
+					Attribute: []*onnxpb.AttributeProto{{
+						Name: proto.String("value"),
+						Type: onnxpb.AttributeProto_TENSOR.Enum(),
+						T:    &onnxpb.TensorProto{DataType: proto.Int32(10), Dims: []int64{1}, Int32Data: []int32{0x3C00}},
+					}},
+				},
+			},
+		)
+		wire.Graph.Input[0].Type.GetTensorType().Shape = &onnxpb.TensorShapeProto{Dim: []*onnxpb.TensorShapeProto_Dimension{{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 2}}}}
+		wire.Graph.Output[0].Type.GetTensorType().Shape = nil
+		wire.Graph.Output[1].Type.GetTensorType().Shape = nil
+
+		sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+		out, err := sess.Run(context.Background(), map[string]*Tensor{
+			"shape": intTensor(t, []int64{2}, []int64{2, 2}),
+		}, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assertInt32s(t, out[0].Tensor, []int64{2, 2}, []int32{-9, -9, -9, -9})
+		assertFloat16Bits(t, out[1].Tensor, []int64{2, 2}, []uint16{0x3C00, 0x3C00, 0x3C00, 0x3C00})
+	})
+
+	t.Run("identity_shape_size_reshape_flatten_transpose_squeeze_unsqueeze_gather_concat_slice_expand_pad_trilu", func(t *testing.T) {
+		// Exercises the full shape/data-movement pipeline on Int32 and Float16 with dynamic inputs
+		// so both runtime execution and static planning are covered.
+		runPipeline := func(elemType int32, inTensor, padVal *Tensor, checkReshape func(*Tensor), checkExpand func(*Tensor), checkPad func(*Tensor), checkTrilu func(*Tensor)) {
+			wire := makeONNX12Model(
+				21,
+				[]*onnxpb.ValueInfoProto{
+					makeONNX12ValueInfo("x", elemType, []int64{2, 2}, true),
+					makeONNX12ValueInfo("pad_val", elemType, []int64{}, true),
+				},
+				[]*onnxpb.ValueInfoProto{
+					makeONNX12ValueInfo("id_out", elemType, []int64{2, 2}, true),
+					makeONNX12ValueInfo("shape_out", 7, []int64{2}, true),
+					makeONNX12ValueInfo("size_out", 7, []int64{}, true),
+					makeONNX12ValueInfo("reshaped_out", elemType, []int64{8}, true),
+					makeONNX12ValueInfo("expand_out", elemType, []int64{2, 2, 2}, true),
+					makeONNX12ValueInfo("pad_out", elemType, []int64{3, 3}, true),
+					makeONNX12ValueInfo("trilu_out", elemType, []int64{2, 2}, true),
+				},
+				[]*onnxpb.TensorProto{
+					int64Init("target_8", []int64{1}, []int64{8}),
+					int64Init("axes_0", []int64{1}, []int64{0}),
+					int64Init("idx_1", []int64{1}, []int64{1}),
+					int64Init("starts", []int64{1}, []int64{0}),
+					int64Init("ends", []int64{1}, []int64{2}),
+					int64Init("expand_shape", []int64{3}, []int64{2, 2, 2}),
+					int64Init("pads", []int64{4}, []int64{0, 1, 1, 0}),
+				},
+				[]*onnxpb.NodeProto{
+					{Name: proto.String("id"), OpType: proto.String("Identity"), Input: []string{"x"}, Output: []string{"id_out"}},
+					{Name: proto.String("shp"), OpType: proto.String("Shape"), Input: []string{"x"}, Output: []string{"shape_out"}},
+					{Name: proto.String("sz"), OpType: proto.String("Size"), Input: []string{"x"}, Output: []string{"size_out"}},
+					{Name: proto.String("tr"), OpType: proto.String("Transpose"), Input: []string{"x"}, Output: []string{"xt"}},
+					{Name: proto.String("unsq"), OpType: proto.String("Unsqueeze"), Input: []string{"xt", "axes_0"}, Output: []string{"xu"}},
+					{Name: proto.String("sq"), OpType: proto.String("Squeeze"), Input: []string{"xu", "axes_0"}, Output: []string{"xs"}},
+					{Name: proto.String("fl"), OpType: proto.String("Flatten"), Input: []string{"xs"}, Output: []string{"xf"}},
+					{Name: proto.String("cat"), OpType: proto.String("Concat"), Input: []string{"xf", "xf"}, Output: []string{"xc"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(0)}}},
+					{Name: proto.String("gat"), OpType: proto.String("Gather"), Input: []string{"xc", "idx_1"}, Output: []string{"xg"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(0)}}},
+					{Name: proto.String("sl"), OpType: proto.String("Slice"), Input: []string{"xg", "starts", "ends"}, Output: []string{"xsl"}},
+					{Name: proto.String("rsh"), OpType: proto.String("Reshape"), Input: []string{"xc", "target_8"}, Output: []string{"reshaped_out"}},
+					{Name: proto.String("exp"), OpType: proto.String("Expand"), Input: []string{"xsl", "expand_shape"}, Output: []string{"expand_out"}},
+					{Name: proto.String("pad"), OpType: proto.String("Pad"), Input: []string{"x", "pads", "pad_val"}, Output: []string{"pad_out"}},
+					{Name: proto.String("trilu"), OpType: proto.String("Trilu"), Input: []string{"x"}, Output: []string{"trilu_out"}},
+				},
+			)
+			sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+			out, err := sess.Run(context.Background(), map[string]*Tensor{
+				"x":       inTensor,
+				"pad_val": padVal,
+			}, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			assertInt64s(t, out[1].Tensor, []int64{2}, []int64{2, 2})
+			assertInt64s(t, out[2].Tensor, []int64{}, []int64{4})
+			checkReshape(out[3].Tensor)
+			checkExpand(out[4].Tensor)
+			checkPad(out[5].Tensor)
+			checkTrilu(out[6].Tensor)
+		}
+
+		runPipeline(
+			6,
+			int32TensorFixture(t, []int64{2, 2}, []int32{1, 2, 3, 4}),
+			int32TensorFixture(t, nil, []int32{9}),
+			func(got *Tensor) { assertInt32s(t, got, []int64{8}, []int32{1, 3, 2, 4, 1, 3, 2, 4}) },
+			func(got *Tensor) { assertInt32s(t, got, []int64{2, 2, 2}, []int32{2, 4, 2, 4, 2, 4, 2, 4}) },
+			func(got *Tensor) { assertInt32s(t, got, []int64{3, 3}, []int32{9, 1, 2, 9, 3, 4, 9, 9, 9}) },
+			func(got *Tensor) { assertInt32s(t, got, []int64{2, 2}, []int32{1, 2, 0, 4}) },
+		)
+
+		runPipeline(
+			10,
+			float16TensorFixture(t, []int64{2, 2}, []uint16{0x3C00, 0x4000, 0x4200, 0x4400}),
+			float16TensorFixture(t, nil, []uint16{0x4880}), // 9.0
+			func(got *Tensor) {
+				assertFloat16Bits(t, got, []int64{8}, []uint16{0x3C00, 0x4200, 0x4000, 0x4400, 0x3C00, 0x4200, 0x4000, 0x4400})
+			},
+			func(got *Tensor) {
+				assertFloat16Bits(t, got, []int64{2, 2, 2}, []uint16{0x4000, 0x4400, 0x4000, 0x4400, 0x4000, 0x4400, 0x4000, 0x4400})
+			},
+			func(got *Tensor) {
+				assertFloat16Bits(t, got, []int64{3, 3}, []uint16{0x4880, 0x3C00, 0x4000, 0x4880, 0x4200, 0x4400, 0x4880, 0x4880, 0x4880})
+			},
+			func(got *Tensor) { assertFloat16Bits(t, got, []int64{2, 2}, []uint16{0x3C00, 0x4000, 0x0000, 0x4400}) },
+		)
 	})
 }

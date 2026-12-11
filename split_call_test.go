@@ -363,3 +363,40 @@ func TestSplitBool(t *testing.T) {
 	assertBools(t, outputs[0].Tensor, []int64{2, 2}, []bool{true, false, false, true})
 	assertBools(t, outputs[1].Tensor, []int64{2, 2}, []bool{true, true, false, false})
 }
+
+func TestSplitInt32AndFloat16(t *testing.T) {
+	runSplit := func(elemType int32, in *Tensor) []*Tensor {
+		t.Helper()
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(18)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("split_ext"),
+				Input:  []*onnxpb.ValueInfoProto{makeONNX12ValueInfo("x", elemType, []int64{2, 4}, true)},
+				Output: []*onnxpb.ValueInfoProto{makeONNX12ValueInfo("o0", elemType, []int64{2, 2}, true), makeONNX12ValueInfo("o1", elemType, []int64{2, 2}, true)},
+				Node: []*onnxpb.NodeProto{{
+					Name:      proto.String("split"),
+					OpType:    proto.String("Split"),
+					Input:     []string{"x"},
+					Output:    []string{"o0", "o1"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)}},
+				}},
+			},
+		}
+		sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+		outputs, err := sess.Run(context.Background(), map[string]*Tensor{"x": in}, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return []*Tensor{outputs[0].Tensor, outputs[1].Tensor}
+	}
+
+	outI32 := runSplit(6, int32TensorFixture(t, []int64{2, 4}, []int32{1, 2, 3, 4, 5, 6, 7, 8}))
+	assertInt32s(t, outI32[0], []int64{2, 2}, []int32{1, 2, 5, 6})
+	assertInt32s(t, outI32[1], []int64{2, 2}, []int32{3, 4, 7, 8})
+
+	outF16 := runSplit(10, float16TensorFixture(t, []int64{2, 4}, []uint16{0x3C00, 0x4000, 0x4200, 0x4400, 0x4500, 0x4600, 0x4700, 0x4800}))
+	assertFloat16Bits(t, outF16[0], []int64{2, 2}, []uint16{0x3C00, 0x4000, 0x4500, 0x4600})
+	assertFloat16Bits(t, outF16[1], []int64{2, 2}, []uint16{0x4200, 0x4400, 0x4700, 0x4800})
+}

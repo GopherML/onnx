@@ -160,20 +160,20 @@ func Test_Analyzer_GapClassifications(t *testing.T) {
 				Graph: &onnxpb.GraphProto{
 					Name: proto.String("attr_dtype_probe"),
 					Input: []*onnxpb.ValueInfoProto{
-						tensorValueInfoFixed("x_i32", onnxpb.TensorProto_INT32, []int64{1, 4}),
+						tensorValueInfoFixed("x_i16", onnxpb.TensorProto_INT16, []int64{1, 4}),
 					},
 					Output: []*onnxpb.ValueInfoProto{
-						tensorValueInfoFixed("z", onnxpb.TensorProto_INT32, []int64{1, 4}),
+						tensorValueInfoFixed("z", onnxpb.TensorProto_INT16, []int64{1, 4}),
 					},
 					Node: []*onnxpb.NodeProto{
 						{
 							OpType: proto.String("Add"),
-							Input:  []string{"x_i32", "x_i32"},
-							Output: []string{"sum_i32"},
+							Input:  []string{"x_i16", "x_i16"},
+							Output: []string{"sum_i16"},
 						},
 						{
 							OpType: proto.String("Reshape"),
-							Input:  []string{"sum_i32", "shape_const"},
+							Input:  []string{"sum_i16", "shape_const"},
 							Output: []string{"z"},
 							Attribute: []*onnxpb.AttributeProto{
 								{
@@ -365,6 +365,48 @@ func Test_Run_MissingModelFlag(t *testing.T) {
 	err := run(nil, &stdout, &stderr)
 	if err == nil || !strings.Contains(err.Error(), "-model") {
 		t.Fatalf("run(nil) error = %v, want -model error", err)
+	}
+}
+
+func Test_Golden_Int32AndFloat16(t *testing.T) {
+	i32Tensor, err := toONNXTensor(GoldenTensor{
+		Name:      "x_i32",
+		DType:     "int32",
+		Shape:     []int64{2},
+		Int32Data: []int32{-5, 17},
+	})
+	if err != nil {
+		t.Fatalf("toONNXTensor(int32) error = %v", err)
+	}
+
+	sumI32, err := compareTensor(GoldenTensor{
+		Name:      "x_i32",
+		DType:     "int32",
+		Shape:     []int64{2},
+		Int32Data: []int32{-5, 17},
+	}, i32Tensor)
+	if err != nil || !sumI32.Matched || !sumI32.ExactMatch {
+		t.Fatalf("compareTensor(int32) = %+v, err=%v", sumI32, err)
+	}
+
+	f16Tensor, err := toONNXTensor(GoldenTensor{
+		Name:        "x_f16",
+		DType:       "float16",
+		Shape:       []int64{2},
+		Float16Data: []uint16{0x3C00, 0x8000},
+	})
+	if err != nil {
+		t.Fatalf("toONNXTensor(float16) error = %v", err)
+	}
+
+	sumF16, err := compareTensor(GoldenTensor{
+		Name:        "x_f16",
+		DType:       "float16",
+		Shape:       []int64{2},
+		Float16Data: []uint16{0x3C00, 0x8000},
+	}, f16Tensor)
+	if err != nil || !sumF16.Matched || !sumF16.ExactMatch {
+		t.Fatalf("compareTensor(float16) = %+v, err=%v", sumF16, err)
 	}
 }
 

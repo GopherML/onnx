@@ -309,3 +309,39 @@ func TestBooleanLogicOps(t *testing.T) {
 		}
 	})
 }
+
+func TestComparisonInt32(t *testing.T) {
+	tests := []struct {
+		op   string
+		want []bool
+	}{
+		{"Less", []bool{true, false, false}},
+		{"LessOrEqual", []bool{true, true, false}},
+		{"Greater", []bool{false, false, true}},
+		{"GreaterOrEqual", []bool{false, true, true}},
+	}
+
+	a := int32TensorFixture(t, []int64{3}, []int32{-5, 2, 10})
+	b := int32TensorFixture(t, nil, []int32{2})
+	for _, tt := range tests {
+		t.Run(tt.op, func(t *testing.T) {
+			wire := makeONNX12Model(
+				21,
+				[]*onnxpb.ValueInfoProto{
+					makeONNX12ValueInfo("a", 6, []int64{3}, true),
+					makeONNX12ValueInfo("b", 6, []int64{}, true),
+				},
+				[]*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", 9, []int64{3}, true)},
+				nil,
+				[]*onnxpb.NodeProto{{Name: proto.String("cmp"), OpType: proto.String(tt.op), Input: []string{"a", "b"}, Output: []string{"y"}}},
+			)
+			sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+			out, err := sess.Run(context.Background(), map[string]*Tensor{"a": a, "b": b}, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			assertBools(t, out[0].Tensor, []int64{3}, tt.want)
+		})
+	}
+}

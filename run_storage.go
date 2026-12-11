@@ -20,7 +20,7 @@ type runStorage struct {
 	lifetimes    *valueLifetimes
 	budget       *runBudget
 	values       []*tensor.Tensor
-	bools        []*boolTensor
+	ext          []extValue
 	free         *tensor.Tensor
 	reuses       int
 	destinations *destinationStorage
@@ -28,12 +28,12 @@ type runStorage struct {
 	fresh        bool
 }
 
-func (s *runStorage) setBool(index int, value *boolTensor) {
-	if s.bools == nil {
-		s.bools = make([]*boolTensor, len(s.values))
+func (s *runStorage) setExt(index int, value extValue) {
+	if s.ext == nil {
+		s.ext = make([]extValue, len(s.values))
 	}
 
-	s.bools[index] = value
+	s.ext[index] = value
 }
 
 func (s *runStorage) destination(dataType DataType, shape []int64, bytes, workspace int64) (out *tensor.Tensor, err error) {
@@ -79,20 +79,20 @@ func (s *runStorage) after(position int) {
 	for _, owner := range s.lifetimes.retire[position] {
 		s.trim()
 		s.free = s.values[owner]
-		var retiredBool *boolTensor
-		if s.bools != nil {
-			retiredBool = s.bools[owner]
+		var retiredExt extValue
+		if s.ext != nil {
+			retiredExt = s.ext[owner]
 		}
 
 		for _, index := range s.lifetimes.members[owner] {
 			s.values[index] = nil
-			if s.bools != nil {
-				s.bools[index] = nil
+			if s.ext != nil {
+				s.ext[index] = extValue{}
 			}
 		}
 
-		if retiredBool != nil && s.free == nil {
-			s.budget.release(retiredBool.byteSize())
+		if !retiredExt.isZero() && s.free == nil {
+			s.budget.release(retiredExt.byteSize())
 		}
 	}
 }

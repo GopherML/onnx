@@ -37,18 +37,24 @@ func (v conformanceValue) read() (out NamedTensor, err error) {
 		return out, fmt.Errorf("prepare value %q: %w", v.Name, err)
 	}
 
-	var (
-		shape []int64
-		bools []bool
-	)
-
-	if value.value, shape, bools, err = decoder.DecodeValue(context.Background(), wire); err != nil {
+	var decoded decode.DecodedTensor
+	if decoded, err = decoder.DecodeTensor(context.Background(), wire); err != nil {
 		return out, fmt.Errorf("decode value %q: %w", v.Name, err)
 	}
 
-	if value.value == nil {
-		if value.bools, err = newBoolTensor(shape, bools); err != nil {
+	value.value = decoded.Numeric
+	switch decoded.DataType {
+	case Bool:
+		if value.bools, err = newBoolTensor(decoded.Shape, decoded.Bools); err != nil {
 			return out, fmt.Errorf("decode bool value %q: %w", v.Name, err)
+		}
+	case Int32:
+		if value.int32s, err = newScalarTensor(Int32, decoded.Shape, decoded.Int32s); err != nil {
+			return out, fmt.Errorf("decode int32 value %q: %w", v.Name, err)
+		}
+	case Float16:
+		if value.float16s, err = newScalarTensor(Float16, decoded.Shape, decoded.Float16s); err != nil {
+			return out, fmt.Errorf("decode float16 value %q: %w", v.Name, err)
 		}
 	}
 

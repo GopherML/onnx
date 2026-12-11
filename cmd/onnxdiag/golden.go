@@ -18,7 +18,9 @@ type GoldenTensor struct {
 	DType       string    `json:"dtype"`
 	Shape       []int64   `json:"shape"`
 	Float32Data []float32 `json:"float32_data,omitempty"`
+	Float16Data []uint16  `json:"float16_data,omitempty"`
 	Int64Data   []int64   `json:"int64_data,omitempty"`
+	Int32Data   []int32   `json:"int32_data,omitempty"`
 	BoolData    []bool    `json:"bool_data,omitempty"`
 }
 
@@ -128,8 +130,12 @@ func toONNXTensor(entry GoldenTensor) (out *onnx.Tensor, err error) {
 	switch entry.DType {
 	case "float32":
 		return onnx.NewFloat32(entry.Shape, entry.Float32Data)
+	case "float16":
+		return onnx.NewFloat16(entry.Shape, entry.Float16Data)
 	case "int64":
 		return onnx.NewInt64(entry.Shape, entry.Int64Data)
+	case "int32":
+		return onnx.NewInt32(entry.Shape, entry.Int32Data)
 	case "bool":
 		return onnx.NewBool(entry.Shape, entry.BoolData)
 	default:
@@ -158,23 +164,29 @@ func compareTensor(expected GoldenTensor, actual *onnx.Tensor) (summary OutputPa
 			return summary, err
 		}
 
-		exact := slices.Equal(got, expected.Int64Data)
-		var maxAbs, sumAbs float64
-		for i := range got {
-			diff := math.Abs(float64(got[i] - expected.Int64Data[i]))
-			sumAbs += diff
-			if diff > maxAbs {
-				maxAbs = diff
-			}
+		return compareIntSlice(summary, expected.Int64Data, got)
+	case "int32":
+		if actual.DataType() != onnx.Int32 {
+			return summary, fmt.Errorf("dtype mismatch: got %v, want int32", actual.DataType())
 		}
 
-		meanAbs := 0.0
-		if len(got) > 0 {
-			meanAbs = sumAbs / float64(len(got))
+		var got []int32
+		if got, err = actual.Int32Values(); err != nil {
+			return summary, err
 		}
 
-		summary.MaxAbsDiff = maxAbs
-		summary.MeanAbsDiff = meanAbs
+		return compareIntSlice(summary, expected.Int32Data, got)
+	case "float16":
+		if actual.DataType() != onnx.Float16 {
+			return summary, fmt.Errorf("dtype mismatch: got %v, want float16", actual.DataType())
+		}
+
+		var got []uint16
+		if got, err = actual.Float16Values(); err != nil {
+			return summary, err
+		}
+
+		exact := slices.Equal(got, expected.Float16Data)
 		summary.ExactMatch = exact
 		summary.Matched = exact
 		return summary, nil
@@ -206,6 +218,33 @@ func compareTensor(expected GoldenTensor, actual *onnx.Tensor) (summary OutputPa
 	default:
 		return summary, fmt.Errorf("unsupported expected dtype %q", expected.DType)
 	}
+}
+
+func compareIntSlice[T int64 | int32](summary OutputParitySummary, want, got []T) (out OutputParitySummary, err error) {
+	if len(got) != len(want) {
+		return summary, fmt.Errorf("element count mismatch: got %d, want %d", len(got), len(want))
+	}
+
+	exact := slices.Equal(got, want)
+	var maxAbs, sumAbs float64
+	for i := range got {
+		diff := math.Abs(float64(got[i]) - float64(want[i]))
+		sumAbs += diff
+		if diff > maxAbs {
+			maxAbs = diff
+		}
+	}
+
+	meanAbs := 0.0
+	if len(got) > 0 {
+		meanAbs = sumAbs / float64(len(got))
+	}
+
+	summary.MaxAbsDiff = maxAbs
+	summary.MeanAbsDiff = meanAbs
+	summary.ExactMatch = exact
+	summary.Matched = exact
+	return summary, nil
 }
 
 func compareFloat32(summary OutputParitySummary, want, got []float32) (out OutputParitySummary, err error) {

@@ -9,13 +9,13 @@ import (
 	"github.com/GopherML/onnx/internal/operators"
 )
 
-func newEqualCall(step operators.Step, inputs []*tensor.Tensor, boolInputs []*boolTensor, limits Limits) (out *equalCall, err error) {
+func newEqualCall(step operators.Step, inputs []*tensor.Tensor, extInputs []extValue, limits Limits) (out *equalCall, err error) {
 	if len(inputs) != 2 {
 		return nil, fmt.Errorf("%w: Equal requires two inputs", ErrInvalidModel)
 	}
 
-	leftType, leftShape, leftBytes := valueSlotMeta(inputs[0], boolAt(boolInputs, 0))
-	rightType, rightShape, rightBytes := valueSlotMeta(inputs[1], boolAt(boolInputs, 1))
+	leftType, leftShape, leftBytes := valueSlotMeta(inputs[0], extAt(extInputs, 0))
+	rightType, rightShape, rightBytes := valueSlotMeta(inputs[1], extAt(extInputs, 1))
 	if leftType == Invalid || rightType == Invalid {
 		return nil, fmt.Errorf("%w: Equal requires two valid inputs", ErrInvalidModel)
 	}
@@ -24,14 +24,14 @@ func newEqualCall(step operators.Step, inputs []*tensor.Tensor, boolInputs []*bo
 		return nil, fmt.Errorf("%w: Equal input types differ (%v vs %v)", ErrInvalidModel, leftType, rightType)
 	}
 
-	if leftType != Float32 && leftType != Int64 && leftType != Bool {
+	if !isSupportedShapeDataType(leftType) {
 		return nil, fmt.Errorf("%w: Equal input type %v unsupported", ErrInvalidModel, leftType)
 	}
 
 	var c equalCall
 	c.step = step
 	c.inputs = inputs
-	c.boolInputs = boolInputs
+	c.extInputs = extInputs
 	c.dataType = leftType
 	c.leftShape = leftShape
 	c.rightShape = rightShape
@@ -70,7 +70,7 @@ func newEqualCall(step operators.Step, inputs []*tensor.Tensor, boolInputs []*bo
 type equalCall struct {
 	step       operators.Step
 	inputs     []*tensor.Tensor
-	boolInputs []*boolTensor
+	extInputs  []extValue
 	dataType   DataType
 	leftShape  []int64
 	rightShape []int64
@@ -121,7 +121,11 @@ func (c *equalCall) run(ctx context.Context) (out *boolTensor, err error) {
 
 		outVals, err = broadcastBoolBinary(ctx, leftVals, rightVals, c.leftShape, c.rightShape, c.shape, int(c.bytes), func(a, b int64) bool { return a == b })
 	case Bool:
-		outVals, err = broadcastBoolBinary(ctx, c.boolInputs[0].values, c.boolInputs[1].values, c.leftShape, c.rightShape, c.shape, int(c.bytes), func(a, b bool) bool { return a == b })
+		outVals, err = broadcastBoolBinary(ctx, c.extInputs[0].bools.values, c.extInputs[1].bools.values, c.leftShape, c.rightShape, c.shape, int(c.bytes), func(a, b bool) bool { return a == b })
+	case Int32:
+		outVals, err = broadcastBoolBinary(ctx, c.extInputs[0].int32s.values, c.extInputs[1].int32s.values, c.leftShape, c.rightShape, c.shape, int(c.bytes), func(a, b int32) bool { return a == b })
+	case Float16:
+		outVals, err = broadcastBoolBinary(ctx, c.extInputs[0].float16s.values, c.extInputs[1].float16s.values, c.leftShape, c.rightShape, c.shape, int(c.bytes), func(a, b uint16) bool { return float16ToFloat32(a) == float16ToFloat32(b) })
 	}
 
 	if err != nil {
@@ -135,7 +139,7 @@ func (c *equalCall) run(ctx context.Context) (out *boolTensor, err error) {
 	return newOwnedBoolTensor(c.shape, outVals), nil
 }
 
-func broadcastBoolBinary[T float32 | int64 | bool](
+func broadcastBoolBinary[T float32 | int64 | bool | int32 | uint16](
 	ctx context.Context,
 	leftVals []T,
 	rightVals []T,
@@ -213,24 +217,4 @@ func broadcastBoolBinary[T float32 | int64 | bool](
 	}
 
 	return outVals, ctx.Err()
-}
-
-func valueSlotMeta(numeric *tensor.Tensor, bools *boolTensor) (dataType DataType, shape []int64, byteSize int64) {
-	if bools != nil {
-		return Bool, bools.shape, bools.byteSize()
-	}
-
-	if numeric != nil {
-		return numeric.DataType(), numeric.Shape(), numeric.ByteSize()
-	}
-
-	return Invalid, nil, 0
-}
-
-func boolAt(boolInputs []*boolTensor, slot int) (out *boolTensor) {
-	if slot < 0 || slot >= len(boolInputs) {
-		return nil
-	}
-
-	return boolInputs[slot]
 }

@@ -11,8 +11,21 @@ import (
 // Size validation checks representability, rather than imposing a memory quota.
 func NewTensor(dataType DataType, shape []int64) (out *Tensor, err error) {
 	var t Tensor
-	if dataType == Bool {
+	switch dataType {
+	case Bool:
 		if t.bools, err = newZeroBoolTensor(shape); err != nil {
+			return nil, fmt.Errorf("%w: create tensor: %w", ErrInvalidArgument, err)
+		}
+
+		return &t, nil
+	case Int32:
+		if t.int32s, err = newZeroScalarTensor[int32](Int32, shape); err != nil {
+			return nil, fmt.Errorf("%w: create tensor: %w", ErrInvalidArgument, err)
+		}
+
+		return &t, nil
+	case Float16:
+		if t.float16s, err = newZeroScalarTensor[uint16](Float16, shape); err != nil {
 			return nil, fmt.Errorf("%w: create tensor: %w", ErrInvalidArgument, err)
 		}
 
@@ -59,36 +72,85 @@ func NewBool(shape []int64, values []bool) (out *Tensor, err error) {
 	return &t, nil
 }
 
+// NewInt32 constructs a Tensor by copying shape and exact signed 32-bit integer values.
+// The value count must exactly match the concrete shape, including empty shapes.
+func NewInt32(shape []int64, values []int32) (out *Tensor, err error) {
+	var t Tensor
+	if t.int32s, err = newScalarTensor(Int32, shape, values); err != nil {
+		return nil, fmt.Errorf("%w: create int32 tensor: %w", ErrInvalidArgument, err)
+	}
+
+	return &t, nil
+}
+
+// NewFloat16 constructs a Tensor by copying shape and IEEE 754 binary16 bit patterns.
+// The bit count must exactly match the concrete shape, including empty shapes.
+func NewFloat16(shape []int64, bits []uint16) (out *Tensor, err error) {
+	var t Tensor
+	if t.float16s, err = newScalarTensor(Float16, shape, bits); err != nil {
+		return nil, fmt.Errorf("%w: create float16 tensor: %w", ErrInvalidArgument, err)
+	}
+
+	return &t, nil
+}
+
 // Tensor is an immutable facade over owned, contiguous backend tensor storage.
 // Constructors, shape/value accessors, and Clone copy their arguments or results.
 // Values may be shared across sessions and concurrent readers. Runtime outputs
 // remain valid after subsequent runs or closure; no method exposes a writable
 // backend destination. Nil and zero Tensor values are invalid, not scalar values.
 type Tensor struct {
-	value *tensor.Tensor
-	bools *boolTensor
+	value    *tensor.Tensor
+	bools    *boolTensor
+	int32s   *scalarTensor[int32]
+	float16s *scalarTensor[uint16]
+}
+
+func (t *Tensor) storageCount() (count int) {
+	if t.value != nil {
+		count++
+	}
+
+	if t.bools != nil {
+		count++
+	}
+
+	if t.int32s != nil {
+		count++
+	}
+
+	if t.float16s != nil {
+		count++
+	}
+
+	return count
 }
 
 // Validate reports invalid receivers or backend storage.
 func (t *Tensor) Validate() (err error) {
-	if t == nil {
+	if t == nil || t.storageCount() != 1 {
 		return ErrInvalidArgument
 	}
 
-	if t.value != nil && t.bools != nil {
-		return ErrInvalidArgument
-	}
-
-	if t.bools != nil {
+	switch {
+	case t.bools != nil:
 		if err = t.bools.validate(); err != nil {
 			return fmt.Errorf("%w: validate tensor: %w", ErrInvalidArgument, err)
 		}
 
 		return nil
-	}
+	case t.int32s != nil:
+		if err = t.int32s.validate(); err != nil {
+			return fmt.Errorf("%w: validate tensor: %w", ErrInvalidArgument, err)
+		}
 
-	if t.value == nil {
-		return ErrInvalidArgument
+		return nil
+	case t.float16s != nil:
+		if err = t.float16s.validate(); err != nil {
+			return fmt.Errorf("%w: validate tensor: %w", ErrInvalidArgument, err)
+		}
+
+		return nil
 	}
 
 	if err = t.value.Validate(); err != nil {
@@ -100,16 +162,29 @@ func (t *Tensor) Validate() (err error) {
 
 // DataType returns Invalid for a nil or invalid receiver.
 func (t *Tensor) DataType() (dataType DataType) {
-	if t == nil || (t.value != nil && t.bools != nil) {
+	if t == nil || t.storageCount() != 1 {
 		return Invalid
 	}
 
-	if t.bools != nil {
+	switch {
+	case t.bools != nil:
 		if t.bools.validate() != nil {
 			return Invalid
 		}
 
 		return Bool
+	case t.int32s != nil:
+		if t.int32s.validate() != nil {
+			return Invalid
+		}
+
+		return Int32
+	case t.float16s != nil:
+		if t.float16s.validate() != nil {
+			return Invalid
+		}
+
+		return Float16
 	}
 
 	return t.value.DataType()
@@ -117,16 +192,29 @@ func (t *Tensor) DataType() (dataType DataType) {
 
 // Shape returns an owned copy, or nil for a nil or invalid receiver.
 func (t *Tensor) Shape() (shape []int64) {
-	if t == nil || (t.value != nil && t.bools != nil) {
+	if t == nil || t.storageCount() != 1 {
 		return nil
 	}
 
-	if t.bools != nil {
+	switch {
+	case t.bools != nil:
 		if t.bools.validate() != nil {
 			return nil
 		}
 
 		return t.bools.shapeCopy()
+	case t.int32s != nil:
+		if t.int32s.validate() != nil {
+			return nil
+		}
+
+		return t.int32s.shapeCopy()
+	case t.float16s != nil:
+		if t.float16s.validate() != nil {
+			return nil
+		}
+
+		return t.float16s.shapeCopy()
 	}
 
 	return t.value.Shape()
@@ -134,16 +222,29 @@ func (t *Tensor) Shape() (shape []int64) {
 
 // Rank returns the dimension count, or zero for a nil or invalid receiver.
 func (t *Tensor) Rank() (rank int) {
-	if t == nil || (t.value != nil && t.bools != nil) {
+	if t == nil || t.storageCount() != 1 {
 		return 0
 	}
 
-	if t.bools != nil {
+	switch {
+	case t.bools != nil:
 		if t.bools.validate() != nil {
 			return 0
 		}
 
 		return t.bools.rank()
+	case t.int32s != nil:
+		if t.int32s.validate() != nil {
+			return 0
+		}
+
+		return t.int32s.rank()
+	case t.float16s != nil:
+		if t.float16s.validate() != nil {
+			return 0
+		}
+
+		return t.float16s.rank()
 	}
 
 	return t.value.Rank()
@@ -151,16 +252,29 @@ func (t *Tensor) Rank() (rank int) {
 
 // Len returns the element count, or zero for a nil or invalid receiver.
 func (t *Tensor) Len() (elements int64) {
-	if t == nil || (t.value != nil && t.bools != nil) {
+	if t == nil || t.storageCount() != 1 {
 		return 0
 	}
 
-	if t.bools != nil {
+	switch {
+	case t.bools != nil:
 		if t.bools.validate() != nil {
 			return 0
 		}
 
 		return t.bools.len()
+	case t.int32s != nil:
+		if t.int32s.validate() != nil {
+			return 0
+		}
+
+		return t.int32s.len()
+	case t.float16s != nil:
+		if t.float16s.validate() != nil {
+			return 0
+		}
+
+		return t.float16s.len()
 	}
 
 	return t.value.Len()
@@ -169,16 +283,29 @@ func (t *Tensor) Len() (elements int64) {
 // ByteSize returns numeric payload bytes, excluding shape/allocation overhead.
 // A nil or invalid receiver has zero payload bytes.
 func (t *Tensor) ByteSize() (bytes int64) {
-	if t == nil || (t.value != nil && t.bools != nil) {
+	if t == nil || t.storageCount() != 1 {
 		return 0
 	}
 
-	if t.bools != nil {
+	switch {
+	case t.bools != nil:
 		if t.bools.validate() != nil {
 			return 0
 		}
 
 		return t.bools.byteSize()
+	case t.int32s != nil:
+		if t.int32s.validate() != nil {
+			return 0
+		}
+
+		return t.int32s.byteSize()
+	case t.float16s != nil:
+		if t.float16s.validate() != nil {
+			return 0
+		}
+
+		return t.float16s.byteSize()
 	}
 
 	return t.value.ByteSize()
@@ -190,8 +317,8 @@ func (t *Tensor) Float32Values() (values []float32, err error) {
 		return nil, err
 	}
 
-	if t.bools != nil {
-		return nil, fmt.Errorf("%w: read float32 tensor: tensor has data type %d", ErrInvalidArgument, Bool)
+	if t.value == nil {
+		return nil, fmt.Errorf("%w: read float32 tensor: tensor has data type %d", ErrInvalidArgument, t.DataType())
 	}
 
 	if values, err = t.value.Float32Values(); err != nil {
@@ -207,8 +334,8 @@ func (t *Tensor) Int64Values() (values []int64, err error) {
 		return nil, err
 	}
 
-	if t.bools != nil {
-		return nil, fmt.Errorf("%w: read int64 tensor: tensor has data type %d", ErrInvalidArgument, Bool)
+	if t.value == nil {
+		return nil, fmt.Errorf("%w: read int64 tensor: tensor has data type %d", ErrInvalidArgument, t.DataType())
 	}
 
 	if values, err = t.value.Int64Values(); err != nil {
@@ -225,10 +352,36 @@ func (t *Tensor) BoolValues() (values []bool, err error) {
 	}
 
 	if t.bools == nil {
-		return nil, fmt.Errorf("%w: read bool tensor: tensor has data type %d", ErrInvalidArgument, t.value.DataType())
+		return nil, fmt.Errorf("%w: read bool tensor: tensor has data type %d", ErrInvalidArgument, t.DataType())
 	}
 
 	return t.bools.boolValues(), nil
+}
+
+// Int32Values returns an owned exact copy, rejecting invalid or non-int32 tensors.
+func (t *Tensor) Int32Values() (values []int32, err error) {
+	if err = t.Validate(); err != nil {
+		return nil, err
+	}
+
+	if t.int32s == nil {
+		return nil, fmt.Errorf("%w: read int32 tensor: tensor has data type %d", ErrInvalidArgument, t.DataType())
+	}
+
+	return t.int32s.valuesCopy(), nil
+}
+
+// Float16Values returns an owned copy of the binary16 bits, rejecting invalid or non-float16 tensors.
+func (t *Tensor) Float16Values() (bits []uint16, err error) {
+	if err = t.Validate(); err != nil {
+		return nil, err
+	}
+
+	if t.float16s == nil {
+		return nil, fmt.Errorf("%w: read float16 tensor: tensor has data type %d", ErrInvalidArgument, t.DataType())
+	}
+
+	return t.float16s.valuesCopy(), nil
 }
 
 // Clone returns independent copies of the shape and numeric storage.
@@ -238,8 +391,21 @@ func (t *Tensor) Clone() (out *Tensor, err error) {
 	}
 
 	var cloned Tensor
-	if t.bools != nil {
+	switch {
+	case t.bools != nil:
 		if cloned.bools, err = t.bools.clone(); err != nil {
+			return nil, fmt.Errorf("%w: clone tensor: %w", ErrInvalidArgument, err)
+		}
+
+		return &cloned, nil
+	case t.int32s != nil:
+		if cloned.int32s, err = t.int32s.clone(); err != nil {
+			return nil, fmt.Errorf("%w: clone tensor: %w", ErrInvalidArgument, err)
+		}
+
+		return &cloned, nil
+	case t.float16s != nil:
+		if cloned.float16s, err = t.float16s.clone(); err != nil {
 			return nil, fmt.Errorf("%w: clone tensor: %w", ErrInvalidArgument, err)
 		}
 

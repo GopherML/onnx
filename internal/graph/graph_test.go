@@ -493,3 +493,71 @@ func TestGraphBoolMetadataAndConstants(t *testing.T) {
 		t.Fatalf("Constant bool values = %v, %v", constBools, err)
 	}
 }
+
+func TestGraphInt32AndFloat16MetadataAndConstants(t *testing.T) {
+	model := graphFixture()
+	model.Graph.Input[0] = tensorInfo("x", int32(onnxpb.TensorProto_INT32), fixedDimension(2))
+	model.Graph.Output[0] = tensorInfo("y", int32(onnxpb.TensorProto_FLOAT16), fixedDimension(2))
+	model.Graph.ValueInfo = []*onnxpb.ValueInfoProto{
+		tensorInfo("y", int32(onnxpb.TensorProto_FLOAT16), fixedDimension(2)),
+	}
+	model.Graph.Initializer = []*onnxpb.TensorProto{
+		{
+			Name:      proto.String("ids"),
+			DataType:  proto.Int32(int32(onnxpb.TensorProto_INT32)),
+			Dims:      []int64{2},
+			Int32Data: []int32{-5, 9},
+		},
+	}
+	model.Graph.Node = []*onnxpb.NodeProto{
+		{
+			Name:   proto.String("const_f16"),
+			OpType: proto.String("Constant"),
+			Output: []string{"c"},
+			Attribute: []*onnxpb.AttributeProto{
+				{
+					Name: proto.String("value"),
+					Type: onnxpb.AttributeProto_TENSOR.Enum(),
+					T: &onnxpb.TensorProto{
+						DataType:  proto.Int32(int32(onnxpb.TensorProto_FLOAT16)),
+						Dims:      []int64{2},
+						Int32Data: []int32{0x3c00, 0x4000},
+					},
+				},
+			},
+		},
+		{
+			Name:   proto.String("cast"),
+			OpType: proto.String("Cast"),
+			Input:  []string{"x"},
+			Output: []string{"y"},
+			Attribute: []*onnxpb.AttributeProto{
+				{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(10)},
+			},
+		},
+	}
+
+	compiled, err := Build(context.Background(), model, encodedLength(t, model), Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if compiled.Inputs()[0].DataType != Int32 || compiled.Outputs()[0].DataType != Float16 {
+		t.Fatalf("graph IO dtypes = %v, %v", compiled.Inputs()[0].DataType, compiled.Outputs()[0].DataType)
+	}
+
+	idsVal, ok := compiled.Value("ids")
+	if !ok || idsVal.Default == nil || idsVal.Default.DataType() != Int32 || idsVal.Default.Len() != 2 || idsVal.Default.ByteSize() != 8 {
+		t.Fatalf("int32 initializer metadata = %+v", idsVal)
+	}
+
+	idsGot, err := idsVal.Default.Int32Values()
+	if err != nil || !reflect.DeepEqual(idsGot, []int32{-5, 9}) {
+		t.Fatalf("int32 initializer values = %v, %v", idsGot, err)
+	}
+
+	constF16, err := compiled.Nodes()[0].Attributes[0].Tensor.Float16Values()
+	if err != nil || !reflect.DeepEqual(constF16, []uint16{0x3c00, 0x4000}) {
+		t.Fatalf("Constant float16 values = %v, %v", constF16, err)
+	}
+}
