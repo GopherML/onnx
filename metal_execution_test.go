@@ -7142,3 +7142,79 @@ func readCorpusTensorPB(t *testing.T, path string) (out *Tensor) {
 
 	return floatTensor(t, wire.Dims, wire.FloatData)
 }
+
+func TestMetalFlattenedMatMulAndScalarScaleFastPath(t *testing.T) {
+	requireMetal(t)
+
+	t.Run("exact_reciprocal_power_of_two", func(t *testing.T) {
+		for _, tc := range []struct {
+			in   float32
+			want float32
+			ok   bool
+		}{
+			{8.0, 0.125, true},
+			{-4.0, -0.25, true},
+			{0.5, 2.0, true},
+			{3.0, 0, false},
+			{0.0, 0, false},
+			{float32(math.NaN()), 0, false},
+			{float32(math.Inf(1)), 0, false},
+		} {
+			got, ok := exactReciprocalPowerOfTwo(tc.in)
+			if ok != tc.ok || (ok && got != tc.want) {
+				t.Fatalf("exactReciprocalPowerOfTwo(%v) = (%v, %v), want (%v, %v)", tc.in, got, ok, tc.want, tc.ok)
+			}
+		}
+	})
+
+	t.Run("3d_x_2d_runtime_matmul_and_scalar_mul_div", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("metal_flat_mm_scale"),
+				Input: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("x", []int64{2, 6, 16}),
+					makeFixedFloatValueInfo("w", []int64{16, 12}),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("y", []int64{2, 6, 12}),
+				},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("s_mul", nil, []float32{0.35355338}),
+					makeFloatInitializer("s_div", nil, []float32{8.0}),
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"x", "w"}, Output: []string{"mm_out"}},
+					{Name: proto.String("mul_r"), OpType: proto.String("Mul"), Input: []string{"mm_out", "s_mul"}, Output: []string{"scaled1"}},
+					{Name: proto.String("mul_l"), OpType: proto.String("Mul"), Input: []string{"s_mul", "scaled1"}, Output: []string{"scaled2"}},
+					{Name: proto.String("div_p2"), OpType: proto.String("Div"), Input: []string{"scaled2", "s_div"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		inputs := map[string]*Tensor{
+			"x": floatTensor(t, []int64{2, 6, 16}, deterministicFloats(2*6*16, 9401)),
+			"w": floatTensor(t, []int64{16, 12}, deterministicFloats(16*12, 9402)),
+		}
+
+		cpuOut, err := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuSess := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+		gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		stats, err := gpuSess.GPUStats()
+		if err != nil || stats.DeviceOps != 4 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
+			t.Fatalf("unexpected stats: %+v err=%v", stats, err)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-5)
+	})
+}
