@@ -21,11 +21,20 @@ type runStorage struct {
 	budget       *runBudget
 	values       []*tensor.Tensor
 	ext          []extValue
+	shared       []bool
 	free         *tensor.Tensor
 	reuses       int
 	destinations *destinationStorage
 	slot         int
 	fresh        bool
+}
+
+func (s *runStorage) markShared(index int) {
+	if s.shared == nil {
+		s.shared = make([]bool, len(s.values))
+	}
+
+	s.shared[index] = true
 }
 
 func (s *runStorage) setExt(index int, value extValue) {
@@ -78,7 +87,13 @@ func (s *runStorage) reserve(bytes, workspace int64) (err error) {
 func (s *runStorage) after(position int) {
 	for _, owner := range s.lifetimes.retire[position] {
 		s.trim()
-		s.free = s.values[owner]
+		retired := s.values[owner]
+		isShared := s.shared != nil && s.shared[owner]
+		if !isShared {
+			s.free = retired
+		} else if retired != nil {
+			s.budget.release(retired.ByteSize())
+		}
 		var retiredExt extValue
 		if s.ext != nil {
 			retiredExt = s.ext[owner]
@@ -89,9 +104,12 @@ func (s *runStorage) after(position int) {
 			if s.ext != nil {
 				s.ext[index] = extValue{}
 			}
+			if s.shared != nil {
+				s.shared[index] = false
+			}
 		}
 
-		if !retiredExt.isZero() && s.free == nil {
+		if !retiredExt.isZero() && retired == nil {
 			s.budget.release(retiredExt.byteSize())
 		}
 	}

@@ -1324,8 +1324,11 @@ func (m *metalEvaluation) tryShape(e *evaluation, step operators.Step) (handled 
 		return true, err
 	}
 
-	var outTensor *tensor.Tensor
-	if outTensor, err = tensor.FromInt64(outShape, outValues); err != nil {
+	var (
+		outTensor *tensor.Tensor
+		cached    bool
+	)
+	if outTensor, cached, err = e.shapeCache.getOrCreate(outValues); err != nil {
 		return true, fmt.Errorf("construct Metal metadata Shape destination: %w", err)
 	}
 
@@ -1334,6 +1337,9 @@ func (m *metalEvaluation) tryShape(e *evaluation, step operators.Step) (handled 
 	}
 
 	e.storage.values[outIdx] = outTensor
+	if cached {
+		e.storage.markShared(outIdx)
+	}
 	return true, nil
 }
 
