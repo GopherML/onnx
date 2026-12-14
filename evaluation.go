@@ -33,6 +33,7 @@ type evaluation struct {
 	plan               *executionPlan
 	budget             *runBudget
 	storage            runStorage
+	shapeCache         *shapeVectorCache
 	metal              *metalEvaluation
 	deferredTransposes map[int]*tensor.Tensor
 	symbols            map[string]int64
@@ -338,6 +339,17 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 
 			if err != nil {
 				return err
+			}
+
+			if shape.step.Operator == "Shape" && e.shapeCache != nil {
+				var cached bool
+				if backend, cached, err = e.shapeCache.getOrCreate(shape.shapeValues); err != nil {
+					return fmt.Errorf("construct Shape destination: %w", err)
+				}
+				if cached {
+					e.storage.markShared(step.Outputs[0])
+				}
+				break
 			}
 
 			if backend, extBackend, err = shape.runValue(e.ctx, destination); err != nil {
