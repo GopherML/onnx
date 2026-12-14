@@ -1,0 +1,1069 @@
+package onnx
+
+import (
+	"context"
+	"errors"
+	"math"
+	"slices"
+	"testing"
+
+	"github.com/GopherML/neuralnetwork/gpu"
+	"github.com/GopherML/neuralnetwork/tensor"
+	"github.com/GopherML/onnx/internal/graph"
+	"github.com/GopherML/onnx/internal/operators"
+)
+
+func TestMetalCacheNilAndUnknownGuards(t *testing.T) {
+	var nilCache *metalCache
+	nilCache.beginRun()
+	nilCache.release(nil)
+	if err := nilCache.trimUnused(); err != nil {
+		t.Fatalf("nilCache.trimUnused() = %v", err)
+	}
+
+	if n, b := nilCache.stats(); n != 0 || b != 0 {
+		t.Fatalf("nilCache.stats() = (%d, %d)", n, b)
+	}
+
+	if err := nilCache.close(); err != nil {
+		t.Fatalf("nilCache.close() = %v", err)
+	}
+
+	cache := newMetalCache(nil)
+	cache.beginRun()
+	cache.release(nil)
+	cache.release(&gpu.Tensor{})
+	if n, b := cache.stats(); n != 0 || b != 0 {
+		t.Fatalf("empty cache.stats() = (%d, %d)", n, b)
+	}
+
+	if err := cache.trimUnused(); err != nil {
+		t.Fatalf("empty cache.trimUnused() = %v", err)
+	}
+
+	if err := cache.close(); err != nil {
+		t.Fatalf("empty cache.close() = %v", err)
+	}
+}
+
+func TestMetalPlanPureGoLogicAndValidation(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := newMetalPlan(cancelled, nil, nil, nil, nil, ExecutionOptions{Device: DeviceMetal}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("newMetalPlan(cancelled) = %v, want context.Canceled", err)
+	}
+
+	// Nil and empty close.
+	var nilPlan *metalPlan
+	if err := nilPlan.close(); err != nil {
+		t.Fatalf("nilPlan.close() = %v", err)
+	}
+
+	p := &metalPlan{
+		options:                ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat16, ActivationPrecision: ActivationFloat16},
+		weights:                make(map[int]*gpu.Tensor),
+		transposedWeights:      make(map[int]*gpu.Tensor),
+		foldedConvs:            make(map[int]foldedConv),
+		foldedBNStep:           make(map[int]int),
+		fusedTransposeStep:     make(map[int]fusedTransposeInfo),
+		fusedMatMulStep:        make(map[int]int),
+		scalarFloat32Constants: make(map[int]float32),
+	}
+	if err := p.close(); err != nil {
+		t.Fatalf("empty metalPlan.close() = %v", err)
+	}
+
+	// positiveShape & validGPUShape & isLastTwoAxesSwap.
+	if positiveShape(nil) || positiveShape([]int64{2, 0}) || !positiveShape([]int64{2, 3}) {
+		t.Fatal("positiveShape mismatch")
+	}
+
+	if validGPUShape(nil) || validGPUShape([]int64{math.MaxUint32, 2}) || !validGPUShape([]int64{2, 3}) {
+		t.Fatal("validGPUShape mismatch")
+	}
+
+	if isLastTwoAxesSwap([]int64{0}) || isLastTwoAxesSwap([]int64{1, 0, 2}) || !isLastTwoAxesSwap([]int64{0, 2, 1}) {
+		t.Fatal("isLastTwoAxesSwap mismatch")
+	}
+
+	// sameDeclaredShape edge cases.
+	f32Dim2 := graph.ValueInfo{DataType: Float32, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 2}}}
+	f32Dim3 := graph.ValueInfo{DataType: Float32, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 3}}}
+	symA := graph.ValueInfo{DataType: Float32, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.SymbolicDimension, Symbol: "A"}}}
+	symB := graph.ValueInfo{DataType: Float32, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.SymbolicDimension, Symbol: "B"}}}
+	unk := graph.ValueInfo{DataType: Float32, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.UnknownDimension}}}
+	sValues := []operators.Value{
+		{Name: "a", Info: f32Dim2},
+		{Name: "b", Info: f32Dim3},
+		{Name: "sa", Info: symA},
+		{Name: "sb", Info: symB},
+		{Name: "u", Info: unk},
+		{Name: "dyn"},
+	}
+
+	if sameDeclaredShape(sValues, -1, 0) || sameDeclaredShape(sValues, 0, 5) || sameDeclaredShape(sValues, 0, 1) ||
+		sameDeclaredShape(sValues, 0, 2) || sameDeclaredShape(sValues, 2, 3) || sameDeclaredShape(sValues, 4, 4) ||
+		!sameDeclaredShape(sValues, 0, 0) || !sameDeclaredShape(sValues, 2, 2) {
+		t.Fatal("sameDeclaredShape edge cases failed")
+	}
+
+	// uploadConstants with scalar constants + no float32 GPU weights (int64 only) + Conv+BN invalid folds + fused Transpose+MatMul.
+	f32ScalarConst := graph.NewConstant("sc", mustTensorF32(t, nil, []float32{2.5}))
+	f32ConvW := graph.NewConstant("cw", mustTensorF32(t, []int64{2, 1, 1, 1}, []float32{1, 2}))
+	f32BadShape := graph.NewConstant("bw", mustTensorF32(t, []int64{3}, []float32{1, 2, 3}))
+	f32BadVar := graph.NewConstant("bv", mustTensorF32(t, []int64{2}, []float32{-1, 1}))
+	f32NaN := graph.NewConstant("bnan", mustTensorF32(t, []int64{2}, []float32{float32(math.NaN()), 1}))
+	f32Two := graph.NewConstant("ok2", mustTensorF32(t, []int64{2}, []float32{1, 1}))
+	i64Only := graph.NewConstant("i64", mustTensorI64(t, []int64{2}, []int64{1, 2}))
+
+	values := []operators.Value{
+		{Name: "x", Input: true, Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 1}, {Kind: graph.FixedDimension, Value: 2}, {Kind: graph.FixedDimension, Value: 2}, {Kind: graph.FixedDimension, Value: 2}}}},
+		{Name: "sc", Default: f32ScalarConst},
+		{Name: "cw", Default: f32ConvW},
+		{Name: "bw", Default: f32BadShape},
+		{Name: "bv", Default: f32BadVar},
+		{Name: "bnan", Default: f32NaN},
+		{Name: "ok2", Default: f32Two},
+		{Name: "conv_out", Producer: 0},
+		{Name: "bn_out", Producer: 1},
+		{Name: "i64", Default: i64Only},
+		{Name: "i64_out", Producer: 2, Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 2}}}},
+		{Name: "mat_a", Input: true, Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 2}, {Kind: graph.FixedDimension, Value: 2}}}},
+		{Name: "mat_b", Input: true, Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 2}, {Kind: graph.FixedDimension, Value: 2}}}},
+		{Name: "mat_bt", Producer: 3},
+		{Name: "mat_out", Producer: 4},
+	}
+
+	steps := []operators.Step{
+		{Index: 0, Operator: "Conv", Inputs: []int{0, 2, 3}, Outputs: []int{7}},
+		{Index: 1, Operator: "BatchNormalization", Inputs: []int{7, 6, 6, 6, 4}, Outputs: []int{8}, CNN: operators.CNNConfig{Epsilon: 0}},
+		{Index: 2, Operator: "Constant", Outputs: []int{9}, Constant: i64Only},
+		{Index: 3, Operator: "Transpose", Inputs: []int{12}, Outputs: []int{13}, PermutationSet: false},
+		{Index: 4, Operator: "MatMul", Inputs: []int{11, 13}, Outputs: []int{14}},
+		{Index: 5, Operator: "Cast", CastTo: Float32, Inputs: []int{9}, Outputs: []int{10}},
+		{Index: 6, Operator: "Cast", CastTo: Int64, Inputs: []int{0}, Outputs: []int{10}},
+		{Index: 7, Operator: "Clip", Inputs: []int{0, 1, 1}, Outputs: []int{8}},
+		{Index: 8, Operator: "Add", Inputs: []int{0, 11}, Outputs: []int{8}},
+		{Index: 9, Operator: "LayerNormalization", Inputs: []int{0, 6, 6}, Outputs: []int{8, 10}},
+		{Index: 10, Operator: "Gather", Axis: 0, Inputs: []int{11, 9}, Outputs: []int{14}},
+		{Index: 11, Operator: "Expand", Inputs: []int{11, 9}, Outputs: []int{14}},
+		{Index: 12, Operator: "Shape", Inputs: []int{0}, Outputs: []int{10}},
+		{Index: 13, Operator: "Identity", Inputs: []int{0}, Outputs: []int{8}},
+	}
+
+	lifetimes := &valueLifetimes{
+		owners:    []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14},
+		consumers: []int{1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+		pinned:    make([]bool, 15),
+	}
+
+	// Test tryFoldPair early rejection branches without calling uploadTensor.
+	consts := make([]*graph.Constant, len(values))
+	consts[1], consts[2], consts[3], consts[4], consts[5], consts[6], consts[9] = f32ScalarConst, f32ConvW, f32BadShape, f32BadVar, f32NaN, f32Two, i64Only
+	convByOut := map[int]operators.Step{7: steps[0]}
+
+	if err := p.tryFoldPair(values, steps[0], operators.Step{Operator: "BatchNormalization", CNN: operators.CNNConfig{Epsilon: -1}}, consts); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bias shape mismatch.
+	if err := p.tryFoldPair(values, steps[0], steps[1], consts); err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing weight constant.
+	if err := p.tryFoldPair(values, operators.Step{Operator: "Conv", Inputs: []int{0, 0}}, steps[1], consts); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-4D weight constant.
+	if err := p.tryFoldPair(values, operators.Step{Operator: "Conv", Inputs: []int{0, 3}}, steps[1], consts); err != nil {
+		t.Fatal(err)
+	}
+
+	// Negative denom in BN variance.
+	if err := p.tryFoldPair(values, operators.Step{Operator: "Conv", Inputs: []int{0, 2}}, steps[1], consts); err != nil {
+		t.Fatal(err)
+	}
+
+	// NaN factor in BN scale.
+	if err := p.tryFoldPair(values, operators.Step{Operator: "Conv", Inputs: []int{0, 2}}, operators.Step{Operator: "BatchNormalization", Inputs: []int{7, 5, 6, 6, 6}, CNN: operators.CNNConfig{Epsilon: 1e-5}}, consts); err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing / wrong-shape BN param.
+	if err := p.tryFoldPair(values, operators.Step{Operator: "Conv", Inputs: []int{0, 2}}, operators.Step{Operator: "BatchNormalization", Inputs: []int{7, 3, 6, 6, 6}, CNN: operators.CNNConfig{Epsilon: 1e-5}}, consts); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.tryFoldPair(values, operators.Step{Operator: "Conv", Inputs: []int{0, 2}}, operators.Step{Operator: "BatchNormalization", Inputs: []int{7, 0, 6, 6, 6}, CNN: operators.CNNConfig{Epsilon: 1e-5}}, consts); err != nil {
+		t.Fatal(err)
+	}
+
+	// foldConvBatchNorm cancelled & nil lifetimes & multi-output BN.
+	if err := p.foldConvBatchNorm(cancelled, values, steps, lifetimes, nil, consts, convByOut); !errors.Is(err, context.Canceled) {
+		t.Fatalf("foldConvBatchNorm(cancelled) = %v", err)
+	}
+
+	if err := p.foldConvBatchNorm(context.Background(), values, steps, nil, nil, consts, convByOut); err != nil {
+		t.Fatal(err)
+	}
+
+	// detectFusedTransposeMatMul guards and cancelled ctx.
+	if err := p.detectFusedTransposeMatMul(context.Background(), values, steps, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.detectFusedTransposeMatMul(cancelled, values, steps, lifetimes, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("detectFusedTransposeMatMul(cancelled) = %v", err)
+	}
+
+	if err := p.detectFusedTransposeMatMul(context.Background(), values, steps, lifetimes, map[string]int{"mat_out": 14}); err != nil {
+		t.Fatal(err)
+	}
+
+	// classifyStepInputs, computeActivationFloat32Needs, computeAllConsumersCPUOnly across all operator branches.
+	usedG := make([]bool, len(values))
+	usedT := make([]bool, len(values))
+	needsF32 := make([]bool, len(values))
+	redElig := make([]bool, len(values))
+	for _, s := range steps {
+		p.classifyStepInputs(s, consts, usedG, usedT, needsF32, redElig)
+	}
+
+	p.classifyStepInputs(operators.Step{Operator: "MatMul", Inputs: []int{11, 12}}, consts, usedG, usedT, needsF32, redElig)
+	p.classifyStepInputs(operators.Step{Operator: "Gemm", Inputs: []int{11, 12, 6}}, consts, usedG, usedT, needsF32, redElig)
+	p.classifyStepInputs(operators.Step{Operator: "Relu", Inputs: []int{0}}, consts, usedG, usedT, needsF32, redElig)
+	p.classifyStepInputs(operators.Step{Operator: "BatchNormalization", Inputs: []int{0, 6, 6, 6, 6}}, consts, usedG, usedT, needsF32, redElig)
+	p.classifyStepInputs(operators.Step{Operator: "ReduceMean", Inputs: []int{0}}, consts, usedG, usedT, needsF32, redElig)
+
+	p.foldedBNStep[1] = 0
+	_ = p.computeActivationFloat32Needs(values, steps, consts)
+	_ = computeAllConsumersCPUOnly(values, steps, map[string]int{"mat_out": 14})
+
+	// uploadConstants on a pure integer/scalar graph (zero GPU tensor allocations).
+	intOnlyValues := []operators.Value{
+		{Name: "a", Input: true, Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 2}}}},
+		{Name: "sc", Default: f32ScalarConst},
+		{Name: "b", Producer: 0},
+	}
+	intOnlySteps := []operators.Step{
+		{Index: 0, Operator: "Neg", Inputs: []int{0}, Outputs: []int{2}},
+		{Index: 1, Operator: "Shape", Inputs: []int{0}, Outputs: []int{2}},
+	}
+	intLT := &valueLifetimes{owners: []int{0, 1, 2}, consumers: []int{2, 0, 0}, pinned: []bool{true, true, false}}
+	if err := p.uploadConstants(context.Background(), intOnlyValues, intOnlySteps, intLT, map[string]int{"b": 2}); err != nil {
+		t.Fatalf("uploadConstants integer-only = %v", err)
+	}
+
+	if err := p.uploadConstants(cancelled, intOnlyValues, intOnlySteps, intLT, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("uploadConstants(cancelled) = %v", err)
+	}
+}
+
+func TestMetalEvaluationPureGoHelpersAndFallbacks(t *testing.T) {
+	limits, err := (Limits{}).normalized()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	plan := &executionPlan{
+		limits: limits,
+		values: []operators.Value{
+			{Name: "i64", Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 2}, {Kind: graph.FixedDimension, Value: 2}}}},
+			{Name: "f32_2x2", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 2}, {Kind: graph.FixedDimension, Value: 2}}}},
+			{Name: "f32_0", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 0}, {Kind: graph.FixedDimension, Value: 2}}}},
+			{Name: "f32_scalar", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "out", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 99}}}},
+			{Name: "empty"},
+			{Name: "ext"},
+		},
+		lifetimes: &valueLifetimes{
+			owners:  []int{0, 1, 2, 3, 4, 5, 6},
+			pinned:  make([]bool, 7),
+			retire:  [][]int{{0}},
+			members: [][]int{{0}, {1}, {2}, {3}, {4}, {5}, {6}},
+		},
+	}
+
+	eval, err := newEvaluation(context.Background(), plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	i64Mat := mustTensorI64(t, []int64{2, 2}, []int64{1, 2, 3, 4})
+	f32Mat := mustTensorF32(t, []int64{2, 2}, []float32{1, 2, 3, 4})
+	f32Zero := mustTensorF32(t, []int64{0, 2}, nil)
+	f32Scalar := mustTensorF32(t, nil, []float32{1})
+	boolExt := extValue{bools: newOwnedBoolTensor([]int64{2}, []bool{true, false})}
+
+	eval.storage.values[0] = i64Mat
+	eval.storage.values[1] = f32Mat
+	eval.storage.values[2] = f32Zero
+	eval.storage.values[3] = f32Scalar
+	eval.storage.setExt(6, boolExt)
+
+	mp := &metalPlan{
+		options:                ExecutionOptions{Device: DeviceMetal, ActivationPrecision: ActivationFloat16, WeightPrecision: WeightFloat16},
+		weights:                make(map[int]*gpu.Tensor),
+		transposedWeights:      make(map[int]*gpu.Tensor),
+		foldedConvs:            make(map[int]foldedConv),
+		foldedBNStep:           make(map[int]int),
+		fusedTransposeStep:     make(map[int]fusedTransposeInfo),
+		fusedMatMulStep:        make(map[int]int),
+		scalarFloat32Constants: map[int]float32{3: float32(math.NaN())},
+	}
+
+	m := newMetalEvaluation(context.Background(), mp, newMetalCache(nil), len(plan.values))
+	defer func() {
+		if closeErr := m.close(); closeErr != nil {
+			t.Errorf("m.close() = %v", closeErr)
+		}
+	}()
+
+	// Pure helper functions in metal_evaluation.go.
+	if m.activationDType() != gpu.Float16 {
+		t.Fatalf("activationDType() = %v, want Float16", m.activationDType())
+	}
+
+	if !outerRowsOne([]int64{1, 1, 4}) || outerRowsOne([]int64{2, 4}) {
+		t.Fatal("outerRowsOne mismatch")
+	}
+
+	if !allInt64Equal([]int64{3, 3}) || allInt64Equal([]int64{3, 4}) || !allInt64Equal(nil) {
+		t.Fatal("allInt64Equal mismatch")
+	}
+
+	if !conv2DGeometryFitsInt32([]int64{1, 1, 4, 4}, []int64{1, 1, 3, 3}, []int64{1, 1, 2, 2}, gpu.Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}}) {
+		t.Fatal("expected conv2DGeometryFitsInt32 true")
+	}
+
+	if pool2DGeometryFitsInt32([]int64{1, 1, 4, 4}, []int64{1, 1, 2, 2}, gpu.Pool2DConfig{Kernel: [2]int64{math.MaxInt32 + 1, 1}, Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}}) {
+		t.Fatal("expected pool2DGeometryFitsInt32 false on huge kernel")
+	}
+
+	if dt, sh := m.valueMeta(eval, 6); dt != Bool || !slices.Equal(sh, []int64{2}) {
+		t.Fatalf("valueMeta(ext) = (%v, %v)", dt, sh)
+	}
+
+	if dt, sh := m.valueMeta(eval, 5); dt != Invalid || sh != nil {
+		t.Fatalf("valueMeta(empty) = (%v, %v)", dt, sh)
+	}
+
+	var nilM *metalEvaluation
+	if nilM.shapeOf(0) != nil || m.shapeOf(-1) != nil {
+		t.Fatal("shapeOf out of bounds should return nil")
+	}
+
+	if err := nilM.close(); err != nil {
+		t.Fatalf("nilM.close() = %v", err)
+	}
+
+	if err := m.flush(); err != nil {
+		t.Fatalf("m.flush() nil scope = %v", err)
+	}
+
+	m.releaseBuffer(nil)
+	m.releaseBuffer(&gpu.Tensor{})
+	m.bindAlias(4, 5)
+	m.after(-1, plan.lifetimes)
+	m.after(0, plan.lifetimes)
+
+	// publishGPUValueRecord / publishGPUView shape error.
+	if err := m.publishGPUValue(eval, 4, nil, nil, []int64{2, 2}); !errors.Is(err, ErrInvalidModel) {
+		t.Fatalf("publishGPUValue mismatch = %v, want ErrInvalidModel", err)
+	}
+
+	if err := m.publishGPUView(eval, 4, 5, nil, []int64{2, 2}); !errors.Is(err, ErrInvalidModel) {
+		t.Fatalf("publishGPUView mismatch = %v, want ErrInvalidModel", err)
+	}
+
+	// ensureDeviceInput error paths (missing value, non-float32).
+	if _, err := m.ensureDeviceInput(eval, 5); !errors.Is(err, ErrInvalidModel) {
+		t.Fatalf("ensureDeviceInput(missing) = %v", err)
+	}
+
+	if _, err := m.ensureDeviceInput(eval, 0); err == nil {
+		t.Fatal("expected ensureDeviceInput(int64) error")
+	}
+
+	// materialize & materializeInputs pure paths.
+	if out, err := m.materialize(eval, -1); out != nil || err != nil {
+		t.Fatalf("materialize(-1) = (%v, %v)", out, err)
+	}
+
+	if out, err := m.materialize(eval, 1); out != f32Mat || err != nil {
+		t.Fatalf("materialize(host) = (%v, %v)", out, err)
+	}
+
+	if out, err := m.materialize(eval, 5); out != nil || err != nil {
+		t.Fatalf("materialize(empty) = (%v, %v)", out, err)
+	}
+
+	if err := m.materializeInputs(eval, operators.Step{Inputs: []int{-1, 1, 5, 6}}); err != nil {
+		t.Fatalf("materializeInputs() = %v", err)
+	}
+
+	// validateAndReserve rank/dim/bytes limits.
+	eval.plan.limits.MaxRank = 1
+	if err := m.validateAndReserve(eval, []int64{2, 2}); !errors.Is(err, ErrLimit) {
+		t.Fatalf("validateAndReserve rank = %v", err)
+	}
+
+	eval.plan.limits.MaxRank = 8
+	eval.plan.limits.MaxDimension = 1
+	if err := m.validateAndReserve(eval, []int64{2, 2}); !errors.Is(err, ErrLimit) {
+		t.Fatalf("validateAndReserve dim = %v", err)
+	}
+
+	eval.plan.limits.MaxDimension = 1024
+	eval.budget.limits.MaxTensorBytes = 4
+	if err := m.validateAndReserve(eval, []int64{2, 2}); !errors.Is(err, ErrLimit) {
+		t.Fatalf("validateAndReserve bytes = %v", err)
+	}
+
+	eval.budget.limits.MaxTensorBytes = 1 << 20
+
+	// tryStep fallbacks (handled=false, err=nil) across all operators on non-float32 / zero-shape / invalid attr cases.
+	fallbacks := []operators.Step{
+		{Operator: "UnsupportedOp", Inputs: []int{1}, Outputs: []int{4}},
+		{Operator: "Identity", Inputs: []int{1}, Outputs: []int{4}},
+		{Operator: "Relu", Inputs: []int{0}, Outputs: []int{4}},
+		{Operator: "Clip", Inputs: []int{0}, Outputs: []int{4}},
+		{Operator: "Clip", Inputs: []int{1, 3}, Outputs: []int{4}},
+		{Operator: "Clip", Inputs: []int{1, 5, 3}, Outputs: []int{4}},
+		{Operator: "LeakyRelu", Alpha: float32(math.NaN()), Inputs: []int{1}, Outputs: []int{4}},
+		{Operator: "LeakyRelu", Inputs: []int{0}, Outputs: []int{4}},
+		{Operator: "Cast", CastTo: Int64, Inputs: []int{1}, Outputs: []int{4}},
+		{Operator: "Cast", CastTo: Float32, Inputs: []int{0}, Outputs: []int{4}},
+		{Operator: "Softmax", Inputs: []int{0}, Outputs: []int{4}},
+		{Operator: "Softmax", SchemaVersion: 13, Axis: 9, Inputs: []int{1}, Outputs: []int{4}},
+		{Operator: "Softmax", SchemaVersion: 11, Axis: 0, Inputs: []int{1}, Outputs: []int{4}},
+		{Operator: "MatMul", Inputs: []int{0, 1}, Outputs: []int{4}},
+		{Operator: "MatMul", Inputs: []int{3, 1}, Outputs: []int{4}},
+		{Operator: "MatMul", Inputs: []int{2, 1}, Outputs: []int{4}},
+		{Operator: "Gemm", Inputs: []int{0, 1}, Outputs: []int{4}},
+		{Operator: "Gemm", Inputs: []int{3, 1}, Outputs: []int{4}},
+		{Operator: "Add", Inputs: []int{0, 1}, Outputs: []int{4}},
+		{Operator: "Add", Inputs: []int{3, 3}, Outputs: []int{4}},
+		{Operator: "LayerNormalization", Inputs: []int{1, 1}, Outputs: []int{4, 0}},
+		{Operator: "LayerNormalization", Inputs: []int{1, 1}, Outputs: []int{4, -1, 0}},
+		{Operator: "LayerNormalization", Epsilon: 0, Inputs: []int{1, 1}, Outputs: []int{4}},
+		{Operator: "LayerNormalization", Epsilon: 1e-5, Axis: 0, Inputs: []int{1, 1}, Outputs: []int{4}},
+		{Operator: "Transpose", Inputs: []int{0}, Outputs: []int{4}},
+		{Operator: "Transpose", Inputs: []int{1}, Permutation: []int64{0}, PermutationSet: true, Outputs: []int{4}},
+		{Operator: "Shape", Inputs: []int{1}, Outputs: []int{4}},
+		{Operator: "Reshape", Inputs: []int{0, 0}, Outputs: []int{4}},
+		{Operator: "Gather", Inputs: []int{1, 1}, Outputs: []int{4}},
+		{Operator: "Conv", Inputs: []int{0, 1}, Outputs: []int{4}},
+		{Operator: "BatchNormalization", Inputs: []int{0, 1, 1, 1, 1}, Outputs: []int{4}},
+		{Operator: "BatchNormalization", Inputs: []int{1, 1, 1, 1, 1}, Outputs: []int{4, 0}},
+		{Operator: "MaxPool", Inputs: []int{0}, Outputs: []int{4}},
+		{Operator: "Concat", Axis: 0, Inputs: []int{0, 1}, Outputs: []int{4}},
+		{Operator: "Expand", Inputs: []int{0, 0}, Outputs: []int{4}},
+		{Operator: "Split", SchemaVersion: 13, Axis: 0, Inputs: []int{0}, Outputs: []int{4}},
+		{Operator: "ReduceMean", SchemaVersion: 11, Axes: []int64{0, 1}, Inputs: []int{1}, Outputs: []int{4}},
+		{Operator: "Slice", Inputs: []int{0, 0, 0}, Outputs: []int{4}},
+	}
+
+	for _, step := range fallbacks {
+		handled, stepErr := m.tryStep(eval, step)
+		if handled || stepErr != nil {
+			t.Fatalf("tryStep(%s) = (%v, %v), want (false, nil)", step.Operator, handled, stepErr)
+		}
+	}
+
+	// resolveMetalSplitMeta, resolveSingleReduceMeanAxis, resolveSingleAxisSlicePlan pure unit checks.
+	if _, _, _, ok := resolveMetalSplitMeta(eval, operators.Step{Operator: "Split", SchemaVersion: 18, NumOutputsSet: true, NumOutputs: 3, Outputs: []int{4, 4}}, []int64{4, 4}); ok {
+		t.Fatal("expected Split-18 mismatch false")
+	}
+
+	if ax, ok := resolveSingleReduceMeanAxis(eval, operators.Step{Operator: "ReduceMean", SchemaVersion: 11, Axes: []int64{-1}}, 3); !ok || ax != 2 {
+		t.Fatalf("resolveSingleReduceMeanAxis(-1) = (%d, %v)", ax, ok)
+	}
+
+	if _, ok := resolveSingleReduceMeanAxis(eval, operators.Step{Operator: "ReduceMean", SchemaVersion: 18, Inputs: []int{1, 5}}, 3); ok {
+		t.Fatal("expected ReduceMean-18 missing axes tensor false")
+	}
+
+	// resolveSingleAxisSlicePlan identity & single-axis non-identity.
+	eval.storage.values[5] = mustTensorI64(t, []int64{1}, []int64{0})
+	eval.storage.values[4] = mustTensorI64(t, []int64{1}, []int64{2})
+	if outSh, _, _, _, isID, ok := resolveSingleAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{1, 5, 4}}, []int64{2, 2}); !ok || !isID || !slices.Equal(outSh, []int64{2, 2}) {
+		t.Fatalf("resolveSingleAxisSlicePlan identity = (%v, %v, %v)", outSh, isID, ok)
+	}
+
+	eval.storage.values[4] = mustTensorI64(t, []int64{1}, []int64{1})
+	if outSh, ax, st, sp, isID, ok := resolveSingleAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{1, 5, 4}}, []int64{2, 2}); !ok || isID || ax != 0 || st != 0 || sp != 1 || !slices.Equal(outSh, []int64{1, 2}) {
+		t.Fatalf("resolveSingleAxisSlicePlan = (%v, %d, %d, %d, %v, %v)", outSh, ax, st, sp, isID, ok)
+	}
+}
+
+func TestMetalEvaluationTryValidationAndPureBranches(t *testing.T) {
+	limits, err := (Limits{}).normalized()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	plan := &executionPlan{
+		limits: limits,
+		values: []operators.Value{
+			{Name: "x2x2", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 2}, {Kind: graph.FixedDimension, Value: 2}}}},
+			{Name: "x4d", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 1}, {Kind: graph.FixedDimension, Value: 1}, {Kind: graph.FixedDimension, Value: 2}, {Kind: graph.FixedDimension, Value: 2}}}},
+			{Name: "w4d", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "b1d", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "i64_v", Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true}},
+			{Name: "sc_min", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "sc_max", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "out_bad", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 99}}}},
+			{Name: "out_ok", Info: graph.ValueInfo{DataType: Float32}},
+			{Name: "out_i64", Info: graph.ValueInfo{DataType: Int64}},
+			{Name: "x2x3", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "x1x1", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "aux0"},
+			{Name: "aux1"},
+			{Name: "aux2"},
+			{Name: "aux3"},
+		},
+		lifetimes: &valueLifetimes{
+			owners:  make([]int, 16),
+			pinned:  make([]bool, 16),
+			members: make([][]int, 16),
+		},
+	}
+
+	for i := range 16 {
+		plan.lifetimes.owners[i] = i
+		plan.lifetimes.members[i] = []int{i}
+	}
+
+	eval, err := newEvaluation(context.Background(), plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eval.storage.values[0] = mustTensorF32(t, []int64{2, 2}, []float32{1, 2, 3, 4})
+	eval.storage.values[1] = mustTensorF32(t, []int64{1, 1, 2, 2}, []float32{1, 2, 3, 4})
+	eval.storage.values[2] = mustTensorF32(t, []int64{1, 1, 1, 1}, []float32{1})
+	eval.storage.values[3] = mustTensorF32(t, []int64{1}, []float32{1})
+	eval.storage.values[4] = mustTensorI64(t, []int64{1}, []int64{0})
+	eval.storage.values[5] = mustTensorF32(t, nil, []float32{5})
+	eval.storage.values[6] = mustTensorF32(t, nil, []float32{1})
+	eval.storage.values[10] = mustTensorF32(t, []int64{2, 3}, []float32{1, 2, 3, 4, 5, 6})
+	eval.storage.values[11] = mustTensorF32(t, []int64{1, 1}, []float32{1})
+
+	mp := &metalPlan{
+		options:                ExecutionOptions{Device: DeviceMetal},
+		weights:                map[int]*gpu.Tensor{3: {}},
+		transposedWeights:      make(map[int]*gpu.Tensor),
+		foldedConvs:            make(map[int]foldedConv),
+		foldedBNStep:           map[int]int{10: 9},
+		fusedTransposeStep:     make(map[int]fusedTransposeInfo),
+		fusedMatMulStep:        make(map[int]int),
+		scalarFloat32Constants: map[int]float32{5: 5, 6: 1},
+		allConsumersCPUOnly:    make([]bool, 16),
+	}
+	mp.allConsumersCPUOnly[8] = true
+
+	m := newMetalEvaluation(context.Background(), mp, newMetalCache(nil), len(plan.values))
+	m.foldedConvRan = map[int]bool{9: true}
+	dummyGPU := &gpu.Tensor{}
+	m.values[0] = dummyGPU
+	m.shapes[0] = []int64{2, 2}
+
+	// ensureDeviceInput hits pre-uploaded weight fast path.
+	if w, wErr := m.ensureDeviceInput(eval, 3); wErr != nil || w != mp.weights[3] {
+		t.Fatalf("ensureDeviceInput(weight) = (%v, %v)", w, wErr)
+	}
+
+	// tryIdentity success & error.
+	if handled, sErr := m.tryIdentity(eval, operators.Step{Operator: "Identity", Inputs: []int{0}, Outputs: []int{8}}); !handled || sErr != nil {
+		t.Fatalf("tryIdentity success = (%v, %v)", handled, sErr)
+	}
+
+	if handled, sErr := m.tryIdentity(eval, operators.Step{Operator: "Identity", Inputs: []int{0}, Outputs: []int{7}}); !handled || !errors.Is(sErr, ErrInvalidModel) {
+		t.Fatalf("tryIdentity shape error = (%v, %v)", handled, sErr)
+	}
+
+	// tryDeferTranspose & tryShape using deferredTransposes & GPU value.
+	if handled, sErr := m.tryDeferTranspose(eval, operators.Step{Operator: "Transpose", Inputs: []int{0}, Outputs: []int{8}}, fusedTransposeInfo{requiresRank2: true}); !handled || sErr != nil {
+		t.Fatalf("tryDeferTranspose success = (%v, %v)", handled, sErr)
+	}
+
+	if handled, sErr := m.tryDeferTranspose(eval, operators.Step{Operator: "Transpose", Inputs: []int{0}, Outputs: []int{7}}, fusedTransposeInfo{requiresRank2: true}); !handled || !errors.Is(sErr, ErrInvalidModel) {
+		t.Fatalf("tryDeferTranspose shape error = (%v, %v)", handled, sErr)
+	}
+
+	if handled, sErr := m.tryShape(eval, operators.Step{Operator: "Shape", Inputs: []int{8}, Outputs: []int{9}}); !handled || sErr != nil {
+		t.Fatalf("tryShape deferred success = (%v, %v)", handled, sErr)
+	}
+
+	if handled, sErr := m.tryShape(eval, operators.Step{Operator: "Shape", Inputs: []int{0}, Outputs: []int{7}}); !handled || !errors.Is(sErr, ErrInvalidModel) {
+		t.Fatalf("tryShape bad out = (%v, %v)", handled, sErr)
+	}
+
+	// tryBatchNorm folded BN fast path (both success and shape mismatch).
+	if handled, sErr := m.tryBatchNorm(eval, operators.Step{Index: 10, Operator: "BatchNormalization", Inputs: []int{0, 3, 3, 3, 3}, Outputs: []int{8}}); !handled || sErr != nil {
+		t.Fatalf("tryBatchNorm folded = (%v, %v)", handled, sErr)
+	}
+
+	if handled, sErr := m.tryBatchNorm(eval, operators.Step{Index: 10, Operator: "BatchNormalization", Inputs: []int{0, 3, 3, 3, 3}, Outputs: []int{7}}); !handled || !errors.Is(sErr, ErrInvalidModel) {
+		t.Fatalf("tryBatchNorm folded err = (%v, %v)", handled, sErr)
+	}
+
+	// Retire deferred transpose.
+	m.retireValue(8)
+
+	// Pure-Go fallback checks (handled=false) before any GPU call.
+	m.values[0] = nil
+	m.shapes[0] = nil
+
+	// Clip with minVal > maxVal returns false.
+	if handled, sErr := m.tryClip(eval, operators.Step{Operator: "Clip", Inputs: []int{0, 5, 6}, Outputs: []int{8}}); handled || sErr != nil {
+		t.Fatalf("tryClip min>max = (%v, %v)", handled, sErr)
+	}
+
+	// MatMul fallbacks: deferred transpose rank mismatch, K mismatch, batch broadcast mismatch.
+	m.deferredTransposes[8] = deferredTranspose{}
+	m.shapes[8] = []int64{2, 2}
+	if handled, sErr := m.tryMatMul(eval, operators.Step{Operator: "MatMul", Inputs: []int{10, 8}, Outputs: []int{8}}); handled || sErr != nil {
+		t.Fatalf("tryMatMul deferred K mismatch = (%v, %v)", handled, sErr)
+	}
+
+	delete(m.deferredTransposes, 8)
+	if handled, sErr := m.tryMatMul(eval, operators.Step{Operator: "MatMul", Inputs: []int{10, 0}, Outputs: []int{8}}); handled || sErr != nil {
+		t.Fatalf("tryMatMul K mismatch = (%v, %v)", handled, sErr)
+	}
+
+	// Gemm fallbacks: TransposeA+TransposeB K mismatch, bias mismatch.
+	if handled, sErr := m.tryGemm(eval, operators.Step{Operator: "Gemm", Inputs: []int{0, 10}, Outputs: []int{8}, Gemm: tensor.GemmConfig{TransposeA: true, TransposeB: true}}); handled || sErr != nil {
+		t.Fatalf("tryGemm TransposeB K mismatch = (%v, %v)", handled, sErr)
+	}
+
+	if handled, sErr := m.tryGemm(eval, operators.Step{Operator: "Gemm", Inputs: []int{0, 0, 10}, Outputs: []int{8}}); handled || sErr != nil {
+		t.Fatalf("tryGemm bias broadcast mismatch = (%v, %v)", handled, sErr)
+	}
+
+	// Elementwise allConsumersCPUOnly skip & BroadcastShape mismatch.
+	if handled, sErr := m.tryElementwise(eval, operators.Step{Operator: "Add", Inputs: []int{0, 0}, Outputs: []int{8}}); handled || sErr != nil {
+		t.Fatalf("tryElementwise allConsumersCPUOnly = (%v, %v)", handled, sErr)
+	}
+
+	if handled, sErr := m.tryElementwise(eval, operators.Step{Operator: "Add", Inputs: []int{0, 10}, Outputs: []int{8}}); handled || sErr != nil {
+		t.Fatalf("tryElementwise broadcast mismatch = (%v, %v)", handled, sErr)
+	}
+
+	// LayerNorm width mismatch & bias mismatch.
+	if handled, sErr := m.tryLayerNorm(eval, operators.Step{Operator: "LayerNormalization", Epsilon: 1e-5, Axis: -1, Inputs: []int{0, 3}, Outputs: []int{8}}); handled || sErr != nil {
+		t.Fatalf("tryLayerNorm width mismatch = (%v, %v)", handled, sErr)
+	}
+
+	if handled, sErr := m.tryLayerNorm(eval, operators.Step{Operator: "LayerNormalization", Epsilon: 1e-5, Axis: -1, Inputs: []int{11, 3, 10}, Outputs: []int{8}}); handled || sErr != nil {
+		t.Fatalf("tryLayerNorm bias mismatch = (%v, %v)", handled, sErr)
+	}
+
+	// Gather out-of-bounds index -> ErrInvalidModel, empty indices -> false.
+	eval.storage.values[12] = mustTensorI64(t, []int64{1}, []int64{99})
+	if handled, sErr := m.tryGather(eval, operators.Step{Operator: "Gather", Axis: 0, Inputs: []int{10, 12}, Outputs: []int{8}}); !handled || !errors.Is(sErr, ErrInvalidModel) {
+		t.Fatalf("tryGather OOB = (%v, %v)", handled, sErr)
+	}
+
+	eval.storage.values[12] = mustTensorI64(t, []int64{0}, nil)
+	if handled, sErr := m.tryGather(eval, operators.Step{Operator: "Gather", Axis: 0, Inputs: []int{10, 12}, Outputs: []int{8}}); handled || sErr != nil {
+		t.Fatalf("tryGather empty = (%v, %v)", handled, sErr)
+	}
+
+	// Conv / Pool2D / BatchNorm / Concat / Expand / Split / ReduceMean / Slice fallbacks.
+	if handled, sErr := m.tryConv(eval, operators.Step{Operator: "Conv", Inputs: []int{1, 2, 10}, Outputs: []int{8}}); handled || sErr != nil {
+		t.Fatalf("tryConv bad bias = (%v, %v)", handled, sErr)
+	}
+
+	if handled, sErr := m.tryPool2D(eval, operators.Step{Operator: "MaxPool", Inputs: []int{1}, Outputs: []int{8}}); handled || sErr != nil {
+		t.Fatalf("tryPool2D bad kernel = (%v, %v)", handled, sErr)
+	}
+
+	if handled, sErr := m.tryBatchNorm(eval, operators.Step{Operator: "BatchNormalization", Inputs: []int{1, 3, 3, 3, 10}, Outputs: []int{8}}); handled || sErr != nil {
+		t.Fatalf("tryBatchNorm bad shape = (%v, %v)", handled, sErr)
+	}
+
+	if handled, sErr := m.tryConcat(eval, operators.Step{Operator: "Concat", Axis: 0, Inputs: []int{0, 10}, Outputs: []int{8}}); handled || sErr != nil {
+		t.Fatalf("tryConcat dim mismatch = (%v, %v)", handled, sErr)
+	}
+
+	eval.storage.values[12] = mustTensorI64(t, []int64{2}, []int64{5, 5})
+	if handled, sErr := m.tryExpand(eval, operators.Step{Operator: "Expand", Inputs: []int{0, 12}, Outputs: []int{8}}); handled || sErr != nil {
+		t.Fatalf("tryExpand mismatch = (%v, %v)", handled, sErr)
+	}
+
+	// Split outer>1 unequal splits -> false.
+	eval.storage.values[12] = mustTensorI64(t, []int64{2}, []int64{1, 2})
+	if handled, sErr := m.trySplit(eval, operators.Step{Operator: "Split", SchemaVersion: 13, Axis: 1, Inputs: []int{10, 12}, Outputs: []int{8, 8}}); handled || sErr != nil {
+		t.Fatalf("trySplit unequal outer>1 = (%v, %v)", handled, sErr)
+	}
+
+	// Now force validateAndReserve to fail via tiny MaxTensorBytes so EVERY try* hits its validateAndReserve error return!
+	eval.budget.limits.MaxTensorBytes = 2
+	eval.storage.values[12] = mustTensorI64(t, []int64{2}, []int64{2, 2})
+	eval.storage.values[13] = mustTensorI64(t, []int64{1}, []int64{0})
+	eval.storage.values[14] = mustTensorI64(t, []int64{1}, []int64{1})
+	eval.storage.values[15] = mustTensorI64(t, []int64{1}, []int64{-1})
+
+	reserveChecks := []operators.Step{
+		{Operator: "Relu", Inputs: []int{0}, Outputs: []int{8}},
+		{Operator: "Clip", Inputs: []int{0, 6, 5}, Outputs: []int{8}},
+		{Operator: "LeakyRelu", Alpha: 0.1, Inputs: []int{0}, Outputs: []int{8}},
+		{Operator: "Cast", CastTo: Float32, Inputs: []int{0}, Outputs: []int{8}},
+		{Operator: "Softmax", SchemaVersion: 13, Axis: -1, Inputs: []int{0}, Outputs: []int{8}},
+		{Operator: "MatMul", Inputs: []int{0, 10}, Outputs: []int{8}},
+		{Operator: "Gemm", Inputs: []int{0, 10, 3}, Outputs: []int{8}, Gemm: tensor.GemmConfig{Alpha: 1, Beta: 1}},
+		{Operator: "Add", Inputs: []int{0, 11}, Outputs: []int{9}},
+		{Operator: "LayerNormalization", Epsilon: 1e-5, Axis: -1, Inputs: []int{11, 3, 3}, Outputs: []int{8}},
+		{Operator: "Transpose", Inputs: []int{0}, Permutation: []int64{1, 0}, PermutationSet: true, Outputs: []int{8}},
+		{Operator: "Reshape", Inputs: []int{0, 12}, Outputs: []int{8}},
+		{Operator: "Flatten", Axis: 1, Inputs: []int{1}, Outputs: []int{8}},
+		{Operator: "Squeeze", SchemaVersion: 13, Inputs: []int{1}, Outputs: []int{8}},
+		{Operator: "Unsqueeze", SchemaVersion: 11, Axes: []int64{0}, AxesSet: true, Inputs: []int{0}, Outputs: []int{8}},
+		{Operator: "Gather", Axis: 0, Inputs: []int{10, 13}, Outputs: []int{8}},
+		{Operator: "Conv", Inputs: []int{1, 2, 3}, Outputs: []int{8}, CNN: operators.CNNConfig{Conv: tensor.Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}, Groups: 1}}},
+		{Operator: "BatchNormalization", Inputs: []int{1, 3, 3, 3, 3}, Outputs: []int{8}, CNN: operators.CNNConfig{Epsilon: 1e-5}},
+		{Operator: "GlobalAveragePool", Inputs: []int{1}, Outputs: []int{8}},
+		{Operator: "Concat", Axis: 0, Inputs: []int{0, 0}, Outputs: []int{8}},
+		{Operator: "Expand", Inputs: []int{11, 12}, Outputs: []int{8}},
+		{Operator: "Split", SchemaVersion: 13, Axis: 0, Split: []int64{1, 1}, SplitSet: true, Inputs: []int{0}, Outputs: []int{8, 8}},
+		{Operator: "ReduceMean", SchemaVersion: 18, KeepDims: true, Inputs: []int{0, 15}, Outputs: []int{8}},
+		{Operator: "Slice", Inputs: []int{0, 13, 14}, Outputs: []int{8}},
+	}
+
+	for _, step := range reserveChecks {
+		handled, rErr := m.tryStep(eval, step)
+		if !handled || !errors.Is(rErr, ErrLimit) {
+			t.Fatalf("tryStep(%s) reserve check = (%v, %v), want (true, ErrLimit)", step.Operator, handled, rErr)
+		}
+	}
+
+	// Extra resolveSingleAxisSlicePlan error branches.
+	eval.storage.values[12] = mustTensorI64(t, []int64{1}, []int64{0})
+	if _, _, _, _, _, ok := resolveSingleAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{0, 13, 14, 12, 13}}, []int64{2, 2}); ok {
+		t.Fatal("expected step==0 Slice false")
+	}
+
+	if _, _, _, _, _, ok := resolveSingleAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{0, 13, 14, 4}}, []int64{2, 2}); !ok {
+		t.Fatal("expected valid axes=0 Slice true")
+	}
+}
+
+func TestMetalSessionCPUFallbackAndDeviceClosedPaths(t *testing.T) {
+	limits, err := (Limits{}).normalized()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Session with non-nil metalPlan + metalCache runs CPU-only ops cleanly and
+	// exercises Session.Run / Session.Close metal accounting paths on CPU.
+	plan := &executionPlan{
+		limits:   limits,
+		sessions: 1,
+		refs:     1,
+		metal: &metalPlan{
+			weights:                make(map[int]*gpu.Tensor),
+			transposedWeights:      make(map[int]*gpu.Tensor),
+			foldedConvs:            make(map[int]foldedConv),
+			foldedBNStep:           make(map[int]int),
+			fusedTransposeStep:     make(map[int]fusedTransposeInfo),
+			fusedMatMulStep:        make(map[int]int),
+			scalarFloat32Constants: make(map[int]float32),
+		},
+		values: []operators.Value{
+			{Name: "x", Input: true, Producer: -1, Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 2}}}},
+			{Name: "y", Producer: 0, Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 2}}}},
+		},
+		steps: []operators.Step{
+			{Index: 0, Operator: "Neg", Inputs: []int{0}, Outputs: []int{1}},
+		},
+		inputs:        []graph.ValueInfo{{Name: "x", DataType: Int64, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 2}}}},
+		outputs:       []graph.ValueInfo{{Name: "y", DataType: Int64, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 2}}}},
+		indices:       map[string]int{"x": 0, "y": 1},
+		inputIndices:  map[string]int{"x": 0},
+		outputNames:   map[string]int{"y": 1},
+		outputIndices: []int{1},
+		lifetimes: &valueLifetimes{
+			owners:  []int{0, 1},
+			pinned:  []bool{true, false},
+			retire:  [][]int{nil},
+			members: [][]int{{0}, {1}},
+		},
+	}
+
+	sess := newSession(plan)
+	inT := intTensor(t, []int64{2}, []int64{3, -4})
+	outs, err := sess.Run(context.Background(), map[string]*Tensor{"x": inT}, RunOptions{})
+	if err != nil {
+		t.Fatalf("sess.Run() = %v", err)
+	}
+
+	assertInt64s(t, outs[0].Tensor, []int64{2}, []int64{-3, 4})
+
+	// Failing run exercises run.metal.close() error cleanup path in Session.Run.
+	if _, err = sess.Run(context.Background(), nil, RunOptions{}); err == nil {
+		t.Fatal("expected missing input error")
+	}
+
+	if err = sess.Close(); err != nil {
+		t.Fatalf("sess.Close() = %v", err)
+	}
+
+	// With normal MaxTensorBytes and nil gpu.Device in metalCache, every tryStep
+	// passes pure-Go shape/config validation and hits ensureDeviceInput error return.
+	evalPlan := &executionPlan{
+		limits: limits,
+		values: []operators.Value{
+			{Name: "x2x2", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "x4d", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "w4d", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "b1d", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "i64_0", Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true}},
+			{Name: "sc_min", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "sc_max", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "x2x3", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "x1x1", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "out", Info: graph.ValueInfo{DataType: Float32}},
+			{Name: "aux0"},
+			{Name: "aux1"},
+			{Name: "aux2"},
+			{Name: "aux3"},
+		},
+		lifetimes: &valueLifetimes{
+			owners:  make([]int, 14),
+			pinned:  make([]bool, 14),
+			members: make([][]int, 14),
+		},
+	}
+
+	for i := range 14 {
+		evalPlan.lifetimes.owners[i] = i
+		evalPlan.lifetimes.members[i] = []int{i}
+	}
+
+	eval, err := newEvaluation(context.Background(), evalPlan)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eval.storage.values[0] = mustTensorF32(t, []int64{2, 2}, []float32{1, 2, 3, 4})
+	eval.storage.values[1] = mustTensorF32(t, []int64{1, 1, 2, 2}, []float32{1, 2, 3, 4})
+	eval.storage.values[2] = mustTensorF32(t, []int64{1, 1, 1, 1}, []float32{1})
+	eval.storage.values[3] = mustTensorF32(t, []int64{1}, []float32{1})
+	eval.storage.values[4] = mustTensorI64(t, []int64{1}, []int64{0})
+	eval.storage.values[5] = mustTensorF32(t, nil, []float32{1})
+	eval.storage.values[6] = mustTensorF32(t, nil, []float32{5})
+	eval.storage.values[7] = mustTensorF32(t, []int64{2, 3}, []float32{1, 2, 3, 4, 5, 6})
+	eval.storage.values[8] = mustTensorF32(t, []int64{1, 1}, []float32{1})
+	eval.storage.values[10] = mustTensorI64(t, []int64{2}, []int64{2, 2})
+	eval.storage.values[11] = mustTensorI64(t, []int64{1}, []int64{0})
+	eval.storage.values[12] = mustTensorI64(t, []int64{1}, []int64{1})
+	eval.storage.values[13] = mustTensorI64(t, []int64{1}, []int64{-1})
+
+	mp := &metalPlan{
+		options:                ExecutionOptions{Device: DeviceMetal},
+		weights:                make(map[int]*gpu.Tensor),
+		transposedWeights:      make(map[int]*gpu.Tensor),
+		foldedConvs:            make(map[int]foldedConv),
+		foldedBNStep:           make(map[int]int),
+		fusedTransposeStep:     make(map[int]fusedTransposeInfo),
+		fusedMatMulStep:        make(map[int]int),
+		scalarFloat32Constants: map[int]float32{5: 1, 6: 5},
+	}
+
+	m := newMetalEvaluation(context.Background(), mp, newMetalCache(nil), len(evalPlan.values))
+	deviceErrOps := []operators.Step{
+		{Operator: "Relu", Inputs: []int{0}, Outputs: []int{9}},
+		{Operator: "Clip", Inputs: []int{0, 5, 6}, Outputs: []int{9}},
+		{Operator: "LeakyRelu", Alpha: 0.1, Inputs: []int{0}, Outputs: []int{9}},
+		{Operator: "Cast", CastTo: Float32, Inputs: []int{0}, Outputs: []int{9}},
+		{Operator: "Softmax", SchemaVersion: 13, Axis: -1, Inputs: []int{0}, Outputs: []int{9}},
+		{Operator: "MatMul", Inputs: []int{0, 7}, Outputs: []int{9}},
+		{Operator: "Gemm", Inputs: []int{0, 7, 3}, Outputs: []int{9}, Gemm: tensor.GemmConfig{Alpha: 1, Beta: 1}},
+		{Operator: "Add", Inputs: []int{0, 8}, Outputs: []int{9}},
+		{Operator: "LayerNormalization", Epsilon: 1e-5, Axis: -1, Inputs: []int{8, 3, 3}, Outputs: []int{9}},
+		{Operator: "Transpose", Inputs: []int{0}, Permutation: []int64{1, 0}, PermutationSet: true, Outputs: []int{9}},
+		{Operator: "Reshape", Inputs: []int{0, 10}, Outputs: []int{9}},
+		{Operator: "Gather", Axis: 0, Inputs: []int{7, 11}, Outputs: []int{9}},
+		{Operator: "Conv", Inputs: []int{1, 2, 3}, Outputs: []int{9}, CNN: operators.CNNConfig{Conv: tensor.Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}, Groups: 1}}},
+		{Operator: "BatchNormalization", Inputs: []int{1, 3, 3, 3, 3}, Outputs: []int{9}, CNN: operators.CNNConfig{Epsilon: 1e-5}},
+		{Operator: "GlobalAveragePool", Inputs: []int{1}, Outputs: []int{9}},
+		{Operator: "Concat", Axis: 0, Inputs: []int{0, 0}, Outputs: []int{9}},
+		{Operator: "Expand", Inputs: []int{8, 10}, Outputs: []int{9}},
+		{Operator: "Split", SchemaVersion: 13, Axis: 0, Split: []int64{1, 1}, SplitSet: true, Inputs: []int{0}, Outputs: []int{9, 9}},
+		{Operator: "ReduceMean", SchemaVersion: 18, KeepDims: true, Inputs: []int{0, 13}, Outputs: []int{9}},
+		{Operator: "Slice", Inputs: []int{0, 11, 12}, Outputs: []int{9}},
+	}
+
+	for _, step := range deviceErrOps {
+		handled, dErr := m.tryStep(eval, step)
+		if !handled || dErr == nil {
+			t.Fatalf("tryStep(%s) with nil device = (%v, %v), want (true, error)", step.Operator, handled, dErr)
+		}
+	}
+}
+
+func TestMetalPlanAndEvaluationExtraPureGoPaths(t *testing.T) {
+	limits, err := (Limits{}).normalized()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// uploadConstants with zero-element Float32 constants (!validGPUShape) covers
+	// step scanning, Conv+BN fold attempt, Transpose+MatMul fusion, and
+	// computeActivationFloat32Needs without calling device tensor allocation.
+	zeroF32Const := graph.NewConstant("zf32", mustTensorF32(t, []int64{0, 2}, nil))
+	zeroConvW := graph.NewConstant("zcw", mustTensorF32(t, []int64{0, 1, 1, 1}, nil))
+	zeroBN := graph.NewConstant("zbn", mustTensorF32(t, []int64{0}, nil))
+	p := &metalPlan{
+		options:                ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat16, ActivationPrecision: ActivationFloat16},
+		weights:                make(map[int]*gpu.Tensor),
+		transposedWeights:      make(map[int]*gpu.Tensor),
+		foldedConvs:            make(map[int]foldedConv),
+		foldedBNStep:           map[int]int{1: 0},
+		fusedTransposeStep:     make(map[int]fusedTransposeInfo),
+		fusedMatMulStep:        make(map[int]int),
+		scalarFloat32Constants: make(map[int]float32),
+	}
+
+	vals := []operators.Value{
+		{Name: "x", Input: true, Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 2}, {Kind: graph.FixedDimension, Value: 2}}}},
+		{Name: "zcw", Default: zeroConvW},
+		{Name: "zbn", Default: zeroBN},
+		{Name: "conv_out", Producer: 0},
+		{Name: "bn_out", Producer: 1},
+		{Name: "zf32", Default: zeroF32Const},
+		{Name: "tr_out", Producer: 2, Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 2}, {Kind: graph.FixedDimension, Value: 2}}}},
+		{Name: "mm_out", Producer: 3, Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 2}, {Kind: graph.FixedDimension, Value: 2}}}},
+		{Name: "c_out", Producer: 4},
+		{Name: "cast_out", Producer: 5},
+		{Name: "id_out", Producer: 6},
+	}
+
+	steps := []operators.Step{
+		{Index: 0, Operator: "Conv", Inputs: []int{0, 1, 2}, Outputs: []int{3}},
+		{Index: 1, Operator: "BatchNormalization", Inputs: []int{3, 2, 2, 2, 2}, Outputs: []int{4}, CNN: operators.CNNConfig{Epsilon: 1e-5}},
+		{Index: 2, Operator: "Transpose", Inputs: []int{0}, Outputs: []int{6}, Permutation: []int64{1, 0}, PermutationSet: true},
+		{Index: 3, Operator: "MatMul", Inputs: []int{0, 6}, Outputs: []int{7}},
+		{Index: 4, Operator: "Constant", Outputs: []int{8}, Constant: zeroF32Const},
+		{Index: 5, Operator: "Cast", CastTo: Float32, Inputs: []int{5}, Outputs: []int{9}},
+		{Index: 6, Operator: "Identity", Inputs: []int{9}, Outputs: []int{10}},
+	}
+
+	lt := &valueLifetimes{
+		owners:    []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10},
+		consumers: []int{3, 1, 4, 1, 0, 1, 1, 0, 0, 1, 0},
+		pinned:    make([]bool, 11),
+	}
+
+	if err = p.uploadConstants(context.Background(), vals, steps, lt, map[string]int{"mm_out": 7}); err != nil {
+		t.Fatalf("uploadConstants zero constants = %v", err)
+	}
+
+	// tryFoldPair executes weight/BN math cleanly and hits uploadTensor error when device == nil.
+	validConvW := graph.NewConstant("vcw", mustTensorF32(t, []int64{2, 1, 1, 1}, []float32{1, 2}))
+	validConvB := graph.NewConstant("vcb", mustTensorF32(t, []int64{2}, []float32{0.5, -0.5}))
+	validBN := graph.NewConstant("vbn", mustTensorF32(t, []int64{2}, []float32{1, 2}))
+	consts := []*graph.Constant{nil, validConvW, validConvB, validBN}
+	foldConvStep := operators.Step{Index: 0, Operator: "Conv", Inputs: []int{0, 1, 2}, Outputs: []int{3}}
+	foldBNStep := operators.Step{Index: 1, Operator: "BatchNormalization", Inputs: []int{3, 3, 3, 3, 3}, Outputs: []int{4}, CNN: operators.CNNConfig{Epsilon: 1e-5}}
+	if foldErr := p.tryFoldPair(vals, foldConvStep, foldBNStep, consts); foldErr == nil {
+		t.Fatal("expected uploadTensor error in tryFoldPair with nil device")
+	}
+
+	// Additional computeActivationFloat32Needs branches (unfolded Conv, Cast != Float32, Transpose unfused, Concat).
+	p.foldedConvs = make(map[int]foldedConv)
+	p.foldedBNStep = make(map[int]int)
+	p.fusedTransposeStep = make(map[int]fusedTransposeInfo)
+	actSteps := []operators.Step{
+		{Index: 0, Operator: "Conv", Inputs: []int{0, 1, 2}, Outputs: []int{3}},
+		{Index: 1, Operator: "BatchNormalization", Inputs: []int{3, 2, 2, 2, 2}, Outputs: []int{4}},
+		{Index: 2, Operator: "Cast", CastTo: Int64, Inputs: []int{4}, Outputs: []int{9}},
+		{Index: 3, Operator: "Cast", CastTo: Float32, Inputs: []int{9}, Outputs: []int{10}},
+		{Index: 4, Operator: "Transpose", Inputs: []int{10}, Outputs: []int{6}},
+		{Index: 5, Operator: "Concat", Inputs: []int{6, 0}, Outputs: []int{7}},
+		{Index: 6, Operator: "Add", Inputs: []int{7, 6}, Outputs: []int{8}},
+	}
+	_ = p.computeActivationFloat32Needs(vals, actSteps, consts)
+
+	// materializeDeferredTranspose & materializeInputs with deferredTranspose whose srcHost is already on CPU.
+	evalPlan := &executionPlan{
+		limits: limits,
+		values: []operators.Value{
+			{Name: "src"},
+			{Name: "dt"},
+			{Name: "out", Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 99}}}},
+			{Name: "bad_shape"},
+		},
+		lifetimes: &valueLifetimes{
+			owners:  []int{0, 1, 2, 3},
+			pinned:  make([]bool, 4),
+			members: [][]int{{0}, {1}, {2}, {3}},
+		},
+	}
+
+	eval, err := newEvaluation(context.Background(), evalPlan)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eval.storage.values[0] = mustTensorF32(t, []int64{2, 3}, []float32{1, 2, 3, 4, 5, 6})
+	m := newMetalEvaluation(context.Background(), p, newMetalCache(nil), len(evalPlan.values))
+	m.shapes[1] = []int64{3, 2}
+	m.deferredTransposes = map[int]deferredTranspose{
+		1: {
+			srcIdx: 0,
+			perm:   []int64{1, 0},
+		},
+	}
+
+	if err = m.materializeInputs(eval, operators.Step{Inputs: []int{1}}); err != nil {
+		t.Fatalf("materializeInputs(deferred) = %v", err)
+	}
+
+	if eval.storage.values[1] == nil || !slices.Equal(eval.storage.values[1].Shape(), []int64{3, 2}) {
+		t.Fatalf("materialized deferred transpose = %v", eval.storage.values[1])
+	}
+
+	// tryShape bytes limit.
+	eval.plan.limits.MaxTensorBytes = 4
+	m.values[0] = &gpu.Tensor{}
+	m.shapes[0] = []int64{2, 3}
+	if handled, sErr := m.tryShape(eval, operators.Step{Operator: "Shape", Inputs: []int{0}, Outputs: []int{2}}); !handled || !errors.Is(sErr, ErrLimit) {
+		t.Fatalf("tryShape bytes limit = (%v, %v)", handled, sErr)
+	}
+
+	eval.plan.limits.MaxTensorBytes = 1 << 20
+
+	// Extra tryGather with outer > 1 and valid normIndices (runs lines 1412-1421 before ensureDeviceInput).
+	eval.storage.values[3] = mustTensorI64(t, []int64{1}, []int64{-1})
+	if handled, gErr := m.tryGather(eval, operators.Step{Operator: "Gather", Axis: 1, Inputs: []int{0, 3}, Outputs: []int{2}}); !handled || gErr == nil {
+		t.Fatalf("tryGather outer>1 = (%v, %v)", handled, gErr)
+	}
+
+	// Extra tryConv / tryPool2D geometry fits Int32 false branches.
+	if conv2DGeometryFitsInt32([]int64{1, 1, 4, 4}, []int64{1, 1, math.MaxInt32 + 1, 1}, []int64{1, 1, 2, 2}, gpu.Conv2DConfig{Strides: [2]int64{1, 1}, Dilations: [2]int64{1, 1}}) {
+		t.Fatal("expected conv2DGeometryFitsInt32 false on overflow")
+	}
+
+	// Extra resolveMetalSplitMeta & resolveSingleAxisSlicePlan & resolveSingleReduceMeanAxis false branches.
+	if _, _, _, ok := resolveMetalSplitMeta(eval, operators.Step{Operator: "Split", SchemaVersion: 18, NumOutputsSet: true, NumOutputs: 1, Inputs: []int{0, 3}, Outputs: []int{2}}, []int64{2, 3}); ok {
+		t.Fatal("expected Split-18 both input and num_outputs false")
+	}
+
+	if _, _, _, ok := resolveMetalSplitMeta(eval, operators.Step{Operator: "Split", SchemaVersion: 13, Axis: 1, Split: []int64{0, 3}, SplitSet: true, Inputs: []int{0}, Outputs: []int{2, 2}}, []int64{2, 3}); ok {
+		t.Fatal("expected zero split size false")
+	}
+
+	if _, ok := resolveSingleReduceMeanAxis(eval, operators.Step{Operator: "ReduceMean", SchemaVersion: 18, Inputs: []int{0, 3}}, 2); !ok {
+		t.Fatal("expected ReduceMean-18 single axis true")
+	}
+
+	if _, _, _, _, _, ok := resolveSingleAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{0, 3, 3, 3, 3}}, []int64{2, 3}); ok {
+		t.Fatal("expected Slice empty outShape false")
+	}
+}
