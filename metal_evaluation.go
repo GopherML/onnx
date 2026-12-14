@@ -540,19 +540,21 @@ func (m *metalEvaluation) tryMatMul(e *evaluation, step operators.Step) (handled
 	if isDeferred {
 		if len(leftShape) == 2 && len(deferred.srcShape) == 2 {
 			err = m.scope.MatMulRightTranspose(left, right, dst)
+		} else if len(leftShape) > 2 && len(deferred.srcShape) == 2 {
+			err = m.encodeFlattenedMatMulRightTranspose(left, leftShape, right, dst, outShape)
 		} else {
 			err = m.scope.BatchedMatMulRightTranspose(left, right, dst)
 		}
 	} else if preTransposed {
 		if len(leftShape) == 2 {
 			err = m.scope.MatMulRightTranspose(left, right, dst)
-		} else if outerRowsOne(leftShape) {
-			err = m.encodeFlattenedMatMulRightTranspose(left, leftShape, right, dst, outShape)
 		} else {
-			err = m.scope.BatchedMatMulRightTranspose(left, right, dst)
+			err = m.encodeFlattenedMatMulRightTranspose(left, leftShape, right, dst, outShape)
 		}
 	} else if len(leftShape) == 2 && len(rightShape) == 2 {
 		err = m.scope.MatMul(left, right, dst)
+	} else if len(leftShape) > 2 && len(rightShape) == 2 {
+		err = m.encodeFlattenedMatMul(left, leftShape, right, dst, outShape)
 	} else {
 		err = m.scope.BatchedMatMul(left, right, dst)
 	}
@@ -605,6 +607,39 @@ func (m *metalEvaluation) encodeFlattenedMatMulRightTranspose(
 
 	m.views = append(m.views, dst2D)
 	return m.scope.MatMulRightTranspose(left2D, right, dst2D)
+}
+
+func (m *metalEvaluation) encodeFlattenedMatMul(
+	left *gpu.Tensor,
+	leftShape []int64,
+	right *gpu.Tensor,
+	dst *gpu.Tensor,
+	outShape []int64,
+) (err error) {
+	outerRows := int64(1)
+	for _, dim := range leftShape[:len(leftShape)-1] {
+		outerRows *= dim
+	}
+
+	kDim := leftShape[len(leftShape)-1]
+	nDim := outShape[len(outShape)-1]
+
+	var (
+		left2D *gpu.Tensor
+		dst2D  *gpu.Tensor
+	)
+
+	if left2D, err = left.View([]int64{outerRows, kDim}); err != nil {
+		return err
+	}
+
+	m.views = append(m.views, left2D)
+	if dst2D, err = dst.View([]int64{outerRows, nDim}); err != nil {
+		return err
+	}
+
+	m.views = append(m.views, dst2D)
+	return m.scope.MatMul(left2D, right, dst2D)
 }
 
 func (m *metalEvaluation) tryGemm(e *evaluation, step operators.Step) (handled bool, err error) {
@@ -885,6 +920,21 @@ func (m *metalEvaluation) tryElementwise(e *evaluation, step operators.Step) (ha
 		return true, err
 	}
 
+	if step.Operator == "Mul" {
+		if scale, isLeftScalar := m.plan.scalarFloat32Constants[leftIdx]; isLeftScalar && len(rightShape) > 0 && slices.Equal(rightShape, outShape) {
+			return m.encodeMetalScale(e, rightIdx, step.Outputs[0], outShape, scale)
+		}
+		if scale, isRightScalar := m.plan.scalarFloat32Constants[rightIdx]; isRightScalar && len(leftShape) > 0 && slices.Equal(leftShape, outShape) {
+			return m.encodeMetalScale(e, leftIdx, step.Outputs[0], outShape, scale)
+		}
+	} else if step.Operator == "Div" {
+		if denom, isRightScalar := m.plan.scalarFloat32Constants[rightIdx]; isRightScalar && len(leftShape) > 0 && slices.Equal(leftShape, outShape) {
+			if inv, ok := exactReciprocalPowerOfTwo(denom); ok {
+				return m.encodeMetalScale(e, leftIdx, step.Outputs[0], outShape, inv)
+			}
+		}
+	}
+
 	var (
 		sameShape    = slices.Equal(leftShape, rightShape) && len(leftShape) > 0
 		target       = gpu.Float32
@@ -955,6 +1005,62 @@ func (m *metalEvaluation) tryElementwise(e *evaluation, step operators.Step) (ha
 	}
 
 	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
+}
+
+func (m *metalEvaluation) encodeMetalScale(
+	e *evaluation,
+	inputIdx int,
+	outputIdx int,
+	outShape []int64,
+	scale float32,
+) (handled bool, err error) {
+	var (
+		input        *gpu.Tensor
+		inputTmpRoot *gpu.Tensor
+		dst          *gpu.Tensor
+		dstRoot      *gpu.Tensor
+	)
+
+	if input, err = m.ensureDeviceInput(e, inputIdx); err != nil {
+		return true, err
+	}
+
+	if input, inputTmpRoot, err = m.ensureDType(input, gpu.Float32); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(inputTmpRoot)
+	if dst, dstRoot, err = m.acquireBuffer(outShape); err != nil {
+		return true, fmt.Errorf("allocate Metal Mul scale destination: %w", err)
+	}
+
+	if err = m.ensureScope(); err != nil {
+		return true, err
+	}
+
+	if err = m.scope.Scale(input, dst, scale); err != nil {
+		return true, fmt.Errorf("encode Metal Mul scale: %w", err)
+	}
+
+	return true, m.publishGPUValue(e, outputIdx, dst, dstRoot, outShape)
+}
+
+func exactReciprocalPowerOfTwo(v float32) (inv float32, ok bool) {
+	bits := math.Float32bits(v)
+	exp := (bits >> 23) & 0xff
+	mant := bits & 0x7fffff
+	if exp == 0 || exp == 0xff || mant != 0 {
+		return 0, false
+	}
+
+	inv = 1 / v
+	invBits := math.Float32bits(inv)
+	invExp := (invBits >> 23) & 0xff
+	if invExp == 0 || invExp == 0xff {
+		return 0, false
+	}
+
+	return inv, true
 }
 
 func (m *metalEvaluation) tryLayerNorm(e *evaluation, step operators.Step) (handled bool, err error) {
