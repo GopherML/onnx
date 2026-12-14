@@ -186,6 +186,7 @@ func (e *evaluation) bind(inputs map[string]*Tensor) (err error) {
 func (e *evaluation) execute(position int, step operators.Step) (err error) {
 	if e.metal != nil {
 		var handled bool
+		e.metal.stepPosition = position
 		if handled, err = e.metal.tryStep(e, step); err != nil {
 			return err
 		}
