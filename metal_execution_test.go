@@ -1211,9 +1211,9 @@ func TestMetalZeroCopyShapeViewsAndLifecycle(t *testing.T) {
 		}
 
 		// Verify zero-copy views allocate no activation buffers of their own:
-		// only input upload + Gemm1 (dst, prod) + Gemm2 (dst, prod) = 5 buffers.
-		if sStats.ActivationBuffers != 5 {
-			t.Fatalf("batch=%d: expected 5 cached activation buffers (0 for views), got %+v", batch, sStats)
+		// only input upload + Gemm1 (in-place AddRowVector) + Gemm2 (in-place AddRowVector) = 3 buffers.
+		if sStats.ActivationBuffers != 3 {
+			t.Fatalf("batch=%d: expected 3 cached activation buffers (0 for views), got %+v", batch, sStats)
 		}
 
 		compareOutputsAgainstCPU(t, cpuOutputs, gpuOutputs, 1e-5, 1e-5)
@@ -2650,9 +2650,9 @@ func TestMetalLifetimePoolingMemoryReduction(t *testing.T) {
 		}
 
 		// Before ONNX-06: 14 buffers, 1,835,584 bytes.
-		// After ONNX-06: 10 buffers (-28.6%), 1,180,224 bytes (-35.7%).
-		if sStats.ActivationBuffers != 10 || sStats.ActivationBytes != 1180224 {
-			t.Fatalf("expected 10 pooled buffers / 1180224 bytes on ResNet bottleneck, got %d / %d", sStats.ActivationBuffers, sStats.ActivationBytes)
+		// After ONNX-06 + in-place Gemm AddRowVector: 9 buffers, 1,180,192 bytes.
+		if sStats.ActivationBuffers != 9 || sStats.ActivationBytes != 1180192 {
+			t.Fatalf("expected 9 pooled buffers / 1180192 bytes on ResNet bottleneck, got %d / %d", sStats.ActivationBuffers, sStats.ActivationBytes)
 		}
 
 		if sStats.HostFallbackOps != 0 || sStats.ScopeSubmits != 1 {
@@ -7212,6 +7212,63 @@ func TestMetalFlattenedMatMulAndScalarScaleFastPath(t *testing.T) {
 
 		stats, err := gpuSess.GPUStats()
 		if err != nil || stats.DeviceOps != 4 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
+			t.Fatalf("unexpected stats: %+v err=%v", stats, err)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-5)
+	})
+}
+
+func TestMetalInPlaceAddRowVectorBiasParity(t *testing.T) {
+	requireMetal(t)
+
+	t.Run("3d_matmul_plus_1d_bias_single_and_shared_consumers", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("metal_inplace_add_row_vec"),
+				Input: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("x", []int64{2, 5, 16}),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("y", []int64{2, 5, 12}),
+					makeFixedFloatValueInfo("z", []int64{2, 5, 12}),
+				},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("w1", []int64{16, 12}, deterministicFloats(16*12, 9501)),
+					makeFloatInitializer("b1", []int64{12}, deterministicFloats(12, 9502)),
+					makeFloatInitializer("b2", []int64{12}, deterministicFloats(12, 9503)),
+				},
+				Node: []*onnxpb.NodeProto{
+					// mm1 has a single consumer (add1) -> eligible for in-place AddRowVector.
+					{Name: proto.String("mm1"), OpType: proto.String("MatMul"), Input: []string{"x", "w1"}, Output: []string{"mm1_out"}},
+					{Name: proto.String("add1"), OpType: proto.String("Add"), Input: []string{"mm1_out", "b1"}, Output: []string{"h"}},
+					// h has two consumers (add2 and relu_shared) -> add2 must NOT clobber h!
+					{Name: proto.String("add2"), OpType: proto.String("Add"), Input: []string{"b2", "h"}, Output: []string{"y"}},
+					{Name: proto.String("relu_shared"), OpType: proto.String("Relu"), Input: []string{"h"}, Output: []string{"z"}},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		inputs := map[string]*Tensor{
+			"x": floatTensor(t, []int64{2, 5, 16}, deterministicFloats(2*5*16, 9504)),
+		}
+
+		cpuOut, err := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuSess := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+		gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		stats, err := gpuSess.GPUStats()
+		if err != nil || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
 			t.Fatalf("unexpected stats: %+v err=%v", stats, err)
 		}
 

@@ -22,6 +22,7 @@ func newMetalEvaluation(ctx context.Context, plan *metalPlan, cache *metalCache,
 	m.shapes = make([][]int64, valueCount)
 	m.refs = make(map[*gpu.Tensor]int)
 	m.scopeLeased = make(map[*gpu.Tensor]bool)
+	m.stepPosition = -1
 	m.stats.Active = true
 	return &m
 }
@@ -49,6 +50,7 @@ type metalEvaluation struct {
 	views              []*gpu.Tensor
 	foldedConvRan      map[int]bool
 	deferredTransposes map[int]deferredTranspose
+	stepPosition       int
 	stats              SessionGPUStats
 }
 
@@ -770,9 +772,10 @@ func (m *metalEvaluation) tryGemm(e *evaluation, step operators.Step) (handled b
 	}
 
 	needAlpha := step.Gemm.Alpha != 1
+	inPlaceRowBias := useBias && len(biasShape) == 1 && biasShape[0] == cols
 	prodDst := dst
 	var prodRoot *gpu.Tensor
-	if needAlpha || useBias {
+	if needAlpha || (useBias && !inPlaceRowBias) {
 		if prodDst, prodRoot, err = m.acquireBuffer(outShape); err != nil {
 			return true, fmt.Errorf("allocate Metal Gemm product buffer: %w", err)
 		}
@@ -820,7 +823,7 @@ func (m *metalEvaluation) tryGemm(e *evaluation, step operators.Step) (handled b
 	if needAlpha {
 		scaleDst := dst
 		var scaleRoot *gpu.Tensor
-		if useBias {
+		if useBias && !inPlaceRowBias {
 			if scaleDst, scaleRoot, err = m.acquireBuffer(outShape); err != nil {
 				return true, fmt.Errorf("allocate Metal Gemm alpha buffer: %w", err)
 			}
@@ -869,13 +872,17 @@ func (m *metalEvaluation) tryGemm(e *evaluation, step operators.Step) (handled b
 			biasOperand = scaledBias
 		}
 
-		if slices.Equal(biasShape, outShape) {
+		if inPlaceRowBias {
+			err = m.scope.AddRowVector(dst, biasOperand)
+		} else if slices.Equal(biasShape, outShape) {
 			err = m.scope.Add(current, biasOperand, dst)
 		} else {
 			err = m.scope.AddBroadcast(current, biasOperand, dst)
 		}
 
-		m.releaseBuffer(currentRoot)
+		if !inPlaceRowBias {
+			m.releaseBuffer(currentRoot)
+		}
 		m.releaseBuffer(scaledBiasRoot)
 		if err != nil {
 			return true, fmt.Errorf("encode Metal Gemm bias add: %w", err)
@@ -932,6 +939,13 @@ func (m *metalEvaluation) tryElementwise(e *evaluation, step operators.Step) (ha
 			if inv, ok := exactReciprocalPowerOfTwo(denom); ok {
 				return m.encodeMetalScale(e, leftIdx, step.Outputs[0], outShape, inv)
 			}
+		}
+	} else if step.Operator == "Add" && leftIdx != rightIdx {
+		if handled, err = m.tryInPlaceAddRowVector(e, leftIdx, rightIdx, leftShape, rightShape, step.Outputs[0], outShape); handled || err != nil {
+			return handled, err
+		}
+		if handled, err = m.tryInPlaceAddRowVector(e, rightIdx, leftIdx, rightShape, leftShape, step.Outputs[0], outShape); handled || err != nil {
+			return handled, err
 		}
 	}
 
@@ -1043,6 +1057,62 @@ func (m *metalEvaluation) encodeMetalScale(
 	}
 
 	return true, m.publishGPUValue(e, outputIdx, dst, dstRoot, outShape)
+}
+
+func (m *metalEvaluation) tryInPlaceAddRowVector(
+	e *evaluation,
+	valIdx int,
+	biasIdx int,
+	valShape []int64,
+	biasShape []int64,
+	outputIdx int,
+	outShape []int64,
+) (handled bool, err error) {
+	if len(valShape) < 2 || len(biasShape) != 1 || biasShape[0] != valShape[len(valShape)-1] || !slices.Equal(valShape, outShape) {
+		return false, nil
+	}
+
+	if m.stepPosition < 0 || e.plan.lifetimes == nil || m.stepPosition >= len(e.plan.lifetimes.retire) {
+		return false, nil
+	}
+
+	val := m.values[valIdx]
+	root := m.roots[valIdx]
+	if val == nil || root == nil || val.DType() != gpu.Float32 || m.refs[root] != 1 {
+		return false, nil
+	}
+
+	owner := e.plan.lifetimes.owners[valIdx]
+	if e.plan.lifetimes.pinned[owner] || !slices.Contains(e.plan.lifetimes.retire[m.stepPosition], owner) {
+		return false, nil
+	}
+
+	var (
+		bias        *gpu.Tensor
+		biasTmpRoot *gpu.Tensor
+	)
+
+	if bias, err = m.ensureDeviceInput(e, biasIdx); err != nil {
+		return true, err
+	}
+
+	if bias, biasTmpRoot, err = m.ensureDType(bias, gpu.Float32); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(biasTmpRoot)
+	if err = m.ensureScope(); err != nil {
+		return true, err
+	}
+
+	if err = m.scope.AddRowVector(val, bias); err != nil {
+		return true, fmt.Errorf("encode Metal Add row vector: %w", err)
+	}
+
+	// Transfer ownership of the retired buffer directly to outputIdx.
+	m.values[valIdx] = nil
+	m.roots[valIdx] = nil
+	return true, m.publishGPUValue(e, outputIdx, val, root, outShape)
 }
 
 func exactReciprocalPowerOfTwo(v float32) (inv float32, ok bool) {
