@@ -172,6 +172,8 @@ func (c *resizeCall) run(ctx context.Context) (out *tensor.Tensor, err error) {
 		outVals, err = resizeNearest(ctx, inVals, c.inShape, c.shape, c.scales, c.resized, c.step.ResizeCoordMode, c.step.ResizeNearestMode, outLen)
 	case "linear":
 		outVals, err = resizeLinear(ctx, inVals, c.inShape, c.shape, c.scales, c.resized, c.step.ResizeCoordMode, outLen)
+	case "cubic":
+		outVals, err = resizeCubic(ctx, inVals, c.inShape, c.shape, c.scales, c.resized, c.step.ResizeCoordMode, float64(c.step.ResizeCubicCoeffA), false, outLen)
 	default:
 		return nil, fmt.Errorf("%w: Resize mode %q unsupported", ErrUnsupported, c.step.ResizeMode)
 	}
@@ -192,6 +194,11 @@ type linearAxisEntry struct {
 	off1 int
 	w0   float64
 	w1   float64
+}
+
+type cubicAxisEntry struct {
+	offs [4]int
+	w    [4]float64
 }
 
 func resizeNearest(
@@ -452,6 +459,238 @@ func evalLinearCorners(
 	}
 
 	return sum
+}
+
+func resizeCubic(
+	ctx context.Context,
+	inVals []float32,
+	inShape []int64,
+	outShape []int64,
+	scales []float64,
+	resized []bool,
+	coordMode string,
+	coeffA float64,
+	excludeOutside bool,
+	outLen int,
+) (outVals []float32, err error) {
+	rank := len(outShape)
+	inStrides := computeElementStrides(inShape)
+	tables := make([][]cubicAxisEntry, rank)
+	interpAxes := make([]int, 0, rank)
+	fixedAxes := make([]int, 0, rank)
+	baseOffset := 0
+
+	for axis := 0; axis < rank; axis++ {
+		outDim := int(outShape[axis])
+		inDim := inShape[axis]
+		table := make([]cubicAxisEntry, outDim)
+		hasInterp := false
+
+		for y := 0; y < outDim; y++ {
+			if !resized[axis] || (inDim == 1 && !excludeOutside) {
+				src := int64(y)
+				if inDim == 1 {
+					src = 0
+				}
+
+				off := int(src) * inStrides[axis]
+				table[y] = cubicAxisEntry{offs: [4]int{off, off, off, off}, w: [4]float64{1, 0, 0, 0}}
+				continue
+			}
+
+			hasInterp = true
+			coord := transformResizeCoord(int64(y), scales[axis], inDim, outShape[axis], coordMode)
+			xInt := int64(math.Floor(coord))
+			s := coord - float64(xInt)
+			weights := cubicKeysWeights(s, coeffA)
+
+			var (
+				offs      [4]int
+				weightSum float64
+			)
+
+			for j := 0; j < 4; j++ {
+				k := xInt - 1 + int64(j)
+				if excludeOutside {
+					if k < 0 || k >= inDim {
+						weights[j] = 0
+						offs[j] = 0
+					} else {
+						offs[j] = int(k) * inStrides[axis]
+						weightSum += weights[j]
+					}
+				} else {
+					if k < 0 {
+						k = 0
+					} else if k >= inDim {
+						k = inDim - 1
+					}
+
+					offs[j] = int(k) * inStrides[axis]
+				}
+			}
+
+			if excludeOutside && weightSum != 0 {
+				for j := 0; j < 4; j++ {
+					weights[j] /= weightSum
+				}
+			}
+
+			table[y] = cubicAxisEntry{offs: offs, w: weights}
+		}
+
+		tables[axis] = table
+		if hasInterp {
+			interpAxes = append(interpAxes, axis)
+		} else {
+			fixedAxes = append(fixedAxes, axis)
+			baseOffset += table[0].offs[0]
+		}
+	}
+
+	if len(interpAxes) > 6 {
+		return resizeCubicSeparable(ctx, inVals, inShape, outShape, scales, coordMode, coeffA, excludeOutside, interpAxes)
+	}
+
+	outVals = make([]float32, outLen)
+	coords := make([]int64, rank)
+	isFixed := make([]bool, rank)
+	for _, axis := range fixedAxes {
+		isFixed[axis] = true
+	}
+
+	for idx := 0; idx < outLen; idx++ {
+		if idx&65535 == 0 {
+			if err = ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+
+		switch len(interpAxes) {
+		case 0:
+			outVals[idx] = inVals[baseOffset]
+		case 1:
+			ax0 := interpAxes[0]
+			e0 := tables[ax0][coords[ax0]]
+			outVals[idx] = float32(
+				e0.w[0]*float64(inVals[baseOffset+e0.offs[0]]) +
+					e0.w[1]*float64(inVals[baseOffset+e0.offs[1]]) +
+					e0.w[2]*float64(inVals[baseOffset+e0.offs[2]]) +
+					e0.w[3]*float64(inVals[baseOffset+e0.offs[3]]),
+			)
+		case 2:
+			ax0, ax1 := interpAxes[0], interpAxes[1]
+			e0, e1 := tables[ax0][coords[ax0]], tables[ax1][coords[ax1]]
+			var sum float64
+			for i := 0; i < 4; i++ {
+				if e0.w[i] == 0 {
+					continue
+				}
+
+				rowBase := baseOffset + e0.offs[i]
+				rowSum := e1.w[0]*float64(inVals[rowBase+e1.offs[0]]) +
+					e1.w[1]*float64(inVals[rowBase+e1.offs[1]]) +
+					e1.w[2]*float64(inVals[rowBase+e1.offs[2]]) +
+					e1.w[3]*float64(inVals[rowBase+e1.offs[3]])
+				sum += e0.w[i] * rowSum
+			}
+
+			outVals[idx] = float32(sum)
+		default:
+			outVals[idx] = float32(evalCubicCorners(inVals, tables, interpAxes, coords, 0, baseOffset, 1.0))
+		}
+
+		for axis := rank - 1; axis >= 0; axis-- {
+			prev := coords[axis]
+			next := prev + 1
+			if next < outShape[axis] {
+				coords[axis] = next
+				if isFixed[axis] {
+					baseOffset += tables[axis][next].offs[0] - tables[axis][prev].offs[0]
+				}
+
+				break
+			}
+
+			coords[axis] = 0
+			if isFixed[axis] {
+				baseOffset += tables[axis][0].offs[0] - tables[axis][prev].offs[0]
+			}
+		}
+	}
+
+	return outVals, ctx.Err()
+}
+
+func resizeCubicSeparable(
+	ctx context.Context,
+	inVals []float32,
+	inShape []int64,
+	outShape []int64,
+	scales []float64,
+	coordMode string,
+	coeffA float64,
+	excludeOutside bool,
+	interpAxes []int,
+) (outVals []float32, err error) {
+	curVals := inVals
+	curShape := slices.Clone(inShape)
+
+	for _, axis := range interpAxes {
+		nextShape := slices.Clone(curShape)
+		nextShape[axis] = outShape[axis]
+		nextLen := 1
+		for _, dim := range nextShape {
+			nextLen *= int(dim)
+		}
+
+		singleResized := make([]bool, len(curShape))
+		singleResized[axis] = true
+		if curVals, err = resizeCubic(ctx, curVals, curShape, nextShape, scales, singleResized, coordMode, coeffA, excludeOutside, nextLen); err != nil {
+			return nil, err
+		}
+
+		curShape = nextShape
+	}
+
+	return curVals, ctx.Err()
+}
+
+func evalCubicCorners(
+	inVals []float32,
+	tables [][]cubicAxisEntry,
+	interpAxes []int,
+	coords []int64,
+	depth int,
+	offset int,
+	weight float64,
+) (sum float64) {
+	if depth == len(interpAxes) {
+		return weight * float64(inVals[offset])
+	}
+
+	ax := interpAxes[depth]
+	entry := tables[ax][coords[ax]]
+	for j := 0; j < 4; j++ {
+		if entry.w[j] == 0 {
+			continue
+		}
+
+		sum += evalCubicCorners(inVals, tables, interpAxes, coords, depth+1, offset+entry.offs[j], weight*entry.w[j])
+	}
+
+	return sum
+}
+
+func cubicKeysWeights(s, a float64) (weights [4]float64) {
+	t0 := s + 1.0
+	weights[0] = ((a*t0-5.0*a)*t0+8.0*a)*t0 - 4.0*a
+	weights[1] = ((a+2.0)*s-(a+3.0))*s*s + 1.0
+	t2 := 1.0 - s
+	weights[2] = ((a+2.0)*t2-(a+3.0))*t2*t2 + 1.0
+	t3 := 2.0 - s
+	weights[3] = ((a*t3-5.0*a)*t3+8.0*a)*t3 - 4.0*a
+	return weights
 }
 
 func computeElementStrides(shape []int64) (strides []int) {

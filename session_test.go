@@ -233,25 +233,39 @@ func TestSessionSymbolBindingsAndOriginalDeclarations(t *testing.T) {
 		})
 	}
 
-	// Identity inference refines the output N to fixed 1. N's original output
-	// declaration must still reject a separate input that bound N to 2.
+	// Output[1] ("a") has DimParam "N" while Input[1] ("weight") binds N to 2
+	// and Input[0] ("x") has batch 1. Output dim_param reuse must succeed,
+	// whereas a fixed output DimValue mismatch on an unrequested output fails.
 	wire = modelWire(t, "sessions/branch_defaults")
 	wire.Graph.Input[0].Type.GetTensorType().Shape.Dim[0].Value = &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 1}
 	wire.Graph.Output[4].Type.GetTensorType().Shape.Dim[0].Value = &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 1}
 	wire.Graph.Input[1].Type.GetTensorType().Shape.Dim[0].Value = &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "N"}
 	wire.Graph.Output[2].Type.GetTensorType().Shape.Dim[0].Value = &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "N"}
-	refined := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+	reusedSym := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
 	inputs := map[string]*Tensor{
 		"x":      floatTensor(t, []int64{1, 2}, []float32{2, 3}),
 		"weight": floatTensor(t, []int64{2, 2}, []float32{1, 2, 3, 4}),
 	}
+	if outputs, runErr := reusedSym.Run(context.Background(), inputs, RunOptions{Outputs: []string{"weight_out"}}); runErr != nil || len(outputs) != 1 {
+		t.Fatalf("output dim_param reuse failed: %v, %v", outputs, runErr)
+	}
+
+	// When Input[0] ("x") is symbolic and Output[1] ("a") has a fixed DimValue 2,
+	// Identity preserves the original fixed declaration and rejects batch=1 even
+	// when "a" is unrequested.
+	wire.Graph.Input[0].Type.GetTensorType().Shape.Dim[0].Value = &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "batch"}
+	wire.Graph.Output[0].Type.GetTensorType().Shape.Dim[0].Value = &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "batch"}
+	wire.Graph.Output[4].Type.GetTensorType().Shape.Dim[0].Value = &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "batch"}
+	wire.Graph.Output[1].Type.GetTensorType().Shape.Dim[0].Value = &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 2}
+	refined := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
 	outputs, err := refined.Run(context.Background(), inputs, RunOptions{Outputs: []string{"weight_out"}})
 	var diagnostic *Error
-	if outputs != nil || !errors.Is(err, ErrInvalidModel) || !errors.As(err, &diagnostic) || diagnostic.NodeIndex != 1 || diagnostic.Value != "a" || !strings.Contains(err.Error(), `symbol "N"`) {
+	if outputs != nil || !errors.Is(err, ErrInvalidModel) || !errors.As(err, &diagnostic) || diagnostic.NodeIndex != 1 || diagnostic.Value != "a" || !strings.Contains(err.Error(), "declared 2") {
 		t.Fatalf("lost original output declaration on unused path: %v, %v", outputs, err)
 	}
 
-	inputs["weight"] = floatTensor(t, []int64{1, 2}, []float32{4, 5})
+	inputs["x"] = floatTensor(t, []int64{2, 2}, []float32{2, 3, 4, 5})
+	inputs["weight"] = floatTensor(t, []int64{2, 2}, []float32{4, 5, 6, 7})
 	if outputs, err = refined.Run(context.Background(), inputs, RunOptions{}); err != nil || len(outputs) != 5 {
 		t.Fatalf("declaration failure poisoned session: %v, %v", outputs, err)
 	}
@@ -284,14 +298,17 @@ func TestSessionUnknownMetadataAndRuntimeRank(t *testing.T) {
 
 func TestSessionOriginalIntermediateConstraint(t *testing.T) {
 	wire := modelWire(t, "sessions/branch_defaults")
-	// Remove the x passthrough declaration's N before making x fixed. A
-	// separately bound weight supplies N; middle's own declaration must survive
-	// Identity's concrete inference and be checked even when unrequested.
+	// With symbolic Input[0] ("x"), middle's original fixed declaration must
+	// survive Identity inference and be checked even when unrequested.
 	wire.Graph.Output = wire.Graph.Output[:4]
-	wire.Graph.Input[0].Type.GetTensorType().Shape.Dim[0].Value = &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 1}
+	wire.Graph.Input[0].Type.GetTensorType().Shape.Dim[0].Value = &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "batch"}
 	wire.Graph.Input[1].Type.GetTensorType().Shape.Dim[0].Value = &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "N"}
 	declaration := wire.Graph.Output[0]
 	declaration.Name = proto.String("middle")
+	declaration.Type.GetTensorType().Shape.Dim[0].Value = &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 2}
+	wire.Graph.Output = wire.Graph.Output[1:]
+	wire.Graph.Output[0].Type.GetTensorType().Shape.Dim[0].Value = &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "batch"}
+	wire.Graph.Output[2].Type.GetTensorType().Shape.Dim[0].Value = &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "batch"}
 	wire.Graph.Output = wire.Graph.Output[1:]
 	wire.Graph.ValueInfo = []*onnxpb.ValueInfoProto{declaration}
 	session := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
@@ -1082,4 +1099,69 @@ func TestSessionDynamicNonLeadingDimensions(t *testing.T) {
 
 		assertFloats(t, out2[0].Tensor, []int64{2, 3, 1, 1}, []float32{2.5, 6.5, 10.5, 14.5, 18.5, 22.5})
 	})
+}
+
+func TestSessionOutputDimParamDownsampling(t *testing.T) {
+	symInfo := func(name string, dims []string) *onnxpb.ValueInfoProto {
+		shapeDims := make([]*onnxpb.TensorShapeProto_Dimension, len(dims))
+		for i, d := range dims {
+			shapeDims[i] = &onnxpb.TensorShapeProto_Dimension{
+				Value: &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: d},
+			}
+		}
+
+		return &onnxpb.ValueInfoProto{
+			Name: proto.String(name),
+			Type: &onnxpb.TypeProto{
+				Value: &onnxpb.TypeProto_TensorType{
+					TensorType: &onnxpb.TypeProto_Tensor{
+						ElemType: proto.Int32(int32(onnxpb.TensorProto_FLOAT)),
+						Shape:    &onnxpb.TensorShapeProto{Dim: shapeDims},
+					},
+				},
+			},
+		}
+	}
+
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(7),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(12)}},
+		Graph: &onnxpb.GraphProto{
+			Name: proto.String("segformer_downsampled_output_dim_param"),
+			Input: []*onnxpb.ValueInfoProto{
+				symInfo("pixel_values", []string{"batch_size", "num_channels", "height", "width"}),
+			},
+			Output: []*onnxpb.ValueInfoProto{
+				symInfo("logits", []string{"batch_size", "num_labels", "height", "width"}),
+			},
+			Initializer: []*onnxpb.TensorProto{
+				{Name: proto.String("w"), DataType: proto.Int32(1), Dims: []int64{2, 3, 4, 4}, FloatData: make([]float32, 2*3*4*4)},
+			},
+			Node: []*onnxpb.NodeProto{{
+				Name:   proto.String("downsample"),
+				OpType: proto.String("Conv"),
+				Input:  []string{"pixel_values", "w"},
+				Output: []string{"logits"},
+				Attribute: []*onnxpb.AttributeProto{
+					{Name: proto.String("strides"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{4, 4}},
+				},
+			}},
+		},
+	}
+
+	session := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+
+	for _, hw := range []int64{16, 8} {
+		outputs, err := session.Run(context.Background(), map[string]*Tensor{
+			"pixel_values": floatTensor(t, []int64{1, 3, hw, hw}, make([]float32, 3*hw*hw)),
+		}, RunOptions{})
+		if err != nil {
+			t.Fatalf("Run(hw=%d) error = %v", hw, err)
+		}
+
+		wantOut := []int64{1, 2, hw / 4, hw / 4}
+		if !slices.Equal(outputs[0].Tensor.Shape(), wantOut) {
+			t.Fatalf("hw=%d output shape = %v, want %v", hw, outputs[0].Tensor.Shape(), wantOut)
+		}
+	}
 }

@@ -19,31 +19,85 @@ func inferCNN(node graph.Node, step *Step, inputs []graph.ValueInfo) (info graph
 		return info, fmt.Errorf("%w: MaxPool indices output", graph.ErrUnsupported)
 	}
 
+	spatialDims := step.CNN.SpatialDims
+	if node.Operator == "Conv" && spatialDims == 0 {
+		for slot := 0; slot < 2 && slot < len(inputs); slot++ {
+			if inputs[slot].ShapeKnown {
+				if rank := len(inputs[slot].Dimensions); rank == 3 || rank == 4 {
+					spatialDims = rank - 2
+					break
+				}
+			}
+		}
+	}
+
 	for slot, input := range inputs {
 		if !input.ShapeKnown {
 			continue
 		}
 
 		rank := len(input.Dimensions)
-		if slot == 0 && (node.Operator == "BatchNormalization" && rank != 2 && rank != 4 || node.Operator != "BatchNormalization" && rank != 4) {
-			return info, fmt.Errorf("%w: %s input rank %d", graph.ErrUnsupported, node.Operator, rank)
-		}
+		switch {
+		case slot == 0 && node.Operator == "BatchNormalization":
+			if rank != 2 && rank != 4 {
+				return info, fmt.Errorf("%w: %s input rank %d", graph.ErrUnsupported, node.Operator, rank)
+			}
+		case slot == 0 && node.Operator == "Conv":
+			if rank != 3 && rank != 4 {
+				return info, fmt.Errorf("%w: %s input rank %d", graph.ErrUnsupported, node.Operator, rank)
+			}
 
-		if slot > 0 && step.Inputs[slot] >= 0 && (node.Operator == "BatchNormalization" && rank != 1 || node.Operator == "Conv" && (slot == 1 && rank != 4 || slot == 2 && rank != 1)) {
-			return info, fmt.Errorf("%w: %s parameter %d rank %d", graph.ErrInvalidModel, node.Operator, slot, rank)
+			if spatialDims != 0 && rank != spatialDims+2 {
+				return info, fmt.Errorf("%w: Conv input rank %d conflicts with %dD attributes/weights", graph.ErrInvalidModel, rank, spatialDims)
+			}
+		case slot == 0:
+			if rank != 4 {
+				return info, fmt.Errorf("%w: %s input rank %d", graph.ErrUnsupported, node.Operator, rank)
+			}
+		case slot > 0 && step.Inputs[slot] >= 0:
+			if node.Operator == "BatchNormalization" && rank != 1 {
+				return info, fmt.Errorf("%w: %s parameter %d rank %d", graph.ErrInvalidModel, node.Operator, slot, rank)
+			}
+
+			if node.Operator == "Conv" {
+				if slot == 1 {
+					if rank != 3 && rank != 4 {
+						return info, fmt.Errorf("%w: Conv parameter %d rank %d", graph.ErrInvalidModel, slot, rank)
+					}
+
+					if spatialDims != 0 && rank != spatialDims+2 {
+						return info, fmt.Errorf("%w: Conv weights rank %d conflicts with %dD input/attributes", graph.ErrInvalidModel, rank, spatialDims)
+					}
+				} else if slot == 2 && rank != 1 {
+					return info, fmt.Errorf("%w: Conv parameter %d rank %d", graph.ErrInvalidModel, slot, rank)
+				}
+			}
 		}
 	}
-	for axis := 0; axis < 2; axis++ {
-		kernel := step.CNN.Pool.Kernel[axis]
-		if node.Operator == "Conv" && !step.CNN.KernelSet && inputs[1].ShapeKnown && inputs[1].Dimensions[axis+2].Kind == graph.FixedDimension {
-			kernel = inputs[1].Dimensions[axis+2].Value
+
+	if spatialDims == 1 {
+		kernel := step.CNN.Pool.Kernel[1]
+		if !step.CNN.KernelSet && inputs[1].ShapeKnown && inputs[1].Dimensions[2].Kind == graph.FixedDimension {
+			kernel = inputs[1].Dimensions[2].Value
 		}
 
-		if kernel > 0 && kernel-1 > (math.MaxInt64-1)/step.CNN.Conv.Dilations[axis] {
+		if kernel > 0 && kernel-1 > (math.MaxInt64-1)/step.CNN.Conv.Dilations[1] {
 			return info, fmt.Errorf("%w: effective kernel overflow", graph.ErrInvalidModel)
 		}
+	} else {
+		for axis := 0; axis < 2; axis++ {
+			kernel := step.CNN.Pool.Kernel[axis]
+			if node.Operator == "Conv" && !step.CNN.KernelSet && inputs[1].ShapeKnown && inputs[1].Dimensions[axis+2].Kind == graph.FixedDimension {
+				kernel = inputs[1].Dimensions[axis+2].Value
+			}
+
+			if kernel > 0 && kernel-1 > (math.MaxInt64-1)/step.CNN.Conv.Dilations[axis] {
+				return info, fmt.Errorf("%w: effective kernel overflow", graph.ErrInvalidModel)
+			}
+		}
 	}
-	if err = validateCNNDimensions(node.Operator, step.CNN, inputs); err != nil {
+
+	if err = validateCNNDimensions(node.Operator, step.CNN, spatialDims, inputs); err != nil {
 		return info, err
 	}
 
@@ -58,6 +112,39 @@ func inferCNN(node graph.Node, step *Step, inputs []graph.ValueInfo) (info graph
 
 	if node.Operator == "GlobalAveragePool" {
 		info.Dimensions[2], info.Dimensions[3] = fixedCNN(1), fixedCNN(1)
+		return info, nil
+	}
+
+	if node.Operator == "Conv" && len(inputs[0].Dimensions) == 3 {
+		info.Dimensions[1] = graph.Dimension{}
+		var kernel graph.Dimension
+		if inputs[1].ShapeKnown {
+			info.Dimensions[1] = inputs[1].Dimensions[0]
+			kernel = inputs[1].Dimensions[2]
+		} else if step.CNN.KernelSet {
+			kernel = fixedCNN(step.CNN.Pool.Kernel[1])
+		}
+
+		input := inputs[0].Dimensions[2]
+		info.Dimensions[2] = graph.Dimension{}
+		if input.Kind == graph.FixedDimension && kernel.Kind == graph.FixedDimension {
+			config := step.CNN
+			config.SpatialDims = 1
+			config.Conv.Groups = 1
+			config.Conv.Strides = [2]int64{1, step.CNN.Conv.Strides[1]}
+			config.Conv.Dilations = [2]int64{1, step.CNN.Conv.Dilations[1]}
+			config.Conv.Pads = [4]int64{0, step.CNN.Conv.Pads[1], 0, step.CNN.Conv.Pads[3]}
+			config.Pool.Strides, config.Pool.Dilations, config.Pool.Pads = config.Conv.Strides, config.Conv.Dilations, config.Conv.Pads
+			config.Pool.Kernel, config.KernelSet = [2]int64{1, kernel.Value}, true
+			shapes := [][]int64{{1, 1, input.Value}, {1, 1, kernel.Value}}
+			var output []int64
+			if output, _, _, err = config.Shape(node.Operator, shapes); err != nil {
+				return info, fmt.Errorf("%w: CNN spatial geometry: %w", graph.ErrInvalidModel, err)
+			}
+
+			info.Dimensions[2] = fixedCNN(output[2])
+		}
+
 		return info, nil
 	}
 
@@ -108,7 +195,7 @@ func inferCNN(node graph.Node, step *Step, inputs []graph.ValueInfo) (info graph
 	return info, nil
 }
 
-func validateCNNDimensions(operator string, config CNNConfig, inputs []graph.ValueInfo) (err error) {
+func validateCNNDimensions(operator string, config CNNConfig, spatialDims int, inputs []graph.ValueInfo) (err error) {
 	if operator == "Conv" {
 		if inputs[0].ShapeKnown {
 			channels := inputs[0].Dimensions[1]
@@ -127,9 +214,16 @@ func validateCNNDimensions(operator string, config CNNConfig, inputs []graph.Val
 				return fmt.Errorf("%w: Conv weights/group", graph.ErrInvalidModel)
 			}
 		}
-		for axis := 0; axis < 2; axis++ {
-			if config.KernelSet && weights[axis+2].Kind == graph.FixedDimension && weights[axis+2].Value != config.Pool.Kernel[axis] {
+
+		if spatialDims == 1 {
+			if config.KernelSet && weights[2].Kind == graph.FixedDimension && weights[2].Value != config.Pool.Kernel[1] {
 				return fmt.Errorf("%w: kernel_shape differs from weights", graph.ErrInvalidModel)
+			}
+		} else {
+			for axis := 0; axis < 2; axis++ {
+				if config.KernelSet && weights[axis+2].Kind == graph.FixedDimension && weights[axis+2].Value != config.Pool.Kernel[axis] {
+					return fmt.Errorf("%w: kernel_shape differs from weights", graph.ErrInvalidModel)
+				}
 			}
 		}
 		if inputs[0].ShapeKnown && inputs[0].Dimensions[1].Kind == graph.FixedDimension && weights[1].Kind == graph.FixedDimension && inputs[0].Dimensions[1].Value/config.Conv.Groups != weights[1].Value {

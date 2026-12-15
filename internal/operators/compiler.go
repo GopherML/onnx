@@ -297,6 +297,8 @@ func (c *compiler) infer(node graph.Node, step *Step) (outputs []graph.ValueInfo
 			info, err = c.inferResize(node, step, inputs)
 		case node.Operator == "QuantizeLinear" || node.Operator == "DequantizeLinear":
 			info, err = inferQDQ(node, step, inputs)
+		case node.Operator == "ConvTranspose":
+			info, err = inferConvTranspose(node, step, inputs, c.limits.MaxDimension)
 		case IsCNNOperator(node.Operator):
 			info, err = inferCNN(node, step, inputs)
 		case IsShapeOperator(node.Operator):

@@ -173,8 +173,12 @@ func Test_CNNConfig_ParseAndShape(t *testing.T) {
 			t.Fatalf("BN valid = (%v, %v), want ([2 3], nil)", shape, err)
 		}
 
-		if _, _, _, err := cfg.Shape("Conv", [][]int64{{1, 3, 4}}); !errors.Is(err, graph.ErrUnsupported) {
+		if _, _, _, err := cfg.Shape("Conv", [][]int64{{1, 3}}); !errors.Is(err, graph.ErrUnsupported) {
 			t.Fatalf("expected Conv rank error, got %v", err)
+		}
+
+		if _, _, _, err := cfg.Shape("MaxPool", [][]int64{{1, 3, 4}}); !errors.Is(err, graph.ErrUnsupported) {
+			t.Fatalf("expected MaxPool rank error, got %v", err)
 		}
 
 		if shape, _, _, err := cfg.Shape("GlobalAveragePool", [][]int64{{1, 3, 4, 4}}); err != nil || !slices.Equal(shape, []int64{1, 3, 1, 1}) {
@@ -205,6 +209,41 @@ func Test_CNNConfig_ParseAndShape(t *testing.T) {
 		shape, _, _, err := cfg.Shape("Conv", [][]int64{{1, 3, 5, 5}, {2, 3, 3, 3}, {2}})
 		if err != nil || !slices.Equal(shape, []int64{1, 2, 3, 3}) {
 			t.Fatalf("Conv valid = (%v, %v), want ([1 2 3 3], nil)", shape, err)
+		}
+
+		var cfg1D CNNConfig
+		err = cfg1D.parse(graph.Node{
+			Operator: "Conv",
+			Attributes: []graph.Attribute{
+				{Name: "kernel_shape", Kind: graph.IntsAttribute, Ints: []int64{3}},
+				{Name: "strides", Kind: graph.IntsAttribute, Ints: []int64{2}},
+				{Name: "pads", Kind: graph.IntsAttribute, Ints: []int64{1, 1}},
+				{Name: "dilations", Kind: graph.IntsAttribute, Ints: []int64{1}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Conv 1D parse() err = %v", err)
+		}
+
+		shape1D, _, _, err := cfg1D.Shape("Conv", [][]int64{{1, 3, 10}, {4, 3, 3}, {4}})
+		if err != nil || !slices.Equal(shape1D, []int64{1, 4, 5}) {
+			t.Fatalf("Conv 1D valid = (%v, %v), want ([1 4 5], nil)", shape1D, err)
+		}
+
+		if _, _, _, err = cfg1D.Shape("Conv", [][]int64{{1, 3, 10, 10}, {4, 3, 3, 3}}); !errors.Is(err, graph.ErrInvalidModel) {
+			t.Fatalf("expected 1D/2D conflict error, got %v", err)
+		}
+
+		var mixedCfg CNNConfig
+		err = mixedCfg.parse(graph.Node{
+			Operator: "Conv",
+			Attributes: []graph.Attribute{
+				{Name: "strides", Kind: graph.IntsAttribute, Ints: []int64{1}},
+				{Name: "pads", Kind: graph.IntsAttribute, Ints: []int64{1, 1, 1, 1}},
+			},
+		})
+		if !errors.Is(err, graph.ErrInvalidModel) {
+			t.Fatalf("expected mixed 1D/2D attribute error, got %v", err)
 		}
 	})
 }
@@ -388,6 +427,21 @@ func Test_CNNPlanner_CompilePaths(t *testing.T) {
 			nodeIn:   []string{"x", "s", "b", "m", "v"},
 			nodeOut:  []string{"y"},
 			wantDims: []graph.Dimension{fixed(2), {Kind: graph.SymbolicDimension, Symbol: "C"}},
+		},
+		{
+			name:    "conv1d_stride2_pad1_symbolic_batch",
+			opset:   14,
+			op:      "Conv",
+			inputs:  []*onnxpb.ValueInfoProto{dynamicPlanInfo("x", 1, symDim("B"), fixedDim(4), fixedDim(10)), planInfo("w", 1, 6, 2, 3), planInfo("b", 1, 6)},
+			outputs: []*onnxpb.ValueInfoProto{untypedOutputInfo("y", 1)},
+			nodeIn:  []string{"x", "w", "b"},
+			nodeOut: []string{"y"},
+			attrs: []*onnxpb.AttributeProto{
+				{Name: proto.String("strides"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{2}},
+				{Name: proto.String("pads"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1, 1}},
+				{Name: proto.String("group"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(2)},
+			},
+			wantDims: []graph.Dimension{{Kind: graph.SymbolicDimension, Symbol: "B"}, fixed(6), fixed(5)},
 		},
 	}
 

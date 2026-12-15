@@ -14,6 +14,20 @@
   },
   "profiles": [
     {
+      "ir_version": 4,
+      "domain": "",
+      "min_opset": 11,
+      "max_opset": 21,
+      "status": "partial_runtime"
+    },
+    {
+      "ir_version": 5,
+      "domain": "",
+      "min_opset": 11,
+      "max_opset": 21,
+      "status": "partial_runtime"
+    },
+    {
       "ir_version": 6,
       "domain": "",
       "min_opset": 11,
@@ -1785,7 +1799,7 @@
         }
       },
       "restrictions": [
-        "float32 NCHW rank four; ONNX [M,C/group,kH,kW] weights",
+        "float32 1D [N,C,L] or 2D NCHW [N,C,H,W]; ONNX [M,C/group,kL] or [M,C/group,kH,kW] weights",
         "positive channels/filters/kernels/strides/dilations; group divides input/output channels; optional [M] bias",
         "auto_pad NOTSET/VALID/SAME_UPPER/SAME_LOWER; reject conflicting pads",
         "kernel_shape must match weights when present; dynamic weights/bias; nonpositive floor spatial extents clamp to zero"
@@ -4900,7 +4914,7 @@
         }
       },
       "restrictions": [
-        "float32 rank >= 1 X; empty/omitted float32 roi; exactly one non-empty 1D float32 scales or int64 sizes; mode nearest/linear (cubic unsupported); coordinate_transformation_mode half_pixel/asymmetric/align_corners/pytorch_half_pixel/half_pixel_symmetric/tf_half_pixel_for_nn (tf_crop_and_resize unsupported); nearest_mode round_prefer_floor/round_prefer_ceil/floor/ceil; exclude_outside=0 only"
+        "float32 rank >= 1 X; empty/omitted float32 roi; exactly one non-empty 1D float32 scales or int64 sizes; mode nearest/linear/cubic; coordinate_transformation_mode half_pixel/asymmetric/align_corners/pytorch_half_pixel/half_pixel_symmetric/tf_half_pixel_for_nn (tf_crop_and_resize unsupported); nearest_mode round_prefer_floor/round_prefer_ceil/floor/ceil; exclude_outside=0 only"
       ]
     },
     {
@@ -4961,7 +4975,7 @@
         }
       },
       "restrictions": [
-        "float32 rank >= 1 X; empty/omitted float32 roi; exactly one non-empty 1D float32 scales or int64 sizes; mode nearest/linear (cubic unsupported); coordinate_transformation_mode half_pixel/asymmetric/align_corners/pytorch_half_pixel/half_pixel_symmetric/tf_half_pixel_for_nn (tf_crop_and_resize unsupported); nearest_mode round_prefer_floor/round_prefer_ceil/floor/ceil; exclude_outside=0 only"
+        "float32 rank >= 1 X; empty/omitted float32 roi; exactly one non-empty 1D float32 scales or int64 sizes; mode nearest/linear/cubic; coordinate_transformation_mode half_pixel/asymmetric/align_corners/pytorch_half_pixel/half_pixel_symmetric/tf_half_pixel_for_nn (tf_crop_and_resize unsupported); nearest_mode round_prefer_floor/round_prefer_ceil/floor/ceil; exclude_outside=0 only"
       ]
     },
     {
@@ -5036,7 +5050,7 @@
         }
       },
       "restrictions": [
-        "float32 rank >= 1 X; empty/omitted float32 roi; exactly one non-empty 1D float32 scales or int64 sizes; optional INTS axes; keep_aspect_ratio_policy stretch/not_larger/not_smaller; mode nearest/linear (cubic unsupported); coordinate_transformation_mode half_pixel/asymmetric/align_corners/pytorch_half_pixel/half_pixel_symmetric/tf_half_pixel_for_nn (tf_crop_and_resize unsupported); nearest_mode round_prefer_floor/round_prefer_ceil/floor/ceil; antialias=0 and exclude_outside=0 only"
+        "float32 rank >= 1 X; empty/omitted float32 roi; exactly one non-empty 1D float32 scales or int64 sizes; optional INTS axes; keep_aspect_ratio_policy stretch/not_larger/not_smaller; mode nearest/linear/cubic; coordinate_transformation_mode half_pixel/asymmetric/align_corners/pytorch_half_pixel/half_pixel_symmetric/tf_half_pixel_for_nn (tf_crop_and_resize unsupported); nearest_mode round_prefer_floor/round_prefer_ceil/floor/ceil; antialias=0 and exclude_outside=0 only"
       ]
     },
     {
@@ -5111,7 +5125,7 @@
         }
       },
       "restrictions": [
-        "float32 rank >= 1 X; empty/omitted float32 roi; exactly one non-empty 1D float32 scales or int64 sizes; optional INTS axes; keep_aspect_ratio_policy stretch/not_larger/not_smaller; mode nearest/linear (cubic unsupported); coordinate_transformation_mode half_pixel/asymmetric/align_corners/pytorch_half_pixel/half_pixel_symmetric/tf_half_pixel_for_nn (tf_crop_and_resize unsupported); nearest_mode round_prefer_floor/round_prefer_ceil/floor/ceil; antialias=0 and exclude_outside=0 only"
+        "float32 rank >= 1 X; empty/omitted float32 roi; exactly one non-empty 1D float32 scales or int64 sizes; optional INTS axes; keep_aspect_ratio_policy stretch/not_larger/not_smaller; mode nearest/linear/cubic; coordinate_transformation_mode half_pixel/asymmetric/align_corners/pytorch_half_pixel/half_pixel_symmetric/tf_half_pixel_for_nn (tf_crop_and_resize unsupported); nearest_mode round_prefer_floor/round_prefer_ceil/floor/ceil; antialias=0 and exclude_outside=0 only"
       ]
     },
     {
@@ -5433,6 +5447,73 @@
       },
       "restrictions": [
         "uint8/int8/int32 input x; per-tensor or 1D per-axis float32/float16 x_scale; optional x_zero_point matching x dtype and x_scale shape (must be 0 for int32); block_size=0 only"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "ConvTranspose",
+      "schema_version": 11,
+      "min_opset": 11,
+      "max_opset": 21,
+      "status": "implemented",
+      "task": "Phase-D",
+      "data_types": [
+        "float32",
+        "float16"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 3,
+        "optional_slots": [
+          2
+        ]
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "auto_pad": {
+          "type": "STRING",
+          "required": false,
+          "default": "NOTSET"
+        },
+        "dilations": {
+          "type": "INTS",
+          "required": false
+        },
+        "group": {
+          "type": "INT",
+          "required": false,
+          "default": 1
+        },
+        "kernel_shape": {
+          "type": "INTS",
+          "required": false
+        },
+        "output_padding": {
+          "type": "INTS",
+          "required": false
+        },
+        "output_shape": {
+          "type": "INTS",
+          "required": false
+        },
+        "pads": {
+          "type": "INTS",
+          "required": false
+        },
+        "strides": {
+          "type": "INTS",
+          "required": false
+        }
+      },
+      "restrictions": [
+        "float32/float16 NCHW rank four; ONNX [C_in,C_out/group,kH,kW] weights",
+        "positive channels/filters/kernels/strides/dilations; group divides input channels; optional [C_out] bias",
+        "auto_pad NOTSET/VALID/SAME_UPPER/SAME_LOWER; reject conflicting pads; nonnegative output_padding and output_shape",
+        "kernel_shape must match weights when present; output_shape overrides auto/explicit pads computation"
       ]
     }
   ]

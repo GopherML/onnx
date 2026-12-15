@@ -16,15 +16,19 @@ func validateEnvelope(model *onnxpb.ModelProto) (err error) {
 	}
 
 	ir := model.GetIrVersion()
-	if ir < 6 || ir > 10 {
-		return fmt.Errorf("model ir_version %d: %w: require IR 6..10", ir, ErrUnsupported)
+	if ir < 4 || ir > 10 {
+		return fmt.Errorf("model ir_version %d: %w: require IR 4..10", ir, ErrUnsupported)
 	}
 
 	if len(model.OpsetImport) == 0 {
 		return fmt.Errorf("model opset_import: %w: standard-domain import required", ErrInvalidModel)
 	}
 
-	seen := make(map[string]bool)
+	var (
+		hasDefault bool
+		seen       = make(map[string]bool)
+	)
+
 	for index, imported := range model.OpsetImport {
 		if imported == nil || imported.Version == nil {
 			return fmt.Errorf("model opset_import[%d]: %w: version required", index, ErrInvalidModel)
@@ -36,9 +40,18 @@ func validateEnvelope(model *onnxpb.ModelProto) (err error) {
 		}
 
 		seen[domain] = true
+		if domain != "" {
+			continue
+		}
+
+		hasDefault = true
 		if !profile.Accepts(ir, domain, imported.GetVersion()) {
 			return fmt.Errorf("model opset_import[%d] domain %q version %d: %w: require empty domain opset 11..21", index, domain, imported.GetVersion(), ErrUnsupported)
 		}
+	}
+
+	if !hasDefault {
+		return fmt.Errorf("model opset_import[0] domain %q version %d: %w: require empty domain opset 11..21", model.OpsetImport[0].GetDomain(), model.OpsetImport[0].GetVersion(), ErrUnsupported)
 	}
 
 	if len(model.Functions) != 0 || len(model.TrainingInfo) != 0 {

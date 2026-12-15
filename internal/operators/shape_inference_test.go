@@ -923,13 +923,13 @@ func Test_InferResize_CompilePaths(t *testing.T) {
 			wantErr: graph.ErrInvalidModel,
 		},
 		{
-			name:    "unsupported_mode_cubic",
-			opset:   18,
-			inputs:  []*onnxpb.ValueInfoProto{planInfo("x", 1, 1, 4)},
-			inits:   []*onnxpb.TensorProto{floatInitializer("sc", []int64{2}, []float32{1, 2})},
-			nodeIn:  []string{"x", "", "sc"},
-			attrs:   []*onnxpb.AttributeProto{{Name: proto.String("mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("cubic")}},
-			wantErr: graph.ErrUnsupported,
+			name:     "supported_mode_cubic",
+			opset:    18,
+			inputs:   []*onnxpb.ValueInfoProto{planInfo("x", 1, 1, 4)},
+			inits:    []*onnxpb.TensorProto{floatInitializer("sc", []int64{2}, []float32{1, 2})},
+			nodeIn:   []string{"x", "", "sc"},
+			attrs:    []*onnxpb.AttributeProto{{Name: proto.String("mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("cubic")}},
+			wantDims: []graph.Dimension{fixed(1), fixed(8)},
 		},
 		{
 			name:    "invalid_mode",
@@ -1049,6 +1049,119 @@ func Test_InferResize_CompilePaths(t *testing.T) {
 
 			out := plan.Values()[plan.Steps()[0].Outputs[0]].Info
 			if tt.wantDims != nil && (!out.ShapeKnown || !slices.Equal(out.Dimensions, tt.wantDims)) {
+				t.Fatalf("out = (%v, %+v), want (true, %+v)", out.ShapeKnown, out.Dimensions, tt.wantDims)
+			}
+		})
+	}
+}
+
+func Test_InferConvTranspose_CompilePaths(t *testing.T) {
+	registry := planRegistry(t)
+
+	type testcase struct {
+		name     string
+		opset    int64
+		inputs   []*onnxpb.ValueInfoProto
+		nodeIn   []string
+		attrs    []*onnxpb.AttributeProto
+		wantDims []graph.Dimension
+		wantErr  error
+	}
+
+	tests := []testcase{
+		{
+			name:   "stride2_pad1_output_padding1",
+			opset:  14,
+			inputs: []*onnxpb.ValueInfoProto{dynamicPlanInfo("x", 1, symDim("N"), fixedDim(3), fixedDim(4), fixedDim(5)), planInfo("w", 1, 3, 2, 3, 3), planInfo("b", 1, 2)},
+			nodeIn: []string{"x", "w", "b"},
+			attrs: []*onnxpb.AttributeProto{
+				{Name: proto.String("strides"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{2, 2}},
+				{Name: proto.String("pads"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1, 1, 1, 1}},
+				{Name: proto.String("output_padding"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1, 1}},
+			},
+			wantDims: []graph.Dimension{{Kind: graph.SymbolicDimension, Symbol: "N"}, fixed(2), fixed(8), fixed(10)},
+		},
+		{
+			name:   "output_shape_and_group2",
+			opset:  11,
+			inputs: []*onnxpb.ValueInfoProto{planInfo("x", 1, 1, 4, 3, 3), planInfo("w", 1, 4, 3, 3, 3)},
+			nodeIn: []string{"x", "w"},
+			attrs: []*onnxpb.AttributeProto{
+				{Name: proto.String("strides"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{2, 2}},
+				{Name: proto.String("group"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(2)},
+				{Name: proto.String("output_shape"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{6, 7}},
+			},
+			wantDims: []graph.Dimension{fixed(1), fixed(6), fixed(6), fixed(7)},
+		},
+		{
+			name:   "same_upper_stride2",
+			opset:  17,
+			inputs: []*onnxpb.ValueInfoProto{planInfo("x", 1, 1, 2, 5, 6), planInfo("w", 1, 2, 4, 3, 3)},
+			nodeIn: []string{"x", "w"},
+			attrs: []*onnxpb.AttributeProto{
+				{Name: proto.String("strides"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{2, 2}},
+				{Name: proto.String("auto_pad"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("SAME_UPPER")},
+			},
+			wantDims: []graph.Dimension{fixed(1), fixed(4), fixed(10), fixed(12)},
+		},
+		{
+			name:    "channel_mismatch",
+			opset:   14,
+			inputs:  []*onnxpb.ValueInfoProto{planInfo("x", 1, 1, 3, 4, 4), planInfo("w", 1, 2, 2, 3, 3)},
+			nodeIn:  []string{"x", "w"},
+			wantErr: graph.ErrInvalidModel,
+		},
+		{
+			name:    "bias_mismatch",
+			opset:   14,
+			inputs:  []*onnxpb.ValueInfoProto{planInfo("x", 1, 1, 2, 4, 4), planInfo("w", 1, 2, 3, 3, 3), planInfo("b", 1, 5)},
+			nodeIn:  []string{"x", "w", "b"},
+			wantErr: graph.ErrInvalidModel,
+		},
+		{
+			name:    "kernel_shape_mismatch",
+			opset:   14,
+			inputs:  []*onnxpb.ValueInfoProto{planInfo("x", 1, 1, 2, 4, 4), planInfo("w", 1, 2, 3, 3, 3)},
+			nodeIn:  []string{"x", "w"},
+			attrs:   []*onnxpb.AttributeProto{{Name: proto.String("kernel_shape"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{2, 2}}},
+			wantErr: graph.ErrInvalidModel,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wire := &onnxpb.ModelProto{
+				IrVersion:   proto.Int64(8),
+				OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(tt.opset)}},
+				Graph: &onnxpb.GraphProto{
+					Name:   proto.String("conv_transpose_" + tt.name),
+					Input:  tt.inputs,
+					Output: []*onnxpb.ValueInfoProto{untypedOutputInfo("y", 1)},
+					Node: []*onnxpb.NodeProto{{
+						Name:      proto.String("ct"),
+						OpType:    proto.String("ConvTranspose"),
+						Input:     tt.nodeIn,
+						Output:    []string{"y"},
+						Attribute: tt.attrs,
+					}},
+				},
+			}
+
+			plan, err := Compile(context.Background(), builtGraph(t, wire), registry, Limits{})
+			if tt.wantErr != nil {
+				if !errors.Is(err, tt.wantErr) {
+					t.Fatalf("Compile() err = %v, want %v", err, tt.wantErr)
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("Compile() err = %v", err)
+			}
+
+			out := plan.Values()[plan.Steps()[0].Outputs[0]].Info
+			if !out.ShapeKnown || !slices.Equal(out.Dimensions, tt.wantDims) {
 				t.Fatalf("out = (%v, %+v), want (true, %+v)", out.ShapeKnown, out.Dimensions, tt.wantDims)
 			}
 		})

@@ -43,12 +43,13 @@ func newPreparedCNNCall(step operators.Step, shapes [][]int64, limits Limits) (o
 // cnnCall uses the released direct Into loops: no numerical accessor copies,
 // packed weights, normalization caches, or scratch buffers are allocated.
 type cnnCall struct {
-	step   operators.Step
-	inputs []*tensor.Tensor
-	shape  []int64
-	conv   tensor.Conv2DConfig
-	pool   tensor.Pool2DConfig
-	bytes  int64
+	step      operators.Step
+	inputs    []*tensor.Tensor
+	shape     []int64
+	conv      tensor.Conv2DConfig
+	pool      tensor.Pool2DConfig
+	bytes     int64
+	workspace int64
 }
 
 func (c *cnnCall) plan(shapes [][]int64, limits Limits) (err error) {
@@ -67,6 +68,21 @@ func (c *cnnCall) plan(shapes [][]int64, limits Limits) (err error) {
 	}
 	if _, c.bytes, err = tensor.ValidateShape(c.shape, Float32); err != nil {
 		return fmt.Errorf("%w: CNN output: %w", ErrLimit, err)
+	}
+
+	if c.step.Operator == "Conv" && len(shapes[0]) == 3 {
+		var xBytes, wBytes int64
+		if _, xBytes, err = tensor.ValidateShape(shapes[0], Float32); err != nil {
+			return fmt.Errorf("%w: CNN 1D input: %w", ErrLimit, err)
+		}
+
+		if _, wBytes, err = tensor.ValidateShape(shapes[1], Float32); err != nil {
+			return fmt.Errorf("%w: CNN 1D weights: %w", ErrLimit, err)
+		}
+
+		if c.workspace, err = sumScratch(xBytes, wBytes, c.bytes); err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -91,6 +107,11 @@ func (c *cnnCall) run(ctx context.Context, destination *tensor.Tensor) (out *ten
 			bias = c.inputs[2]
 		}
 
+		if len(c.inputs[0].Shape()) == 3 {
+			err = c.runConv1D(bias, out)
+			break
+		}
+
 		err = tensor.Conv2DInto(c.inputs[0], c.inputs[1], bias, out, c.conv)
 	case "MaxPool":
 		err = tensor.MaxPool2DInto(c.inputs[0], out, c.pool)
@@ -106,4 +127,36 @@ func (c *cnnCall) run(ctx context.Context, destination *tensor.Tensor) (out *ten
 	}
 
 	return out, ctx.Err()
+}
+
+func (c *cnnCall) runConv1D(bias, out *tensor.Tensor) (err error) {
+	xShape := c.inputs[0].Shape()
+	wShape := c.inputs[1].Shape()
+
+	var x2D, w2D, out2D *tensor.Tensor
+	if x2D, err = tensor.New(Float32, []int64{xShape[0], xShape[1], 1, xShape[2]}); err != nil {
+		return err
+	}
+
+	if err = tensor.ReshapeInto(c.inputs[0], x2D); err != nil {
+		return err
+	}
+
+	if w2D, err = tensor.New(Float32, []int64{wShape[0], wShape[1], 1, wShape[2]}); err != nil {
+		return err
+	}
+
+	if err = tensor.ReshapeInto(c.inputs[1], w2D); err != nil {
+		return err
+	}
+
+	if out2D, err = tensor.New(Float32, []int64{c.shape[0], c.shape[1], 1, c.shape[2]}); err != nil {
+		return err
+	}
+
+	if err = tensor.Conv2DInto(x2D, w2D, bias, out2D, c.conv); err != nil {
+		return err
+	}
+
+	return tensor.ReshapeInto(out2D, out)
 }

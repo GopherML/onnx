@@ -117,7 +117,7 @@ func Test_Analyzer_GapClassifications(t *testing.T) {
 		{
 			name: "unsupported op and opset with non-leading dynamic dim",
 			model: &onnxpb.ModelProto{
-				IrVersion: proto.Int64(5),
+				IrVersion: proto.Int64(3),
 				OpsetImport: []*onnxpb.OperatorSetIdProto{
 					{Domain: proto.String(""), Version: proto.Int64(10)},
 				},
@@ -148,7 +148,7 @@ func Test_Analyzer_GapClassifications(t *testing.T) {
 				"Identity": ClassUnsupportedOpset,
 			},
 			wantNonLeadingAxis: []int{1},
-			wantLoadErrorSub:   "ir_version 5",
+			wantLoadErrorSub:   "ir_version 3",
 		},
 		{
 			name: "unsupported attr and unsupported dtype at valid profile",

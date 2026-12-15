@@ -206,8 +206,8 @@ func TestGraphInvalidStructure(t *testing.T) {
 		text      string
 	}{
 		{"missing IR", func(m *onnxpb.ModelProto) { m.IrVersion = nil }, ErrInvalidModel, "ir_version"},
-		{"unsupported IR low", func(m *onnxpb.ModelProto) { m.IrVersion = proto.Int64(5) }, ErrUnsupported, "IR 6..10"},
-		{"unsupported IR high", func(m *onnxpb.ModelProto) { m.IrVersion = proto.Int64(11) }, ErrUnsupported, "IR 6..10"},
+		{"unsupported IR low", func(m *onnxpb.ModelProto) { m.IrVersion = proto.Int64(3) }, ErrUnsupported, "IR 4..10"},
+		{"unsupported IR high", func(m *onnxpb.ModelProto) { m.IrVersion = proto.Int64(11) }, ErrUnsupported, "IR 4..10"},
 		{"missing import", func(m *onnxpb.ModelProto) { m.OpsetImport = nil }, ErrInvalidModel, "opset_import"},
 		{"nil import", func(m *onnxpb.ModelProto) { m.OpsetImport[0] = nil }, ErrInvalidModel, "opset_import[0]"},
 		{"missing import version", func(m *onnxpb.ModelProto) { m.OpsetImport[0].Version = nil }, ErrInvalidModel, "version"},
@@ -216,8 +216,9 @@ func TestGraphInvalidStructure(t *testing.T) {
 		{"older opset", func(m *onnxpb.ModelProto) { m.OpsetImport[0].Version = proto.Int64(10) }, ErrUnsupported, "version 10"},
 		{"custom import", func(m *onnxpb.ModelProto) { m.OpsetImport[0].Domain = proto.String("custom") }, ErrUnsupported, "custom"},
 		{"literal ai.onnx", func(m *onnxpb.ModelProto) { m.OpsetImport[0].Domain = proto.String("ai.onnx") }, ErrUnsupported, "ai.onnx"},
-		{"additional custom import", func(m *onnxpb.ModelProto) {
+		{"used custom import", func(m *onnxpb.ModelProto) {
 			m.OpsetImport = append(m.OpsetImport, &onnxpb.OperatorSetIdProto{Domain: proto.String("custom"), Version: proto.Int64(1)})
+			m.Graph.Node[0].Domain = proto.String("custom")
 		}, ErrUnsupported, "custom"},
 		{"missing graph", func(m *onnxpb.ModelProto) { m.Graph = nil }, ErrInvalidModel, "graph name"},
 		{"empty graph name", func(m *onnxpb.ModelProto) { m.Graph.Name = proto.String("") }, ErrInvalidModel, "graph name"},
@@ -279,7 +280,6 @@ func TestGraphInvalidStructure(t *testing.T) {
 		{"invalid unused node", func(m *onnxpb.ModelProto) {
 			m.Graph.Node = append(m.Graph.Node, &onnxpb.NodeProto{OpType: proto.String("Unresolved"), Input: []string{"absent"}, Output: []string{"unused"}})
 		}, ErrInvalidModel, "node[1]"},
-		{"orphan value_info", func(m *onnxpb.ModelProto) { m.Graph.ValueInfo = []*onnxpb.ValueInfoProto{tensorInfo("absent", 1)} }, ErrInvalidModel, "value_info value \"absent\""},
 		{"duplicate value_info", func(m *onnxpb.ModelProto) {
 			m.Graph.ValueInfo = []*onnxpb.ValueInfoProto{{Name: proto.String("y")}, {Name: proto.String("y")}}
 		}, ErrInvalidModel, "duplicate declaration"},

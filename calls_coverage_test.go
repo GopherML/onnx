@@ -768,7 +768,7 @@ func TestResizeCallValidationSeparableAndModes(t *testing.T) {
 	}
 
 	// Unsupported ResizeMode in run().
-	badModeCall, err := newResizeCall(operators.Step{Operator: "Resize", ResizeMode: "cubic"}, []*tensor.Tensor{f32, nil, scalesGood}, limits)
+	badModeCall, err := newResizeCall(operators.Step{Operator: "Resize", ResizeMode: "bogus"}, []*tensor.Tensor{f32, nil, scalesGood}, limits)
 	if err != nil {
 		t.Fatal(err)
 	}

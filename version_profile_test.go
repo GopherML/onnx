@@ -240,7 +240,7 @@ func TestVersionProfileRejections(t *testing.T) {
 			t.Fatalf("untested import %d = %v, %v", imported, model, err)
 		}
 	}
-	for _, ir := range []int64{1, 5, 11, 12} {
+	for _, ir := range []int64{1, 3, 11, 12} {
 		wire := modelWire(t, "profiles/models/opset17_identity")
 		wire.IrVersion = proto.Int64(ir)
 		if model, err := LoadBytes(context.Background(), modelBytes(t, wire), Options{}); model != nil || !errors.Is(err, ErrUnsupported) {
@@ -370,8 +370,8 @@ func TestVersionProfileProvenanceRejectsWrongSchema(t *testing.T) {
 	}
 }
 
-func TestExpandedEnvelopeIR6To10AndOpsets11To20(t *testing.T) {
-	for _, ir := range []int64{6, 7, 8, 9, 10} {
+func TestExpandedEnvelopeIR4To10AndOpsets11To21(t *testing.T) {
+	for _, ir := range []int64{4, 5, 6, 7, 8, 9, 10} {
 		for _, opset := range []int64{11, 12, 14, 15, 16, 18, 19, 20, 21} {
 			t.Run(fmt.Sprintf("ir%d_opset%d", ir, opset), func(t *testing.T) {
 				wire := &onnxpb.ModelProto{
@@ -744,5 +744,45 @@ func tensorValueInfoFixedProto(name string, elemType onnxpb.TensorProto_DataType
 				},
 			},
 		},
+	}
+}
+
+func TestUnusedOpsetImportDomains(t *testing.T) {
+	wire := &onnxpb.ModelProto{
+		IrVersion: proto.Int64(4),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{
+			{Domain: proto.String("ai.onnx.preview.training"), Version: proto.Int64(1)},
+			{Domain: proto.String("ai.onnx.ml"), Version: proto.Int64(3)},
+			{Domain: proto.String(""), Version: proto.Int64(12)},
+		},
+		Graph: &onnxpb.GraphProto{
+			Name:   proto.String("unused_domains_ir4"),
+			Input:  []*onnxpb.ValueInfoProto{tensorValueInfoFixedProto("x", onnxpb.TensorProto_FLOAT, []int64{2, 2})},
+			Output: []*onnxpb.ValueInfoProto{tensorValueInfoFixedProto("y", onnxpb.TensorProto_FLOAT, []int64{2, 2})},
+			Node: []*onnxpb.NodeProto{
+				{OpType: proto.String("Relu"), Input: []string{"x"}, Output: []string{"y"}},
+			},
+		},
+	}
+
+	model := loadedModel(t, modelBytes(t, wire), Options{})
+	if model.Metadata().IRVersion != 4 || model.Metadata().Opset != 12 {
+		t.Fatalf("metadata = %+v, want IR 4 opset 12", model.Metadata())
+	}
+
+	session := modelSession(t, model)
+	outputs, err := session.Run(context.Background(), map[string]*Tensor{
+		"x": floatTensor(t, []int64{2, 2}, []float32{-1, 2, -3, 4}),
+	}, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertFloats(t, outputs[0].Tensor, []int64{2, 2}, []float32{0, 2, 0, 4})
+
+	// A node referencing a non-empty domain must still be rejected.
+	wire.Graph.Node[0].Domain = proto.String("ai.onnx.ml")
+	if rejected, loadErr := LoadBytes(context.Background(), modelBytes(t, wire), Options{}); rejected != nil || !errors.Is(loadErr, ErrUnsupported) {
+		t.Fatalf("used unknown domain = %v, %v; want ErrUnsupported", rejected, loadErr)
 	}
 }
