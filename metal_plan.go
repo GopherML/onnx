@@ -650,7 +650,7 @@ func (p *metalPlan) classifyStepInputs(
 			usedGeneral[right] = true
 			needsFloat32[right] = true
 		}
-	case "Relu", "LeakyRelu", "Sigmoid", "Tanh", "Gelu", "Silu", "Softmax", "Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze",
+	case "Relu", "LeakyRelu", "Sigmoid", "Tanh", "Gelu", "Silu", "Sqrt", "Softmax", "Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze",
 		"MaxPool", "AveragePool", "GlobalAveragePool":
 		if input := step.Inputs[0]; input >= 0 {
 			usedGeneral[input] = true
@@ -732,7 +732,7 @@ func (p *metalPlan) classifyStepInputs(
 				needsFloat32[data] = true
 			}
 		}
-	case "Expand", "Split", "ReduceMean", "Pow", "Slice":
+	case "Expand", "Split", "ReduceMean", "Pow", "Resize", "Slice":
 		if len(step.Inputs) > 0 && step.Inputs[0] >= 0 {
 			usedGeneral[step.Inputs[0]] = true
 			needsFloat32[step.Inputs[0]] = true
@@ -1019,10 +1019,10 @@ func isGuaranteedCPUOnlyConsumerSlot(step operators.Step, slot int, values []ope
 		return values[step.Inputs[0]].Info.DataType != Float32
 	case "Add", "Sub", "Mul", "Div",
 		"MatMul", "Gemm",
-		"Relu", "Sigmoid", "Tanh", "Gelu", "Silu", "Clip", "LeakyRelu",
+		"Relu", "Sigmoid", "Tanh", "Gelu", "Silu", "Sqrt", "Clip", "LeakyRelu",
 		"Softmax", "Transpose", "Flatten", "Conv",
 		"BatchNormalization", "MaxPool", "AveragePool", "GlobalAveragePool",
-		"Concat", "Split", "ReduceMean", "Pow":
+		"Concat", "Split", "ReduceMean", "Pow", "Resize":
 		return values[step.Inputs[slot]].Info.DataType != Float32
 	case "LayerNormalization":
 		if len(step.Outputs) > 1 && (step.Outputs[1] >= 0 || (len(step.Outputs) > 2 && step.Outputs[2] >= 0)) {

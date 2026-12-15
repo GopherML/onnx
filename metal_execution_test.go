@@ -7390,3 +7390,132 @@ func TestMetalContiguousReduceMeanAndPowFastPath(t *testing.T) {
 
 	compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-5)
 }
+
+func TestMetalSqrtAndResizeNearest2DParity(t *testing.T) {
+	requireMetal(t)
+
+	t.Run("sqrt_and_resize_nearest_upsample_downsample_single_scope", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("metal_sqrt_resize_nearest"),
+				Input: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("x", []int64{1, 4, 8, 8}),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("y", []int64{1, 4, 8, 8}),
+				},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("scales_up", []int64{4}, []float32{1, 1, 2, 2}),
+					makeFloatInitializer("scales_down", []int64{4}, []float32{1, 1, 0.5, 0.5}),
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("sqrt"), OpType: proto.String("Sqrt"), Input: []string{"x"}, Output: []string{"s"}},
+					{
+						Name:   proto.String("resize_up"),
+						OpType: proto.String("Resize"),
+						Input:  []string{"s", "", "scales_up"},
+						Output: []string{"up"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("nearest")},
+							{Name: proto.String("coordinate_transformation_mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("asymmetric")},
+							{Name: proto.String("nearest_mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("floor")},
+						},
+					},
+					{
+						Name:   proto.String("resize_down"),
+						OpType: proto.String("Resize"),
+						Input:  []string{"up", "", "scales_down"},
+						Output: []string{"y"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("nearest")},
+							{Name: proto.String("coordinate_transformation_mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("asymmetric")},
+							{Name: proto.String("nearest_mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("floor")},
+						},
+					},
+				},
+			},
+		}
+
+		raw := deterministicFloats(4*8*8, 9801)
+		for i, v := range raw {
+			raw[i] = v*v + 0.05
+		}
+		data := modelBytes(t, wire)
+		inputs := map[string]*Tensor{
+			"x": floatTensor(t, []int64{1, 4, 8, 8}, raw),
+		}
+
+		cpuOut, err := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuSess := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+		gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		stats, err := gpuSess.GPUStats()
+		if err != nil || stats.DeviceOps != 3 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
+			t.Fatalf("expected 3 DeviceOps, 0 fallback, 1 ScopeSubmit, got %+v err=%v", stats, err)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-5)
+	})
+
+	t.Run("resize_linear_falls_back_to_cpu", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("metal_resize_linear_fallback"),
+				Input: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("x", []int64{1, 2, 4, 4}),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("y", []int64{1, 2, 8, 8}),
+				},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("scales_up", []int64{4}, []float32{1, 1, 2, 2}),
+				},
+				Node: []*onnxpb.NodeProto{
+					{
+						Name:   proto.String("resize_lin"),
+						OpType: proto.String("Resize"),
+						Input:  []string{"x", "", "scales_up"},
+						Output: []string{"y"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("linear")},
+						},
+					},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		inputs := map[string]*Tensor{
+			"x": floatTensor(t, []int64{1, 2, 4, 4}, deterministicFloats(2*4*4, 9802)),
+		}
+
+		cpuOut, err := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuSess := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+		gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		stats, err := gpuSess.GPUStats()
+		if err != nil || stats.HostFallbackOps != 1 {
+			t.Fatalf("expected 1 HostFallbackOp for linear Resize, got %+v err=%v", stats, err)
+		}
+
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-5)
+	})
+}

@@ -64,7 +64,7 @@ func (m *metalEvaluation) tryStep(e *evaluation, step operators.Step) (handled b
 		return m.tryGemm(e, step)
 	case "Add", "Sub", "Mul", "Div":
 		return m.tryElementwise(e, step)
-	case "Relu", "Sigmoid", "Tanh", "Gelu", "Silu":
+	case "Relu", "Sigmoid", "Tanh", "Gelu", "Silu", "Sqrt":
 		return m.tryActivation(e, step)
 	case "Clip":
 		return m.tryClip(e, step)
@@ -100,6 +100,8 @@ func (m *metalEvaluation) tryStep(e *evaluation, step operators.Step) (handled b
 		return m.tryReduceMean(e, step)
 	case "Pow":
 		return m.tryPow(e, step)
+	case "Resize":
+		return m.tryResize(e, step)
 	case "Slice":
 		return m.trySlice(e, step)
 	default:
@@ -187,6 +189,8 @@ func (m *metalEvaluation) tryActivation(e *evaluation, step operators.Step) (han
 		}
 	case "Silu":
 		err = m.scope.SiLU(input, dst)
+	case "Sqrt":
+		err = m.scope.Sqrt(input, dst)
 	}
 
 	if err != nil {
@@ -2762,6 +2766,110 @@ func (m *metalEvaluation) tryPow(e *evaluation, step operators.Step) (handled bo
 	}
 
 	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, inShape)
+}
+
+func (m *metalEvaluation) tryResize(e *evaluation, step operators.Step) (handled bool, err error) {
+	if len(step.Inputs) < 3 || step.Inputs[0] < 0 || len(step.Outputs) == 0 || step.Outputs[0] < 0 {
+		return false, nil
+	}
+
+	if step.ResizeMode != "nearest" || step.ResizeCoordMode != "asymmetric" || step.ResizeNearestMode != "floor" {
+		return false, nil
+	}
+
+	var (
+		inIdx   = step.Inputs[0]
+		inType  DataType
+		inShape []int64
+	)
+
+	inType, inShape = m.valueMeta(e, inIdx)
+	if inType != Float32 || len(inShape) != 4 || !validGPUShape(inShape) {
+		return false, nil
+	}
+
+	var (
+		scales    []float32
+		hasScales bool
+		sizes     []int64
+		hasSizes  bool
+	)
+
+	if step.Inputs[2] >= 0 {
+		scalesTensor := e.storage.values[step.Inputs[2]]
+		if scalesTensor == nil || scalesTensor.DataType() != Float32 || scalesTensor.Rank() != 1 {
+			return false, nil
+		}
+
+		if scales, err = scalesTensor.Float32Values(); err != nil {
+			return false, nil
+		}
+
+		hasScales = len(scales) > 0
+	}
+
+	if len(step.Inputs) > 3 && step.Inputs[3] >= 0 {
+		sizesTensor := e.storage.values[step.Inputs[3]]
+		if sizesTensor == nil || sizesTensor.DataType() != Int64 || sizesTensor.Rank() != 1 {
+			return false, nil
+		}
+
+		if sizes, err = sizesTensor.Int64Values(); err != nil {
+			return false, nil
+		}
+
+		hasSizes = len(sizes) > 0
+	}
+
+	geo, geoErr := operators.ResolveResizeGeometry(inShape, step, scales, hasScales, sizes, hasSizes, e.plan.limits.MaxDimension)
+	if geoErr != nil || len(geo.OutputShape) != 4 || !validGPUShape(geo.OutputShape) {
+		return false, nil
+	}
+
+	outShape := geo.OutputShape
+	if outShape[0] != inShape[0] || outShape[1] != inShape[1] {
+		return false, nil
+	}
+
+	inH, inW := inShape[2], inShape[3]
+	outH, outW := outShape[2], outShape[3]
+	if (outH%inH != 0 && inH%outH != 0) || (outW%inW != 0 && inW%outW != 0) {
+		return false, nil
+	}
+
+	if err = m.validateAndReserve(e, outShape); err != nil {
+		return true, err
+	}
+
+	var (
+		input        *gpu.Tensor
+		inputTmpRoot *gpu.Tensor
+		dst          *gpu.Tensor
+		dstRoot      *gpu.Tensor
+	)
+
+	if input, err = m.ensureDeviceInput(e, inIdx); err != nil {
+		return true, err
+	}
+
+	if input, inputTmpRoot, err = m.ensureDType(input, gpu.Float32); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(inputTmpRoot)
+	if dst, dstRoot, err = m.acquireBuffer(outShape); err != nil {
+		return true, fmt.Errorf("allocate Metal Resize destination: %w", err)
+	}
+
+	if err = m.ensureScope(); err != nil {
+		return true, err
+	}
+
+	if err = m.scope.ResizeNearest2D(input, dst); err != nil {
+		return true, fmt.Errorf("encode Metal ResizeNearest2D: %w", err)
+	}
+
+	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
 }
 
 func (m *metalEvaluation) trySlice(e *evaluation, step operators.Step) (handled bool, err error) {
