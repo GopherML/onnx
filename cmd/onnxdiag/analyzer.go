@@ -891,6 +891,17 @@ func inferNodeOutputDTypes(node *onnxpb.NodeProto, inTypes []int32) (outTypes []
 		if len(inTypes) >= 2 && inTypes[1] != 0 {
 			outTypes[0] = inTypes[1]
 		}
+	case "DynamicQuantizeLinear":
+		outTypes[0] = int32(onnxpb.TensorProto_UINT8)
+		if len(outTypes) > 1 {
+			outTypes[1] = int32(onnxpb.TensorProto_FLOAT)
+		}
+
+		if len(outTypes) > 2 {
+			outTypes[2] = int32(onnxpb.TensorProto_UINT8)
+		}
+	case "MatMulInteger", "ConvInteger":
+		outTypes[0] = int32(onnxpb.TensorProto_INT32)
 	default:
 		if len(inTypes) > 0 && inTypes[0] != 0 {
 			for i := range outTypes {
@@ -1114,6 +1125,10 @@ func acceptsOperatorOutputDType(op string, allowed []string, dt int32) (accepted
 		return dt == int32(onnxpb.TensorProto_UINT8) || dt == int32(onnxpb.TensorProto_INT8)
 	case "DequantizeLinear":
 		return dt == int32(onnxpb.TensorProto_FLOAT) || dt == int32(onnxpb.TensorProto_FLOAT16)
+	case "DynamicQuantizeLinear":
+		return dt == int32(onnxpb.TensorProto_UINT8) || dt == int32(onnxpb.TensorProto_FLOAT)
+	case "MatMulInteger", "ConvInteger":
+		return dt == int32(onnxpb.TensorProto_INT32)
 	}
 
 	return acceptsOperatorDTypeList(allowed, dt)
@@ -1183,6 +1198,14 @@ func acceptsOperatorInputDType(op string, schemaVersion int64, slot int, allowed
 		case 2:
 			return dt == int32(onnxpb.TensorProto_UINT8) || dt == int32(onnxpb.TensorProto_INT8) || dt == int32(onnxpb.TensorProto_INT32)
 		}
+	}
+
+	if op == "DynamicQuantizeLinear" {
+		return slot == 0 && dt == int32(onnxpb.TensorProto_FLOAT)
+	}
+
+	if op == "MatMulInteger" || op == "ConvInteger" {
+		return dt == int32(onnxpb.TensorProto_UINT8) || dt == int32(onnxpb.TensorProto_INT8)
 	}
 
 	return acceptsOperatorDTypeList(allowed, dt)

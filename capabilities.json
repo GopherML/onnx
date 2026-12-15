@@ -5515,6 +5515,125 @@
         "auto_pad NOTSET/VALID/SAME_UPPER/SAME_LOWER; reject conflicting pads; nonnegative output_padding and output_shape",
         "kernel_shape must match weights when present; output_shape overrides auto/explicit pads computation"
       ]
+    },
+    {
+      "domain": "",
+      "operator": "DynamicQuantizeLinear",
+      "schema_version": 11,
+      "min_opset": 11,
+      "max_opset": 21,
+      "status": "implemented",
+      "task": "Phase-2",
+      "data_types": [
+        "float32",
+        "uint8"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 3,
+        "max": 3,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "float32 input x; outputs uint8 y matching x shape, rank-0 scalar float32 y_scale, and rank-0 scalar uint8 y_zero_point",
+        "includes 0 in [min, max] range; round-half-to-even with saturation to [0, 255]; all-zero range yields y_scale=0 and y_zero_point=0"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "MatMulInteger",
+      "schema_version": 10,
+      "min_opset": 11,
+      "max_opset": 21,
+      "status": "implemented",
+      "task": "Phase-2",
+      "data_types": [
+        "uint8",
+        "int8",
+        "int32"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 4,
+        "optional_slots": [
+          2,
+          3
+        ]
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {},
+      "restrictions": [
+        "uint8/int8 inputs A and B (independent types) of rank >= 1; optional scalar or 1D a_zero_point (matching A dtype, scalar or [M]) and b_zero_point (matching B dtype, scalar or [N])",
+        "int32 output matching MatMul vector promotion and batch broadcasting; exact int32 accumulation"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "ConvInteger",
+      "schema_version": 10,
+      "min_opset": 11,
+      "max_opset": 21,
+      "status": "implemented",
+      "task": "Phase-2",
+      "data_types": [
+        "uint8",
+        "int8",
+        "int32"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 4,
+        "optional_slots": [
+          2,
+          3
+        ]
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "auto_pad": {
+          "type": "STRING",
+          "required": false,
+          "default": "NOTSET"
+        },
+        "dilations": {
+          "type": "INTS",
+          "required": false
+        },
+        "group": {
+          "type": "INT",
+          "required": false,
+          "default": 1
+        },
+        "kernel_shape": {
+          "type": "INTS",
+          "required": false
+        },
+        "pads": {
+          "type": "INTS",
+          "required": false
+        },
+        "strides": {
+          "type": "INTS",
+          "required": false
+        }
+      },
+      "restrictions": [
+        "uint8/int8 1D [N,C,L] or 2D NCHW [N,C,H,W] input x and weights w (independent types); optional scalar x_zero_point (matching x dtype) and scalar or 1D [M] w_zero_point (matching w dtype)",
+        "auto_pad NOTSET/VALID/SAME_UPPER/SAME_LOWER; reject conflicting pads; kernel_shape must match weights when present; int32 output matching Conv spatial geometry"
+      ]
     }
   ]
 }

@@ -271,6 +271,10 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 		return e.evalQDQ(step)
 	}
 
+	if step.Operator == "DynamicQuantizeLinear" || step.Operator == "MatMulInteger" || step.Operator == "ConvInteger" {
+		return e.evalDynamicQuant(step)
+	}
+
 	if step.Operator == "ConvTranspose" {
 		return e.evalConvTranspose(step)
 	}
@@ -766,6 +770,57 @@ func (e *evaluation) evalResize(step operators.Step) (err error) {
 	}
 
 	e.storage.values[index] = outTensor
+	return nil
+}
+
+func (e *evaluation) evalDynamicQuant(step operators.Step) (err error) {
+	inputs, extInputs := e.nodeSlotArguments(step.Inputs)
+	var call *dynamicQuantCall
+	if call, err = newDynamicQuantCall(step, inputs, extInputs, e.plan.limits); err != nil {
+		return err
+	}
+
+	if err = e.storage.reserve(0, call.workspace); err != nil {
+		return err
+	}
+
+	defer e.budget.releaseWorkspace()
+	for _, bytes := range call.bytes {
+		if err = e.storage.reserve(bytes, 0); err != nil {
+			return err
+		}
+	}
+
+	var (
+		outputs    []*tensor.Tensor
+		extOutputs []extValue
+	)
+
+	if outputs, extOutputs, err = call.run(e.ctx); err != nil {
+		return err
+	}
+
+	for slot, index := range step.Outputs {
+		if index < 0 {
+			continue
+		}
+
+		if slot < len(extOutputs) && !extOutputs[slot].isZero() {
+			if err = e.checkValueShape(e.plan.values[index], extOutputs[slot].dataType(), extOutputs[slot].shape(), ErrInvalidModel); err != nil {
+				return operationError("run", err, e.plan.values[index].Name)
+			}
+
+			e.storage.setExt(index, extOutputs[slot])
+			continue
+		}
+
+		if err = e.checkValue(e.plan.values[index], outputs[slot], ErrInvalidModel); err != nil {
+			return operationError("run", err, e.plan.values[index].Name)
+		}
+
+		e.storage.values[index] = outputs[slot]
+	}
+
 	return nil
 }
 

@@ -69,7 +69,7 @@ func (c *CNNConfig) attribute(operator string, attribute graph.Attribute) (err e
 		c.Conv.Groups = attribute.Int
 	case "kernel_shape", "strides", "dilations":
 		var pair [2]int64
-		if operator == "Conv" && len(attribute.Ints) == 1 {
+		if isConvFamily(operator) && len(attribute.Ints) == 1 {
 			if c.SpatialDims == 2 {
 				return fmt.Errorf("%w: %s mixes 1D and 2D spatial attributes", graph.ErrInvalidModel, attribute.Name)
 			}
@@ -102,7 +102,7 @@ func (c *CNNConfig) attribute(operator string, attribute graph.Attribute) (err e
 			c.Conv.Dilations, c.Pool.Dilations = pair, pair
 		}
 	case "pads":
-		if operator == "Conv" && len(attribute.Ints) == 2 {
+		if isConvFamily(operator) && len(attribute.Ints) == 2 {
 			if c.SpatialDims == 2 {
 				return fmt.Errorf("%w: pads mixes 1D and 2D spatial attributes", graph.ErrInvalidModel)
 			}
@@ -219,13 +219,13 @@ func (c CNNConfig) Shape(operator string, shapes [][]int64) (shape []int64, conv
 		return left, conv, pool, nil
 	}
 
-	if operator == "Conv" && len(left) == 3 {
+	if isConvFamily(operator) && len(left) == 3 {
 		if c.SpatialDims == 2 {
-			return nil, conv, pool, fmt.Errorf("%w: Conv 1D input conflicts with 2D spatial attributes", graph.ErrInvalidModel)
+			return nil, conv, pool, fmt.Errorf("%w: %s 1D input conflicts with 2D spatial attributes", graph.ErrInvalidModel, operator)
 		}
 
 		if len(shapes) < 2 || len(shapes[1]) != 3 {
-			return nil, conv, pool, fmt.Errorf("%w: Conv 1D weights require rank three", graph.ErrInvalidModel)
+			return nil, conv, pool, fmt.Errorf("%w: %s 1D weights require rank three", graph.ErrInvalidModel, operator)
 		}
 
 		weights := shapes[1]
@@ -234,7 +234,7 @@ func (c CNNConfig) Shape(operator string, shapes [][]int64) (shape []int64, conv
 			return nil, conv, pool, fmt.Errorf("%w: kernel_shape differs from weights", graph.ErrInvalidModel)
 		}
 
-		if len(shapes) > 2 && shapes[2] != nil && (len(shapes[2]) != 1 || shapes[2][0] != weights[0]) {
+		if operator == "Conv" && len(shapes) > 2 && shapes[2] != nil && (len(shapes[2]) != 1 || shapes[2][0] != weights[0]) {
 			return nil, conv, pool, fmt.Errorf("%w: Conv bias must be [M]", graph.ErrInvalidModel)
 		}
 
@@ -257,8 +257,8 @@ func (c CNNConfig) Shape(operator string, shapes [][]int64) (shape []int64, conv
 		return nil, conv, pool, fmt.Errorf("%w: CNN input must be NCHW rank four", graph.ErrUnsupported)
 	}
 
-	if operator == "Conv" && c.SpatialDims == 1 {
-		return nil, conv, pool, fmt.Errorf("%w: Conv 2D input conflicts with 1D spatial attributes", graph.ErrInvalidModel)
+	if isConvFamily(operator) && c.SpatialDims == 1 {
+		return nil, conv, pool, fmt.Errorf("%w: %s 2D input conflicts with 1D spatial attributes", graph.ErrInvalidModel, operator)
 	}
 
 	if operator == "GlobalAveragePool" {
@@ -267,10 +267,10 @@ func (c CNNConfig) Shape(operator string, shapes [][]int64) (shape []int64, conv
 	}
 
 	kernel := pool.Kernel
-	if operator == "Conv" {
+	if isConvFamily(operator) {
 		weights := shapes[1]
 		if len(weights) != 4 {
-			return nil, conv, pool, fmt.Errorf("%w: Conv weights require rank four", graph.ErrInvalidModel)
+			return nil, conv, pool, fmt.Errorf("%w: %s weights require rank four", graph.ErrInvalidModel, operator)
 		}
 
 		kernel = [2]int64{weights[2], weights[3]}
@@ -278,7 +278,7 @@ func (c CNNConfig) Shape(operator string, shapes [][]int64) (shape []int64, conv
 			return nil, conv, pool, fmt.Errorf("%w: kernel_shape differs from weights", graph.ErrInvalidModel)
 		}
 
-		if len(shapes) > 2 && shapes[2] != nil && (len(shapes[2]) != 1 || shapes[2][0] != weights[0]) {
+		if operator == "Conv" && len(shapes) > 2 && shapes[2] != nil && (len(shapes[2]) != 1 || shapes[2][0] != weights[0]) {
 			return nil, conv, pool, fmt.Errorf("%w: Conv bias must be [M]", graph.ErrInvalidModel)
 		}
 	}
@@ -288,7 +288,7 @@ func (c CNNConfig) Shape(operator string, shapes [][]int64) (shape []int64, conv
 	}
 
 	pool.Pads = conv.Pads
-	if operator == "Conv" {
+	if isConvFamily(operator) {
 		shape, err = tensor.Conv2DShape(left, shapes[1], conv)
 	} else {
 		shape, err = tensor.Pool2DShape(left, pool)
@@ -298,4 +298,8 @@ func (c CNNConfig) Shape(operator string, shapes [][]int64) (shape []int64, conv
 	}
 
 	return shape, conv, pool, err
+}
+
+func isConvFamily(operator string) (ok bool) {
+	return operator == "Conv" || operator == "ConvInteger"
 }

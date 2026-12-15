@@ -1167,3 +1167,216 @@ func Test_InferConvTranspose_CompilePaths(t *testing.T) {
 		})
 	}
 }
+
+func Test_InferDynamicQuantOps_CompilePaths(t *testing.T) {
+	registry := planRegistry(t)
+
+	t.Run("dynamic_quantize_linear", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(11)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("dql"),
+				Input:  []*onnxpb.ValueInfoProto{dynamicPlanInfo("x", 1, symDim("N"), fixedDim(4))},
+				Output: []*onnxpb.ValueInfoProto{untypedOutputInfo("y", 2), untypedOutputInfo("y_scale", 1), untypedOutputInfo("y_zp", 2)},
+				Node: []*onnxpb.NodeProto{{
+					Name:   proto.String("dql"),
+					OpType: proto.String("DynamicQuantizeLinear"),
+					Input:  []string{"x"},
+					Output: []string{"y", "y_scale", "y_zp"},
+				}},
+			},
+		}
+
+		plan, err := Compile(context.Background(), builtGraph(t, wire), registry, Limits{})
+		if err != nil {
+			t.Fatalf("Compile() err = %v", err)
+		}
+
+		step := plan.Steps()[0]
+		yInfo := plan.Values()[step.Outputs[0]].Info
+		sInfo := plan.Values()[step.Outputs[1]].Info
+		zpInfo := plan.Values()[step.Outputs[2]].Info
+		if yInfo.DataType != Uint8 || !yInfo.ShapeKnown || !slices.Equal(yInfo.Dimensions, []graph.Dimension{{Kind: graph.SymbolicDimension, Symbol: "N"}, fixed(4)}) {
+			t.Fatalf("yInfo = %+v", yInfo)
+		}
+
+		if sInfo.DataType != tensor.Float32 || !sInfo.ShapeKnown || len(sInfo.Dimensions) != 0 {
+			t.Fatalf("sInfo = %+v", sInfo)
+		}
+
+		if zpInfo.DataType != Uint8 || !zpInfo.ShapeKnown || len(zpInfo.Dimensions) != 0 {
+			t.Fatalf("zpInfo = %+v", zpInfo)
+		}
+	})
+
+	t.Run("matmul_integer", func(t *testing.T) {
+		type testcase struct {
+			name     string
+			opset    int64
+			inputs   []*onnxpb.ValueInfoProto
+			nodeIn   []string
+			wantDims []graph.Dimension
+			wantErr  error
+		}
+
+		tests := []testcase{
+			{
+				name:     "batched_u8_i8_with_per_row_col_zp",
+				opset:    11,
+				inputs:   []*onnxpb.ValueInfoProto{planInfo("a", 2, 2, 3, 4), planInfo("b", 3, 1, 4, 5), planInfo("azp", 2, 3), planInfo("bzp", 3, 5)},
+				nodeIn:   []string{"a", "b", "azp", "bzp"},
+				wantDims: []graph.Dimension{fixed(2), fixed(3), fixed(5)},
+			},
+			{
+				name:     "omitted_azp_empty_slot",
+				opset:    13,
+				inputs:   []*onnxpb.ValueInfoProto{planInfo("a", 2, 3, 4), planInfo("b", 2, 4, 5), planInfo("bzp", 2)},
+				nodeIn:   []string{"a", "b", "", "bzp"},
+				wantDims: []graph.Dimension{fixed(3), fixed(5)},
+			},
+			{
+				name:    "zp_dtype_mismatch",
+				opset:   11,
+				inputs:  []*onnxpb.ValueInfoProto{planInfo("a", 2, 3, 4), planInfo("b", 3, 4, 5), planInfo("azp", 3, 3)},
+				nodeIn:  []string{"a", "b", "azp"},
+				wantErr: graph.ErrInvalidModel,
+			},
+			{
+				name:    "zp_length_mismatch",
+				opset:   11,
+				inputs:  []*onnxpb.ValueInfoProto{planInfo("a", 2, 3, 4), planInfo("b", 3, 4, 5), planInfo("azp", 2, 2)},
+				nodeIn:  []string{"a", "b", "azp"},
+				wantErr: graph.ErrInvalidModel,
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				wire := &onnxpb.ModelProto{
+					IrVersion:   proto.Int64(8),
+					OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(tt.opset)}},
+					Graph: &onnxpb.GraphProto{
+						Name:   proto.String("mmi_" + tt.name),
+						Input:  tt.inputs,
+						Output: []*onnxpb.ValueInfoProto{untypedOutputInfo("y", 6)},
+						Node: []*onnxpb.NodeProto{{
+							Name:   proto.String("mmi"),
+							OpType: proto.String("MatMulInteger"),
+							Input:  tt.nodeIn,
+							Output: []string{"y"},
+						}},
+					},
+				}
+
+				plan, err := Compile(context.Background(), builtGraph(t, wire), registry, Limits{})
+				if tt.wantErr != nil {
+					if !errors.Is(err, tt.wantErr) {
+						t.Fatalf("Compile() err = %v, want %v", err, tt.wantErr)
+					}
+
+					return
+				}
+
+				if err != nil {
+					t.Fatalf("Compile() err = %v", err)
+				}
+
+				out := plan.Values()[plan.Steps()[0].Outputs[0]].Info
+				if out.DataType != Int32 || !out.ShapeKnown || !slices.Equal(out.Dimensions, tt.wantDims) {
+					t.Fatalf("out = (%v, %v, %+v), want (Int32, true, %+v)", out.DataType, out.ShapeKnown, out.Dimensions, tt.wantDims)
+				}
+			})
+		}
+	})
+
+	t.Run("conv_integer", func(t *testing.T) {
+		type testcase struct {
+			name     string
+			opset    int64
+			inputs   []*onnxpb.ValueInfoProto
+			nodeIn   []string
+			attrs    []*onnxpb.AttributeProto
+			wantDims []graph.Dimension
+			wantErr  error
+		}
+
+		tests := []testcase{
+			{
+				name:   "conv2d_same_upper_per_channel_wzp",
+				opset:  11,
+				inputs: []*onnxpb.ValueInfoProto{planInfo("x", 2, 1, 4, 5, 5), planInfo("w", 3, 6, 2, 3, 3), planInfo("xzp", 2), planInfo("wzp", 3, 6)},
+				nodeIn: []string{"x", "w", "xzp", "wzp"},
+				attrs: []*onnxpb.AttributeProto{
+					{Name: proto.String("group"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(2)},
+					{Name: proto.String("strides"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{2, 2}},
+					{Name: proto.String("auto_pad"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("SAME_UPPER")},
+				},
+				wantDims: []graph.Dimension{fixed(1), fixed(6), fixed(3), fixed(3)},
+			},
+			{
+				name:   "conv1d_empty_xzp_slot",
+				opset:  13,
+				inputs: []*onnxpb.ValueInfoProto{planInfo("x", 2, 1, 2, 6), planInfo("w", 2, 3, 2, 3), planInfo("wzp", 2)},
+				nodeIn: []string{"x", "w", "", "wzp"},
+				attrs: []*onnxpb.AttributeProto{
+					{Name: proto.String("pads"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1, 1}},
+				},
+				wantDims: []graph.Dimension{fixed(1), fixed(3), fixed(6)},
+			},
+			{
+				name:    "xzp_nonscalar",
+				opset:   11,
+				inputs:  []*onnxpb.ValueInfoProto{planInfo("x", 2, 1, 2, 4, 4), planInfo("w", 2, 3, 2, 3, 3), planInfo("xzp", 2, 2)},
+				nodeIn:  []string{"x", "w", "xzp"},
+				wantErr: graph.ErrInvalidModel,
+			},
+			{
+				name:    "wzp_channel_mismatch",
+				opset:   11,
+				inputs:  []*onnxpb.ValueInfoProto{planInfo("x", 2, 1, 2, 4, 4), planInfo("w", 3, 3, 2, 3, 3), planInfo("wzp", 3, 5)},
+				nodeIn:  []string{"x", "w", "", "wzp"},
+				wantErr: graph.ErrInvalidModel,
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				wire := &onnxpb.ModelProto{
+					IrVersion:   proto.Int64(8),
+					OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(tt.opset)}},
+					Graph: &onnxpb.GraphProto{
+						Name:   proto.String("ci_" + tt.name),
+						Input:  tt.inputs,
+						Output: []*onnxpb.ValueInfoProto{untypedOutputInfo("y", 6)},
+						Node: []*onnxpb.NodeProto{{
+							Name:      proto.String("ci"),
+							OpType:    proto.String("ConvInteger"),
+							Input:     tt.nodeIn,
+							Output:    []string{"y"},
+							Attribute: tt.attrs,
+						}},
+					},
+				}
+
+				plan, err := Compile(context.Background(), builtGraph(t, wire), registry, Limits{})
+				if tt.wantErr != nil {
+					if !errors.Is(err, tt.wantErr) {
+						t.Fatalf("Compile() err = %v, want %v", err, tt.wantErr)
+					}
+
+					return
+				}
+
+				if err != nil {
+					t.Fatalf("Compile() err = %v", err)
+				}
+
+				out := plan.Values()[plan.Steps()[0].Outputs[0]].Info
+				if out.DataType != Int32 || !out.ShapeKnown || !slices.Equal(out.Dimensions, tt.wantDims) {
+					t.Fatalf("out = (%v, %v, %+v), want (Int32, true, %+v)", out.DataType, out.ShapeKnown, out.Dimensions, tt.wantDims)
+				}
+			})
+		}
+	})
+}
