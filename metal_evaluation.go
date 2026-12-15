@@ -49,12 +49,82 @@ type metalEvaluation struct {
 	scopeLeased        map[*gpu.Tensor]bool
 	views              []*gpu.Tensor
 	foldedConvRan      map[int]bool
+	fusedConvActRan    map[int]bool
+	fusedLNOut         map[int]fusedLNResult
+	fusedSDPAHeld      map[int]*fusedSDPAHeld
 	deferredTransposes map[int]deferredTranspose
 	stepPosition       int
 	stats              SessionGPUStats
 }
 
 func (m *metalEvaluation) tryStep(e *evaluation, step operators.Step) (handled bool, err error) {
+	// Phase B fused channel-first LayerNorm dispatch.
+	if info, ok := m.plan.fusedLNChFirst[step.Index]; ok {
+		if handled, err = m.tryFusedLNChFirstStart(e, step, info); handled || err != nil {
+			return handled, err
+		}
+	}
+
+	if firstIdx, ok := m.plan.fusedLNChFirstSkip[step.Index]; ok {
+		if _, ran := m.fusedLNOut[firstIdx]; ran {
+			return true, nil
+		}
+	}
+
+	if firstIdx, ok := m.plan.fusedLNChFirstFinal[step.Index]; ok {
+		if res, ran := m.fusedLNOut[firstIdx]; ran {
+			delete(m.fusedLNOut, firstIdx)
+			return true, m.publishGPUValue(e, step.Outputs[0], res.tensor, res.root, res.shape)
+		}
+	}
+
+	// Phase B fused ScaledDotProductAttention dispatch.
+	if _, ok := m.plan.fusedSDPATransposeSkip[step.Index]; ok {
+		inIdx := step.Inputs[0]
+		outIdx := step.Outputs[0]
+		inType, inShape := m.valueMeta(e, inIdx)
+		if inType == Float32 && len(inShape) == 4 && validGPUShape(inShape) {
+			var src *gpu.Tensor
+			if src, err = m.ensureDeviceInput(e, inIdx); err != nil {
+				return true, err
+			}
+
+			root := m.roots[inIdx]
+			if root != nil {
+				m.refs[root]++
+			}
+
+			m.values[outIdx] = src
+			m.roots[outIdx] = root
+			m.shapes[outIdx] = slices.Clone(inShape)
+			return true, nil
+		}
+	}
+
+	if info, ok := m.plan.fusedSDPA[step.Index]; ok {
+		if handled, err = m.tryFusedSDPAStart(e, info); handled || err != nil {
+			return handled, err
+		}
+	}
+
+	if mm1Idx, ok := m.plan.fusedSDPASkip[step.Index]; ok {
+		if m.fusedSDPAHeld != nil && m.fusedSDPAHeld[mm1Idx] != nil {
+			if info := m.plan.fusedSDPA[mm1Idx]; info.maskStepIdx == step.Index {
+				if err = m.holdFusedSDPAMask(e, mm1Idx, info); err != nil {
+					return true, err
+				}
+			}
+
+			return true, nil
+		}
+	}
+
+	if mm1Idx, ok := m.plan.fusedSDPAFinal[step.Index]; ok {
+		if m.fusedSDPAHeld != nil && m.fusedSDPAHeld[mm1Idx] != nil {
+			return true, m.finishFusedSDPA(e, step, mm1Idx, m.plan.fusedSDPA[mm1Idx])
+		}
+	}
+
 	switch step.Operator {
 	case "Identity":
 		return m.tryIdentity(e, step)
@@ -130,6 +200,24 @@ func (m *metalEvaluation) tryIdentity(e *evaluation, step operators.Step) (handl
 }
 
 func (m *metalEvaluation) tryActivation(e *evaluation, step operators.Step) (handled bool, err error) {
+	if convStepIdx, fused := m.plan.fusedConvActStep[step.Index]; fused && m.fusedConvActRan[convStepIdx] {
+		inIdx := step.Inputs[0]
+		if m.values[inIdx] != nil {
+			outIdx := step.Outputs[0]
+			shape := m.shapes[inIdx]
+			if err = e.checkValueShape(e.plan.values[outIdx], Float32, shape, ErrInvalidModel); err != nil {
+				return true, operationError("run", err, e.plan.values[outIdx].Name)
+			}
+
+			root := m.roots[inIdx]
+			if root != nil {
+				m.refs[root]++
+			}
+
+			return true, m.publishGPUValue(e, outIdx, m.values[inIdx], root, shape)
+		}
+	}
+
 	var (
 		inIdx   = step.Inputs[0]
 		inType  DataType
@@ -1254,7 +1342,11 @@ func (m *metalEvaluation) tryTranspose(e *evaluation, step operators.Step) (hand
 	}
 
 	rawPerm := step.Permutation
-	if !step.PermutationSet {
+	isSDPARewrite := false
+	if rewritePerm, ok := m.plan.fusedSDPATransposeRewrite[step.Index]; ok {
+		rawPerm = rewritePerm
+		isSDPARewrite = true
+	} else if !step.PermutationSet {
 		rawPerm = operators.ReversePermutation(len(inShape))
 	}
 
@@ -1295,6 +1387,15 @@ func (m *metalEvaluation) tryTranspose(e *evaluation, step operators.Step) (hand
 
 	if err = m.scope.Transpose(input, dst, perm); err != nil {
 		return true, fmt.Errorf("encode Metal Transpose: %w", err)
+	}
+
+	if isSDPARewrite {
+		outIdx := step.Outputs[0]
+		m.values[outIdx] = dst
+		m.roots[outIdx] = dstRoot
+		m.shapes[outIdx] = outShape
+		m.stats.DeviceOps++
+		return true, nil
 	}
 
 	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
@@ -1718,6 +1819,11 @@ func (m *metalEvaluation) tryConv(e *evaluation, step operators.Step) (handled b
 		Groups:    convCfg.Groups,
 	}
 
+	fusedAct, hasFusedAct := m.plan.fusedConvAct[step.Index]
+	if hasFusedAct {
+		gpuCfg.Activation = fusedAct.activation
+	}
+
 	if _, err = gpu.Conv2DShape(xShape, wShape, gpuCfg); err != nil {
 		return false, nil
 	}
@@ -1793,6 +1899,14 @@ func (m *metalEvaluation) tryConv(e *evaluation, step operators.Step) (handled b
 		}
 
 		m.foldedConvRan[step.Index] = true
+	}
+
+	if hasFusedAct {
+		if m.fusedConvActRan == nil {
+			m.fusedConvActRan = make(map[int]bool, len(m.plan.fusedConvAct))
+		}
+
+		m.fusedConvActRan[step.Index] = true
 	}
 
 	return true, nil
@@ -3647,6 +3761,16 @@ func (m *metalEvaluation) close() (err error) {
 	}
 
 	m.views = nil
+	for idx, res := range m.fusedLNOut {
+		m.releaseBuffer(res.root)
+		delete(m.fusedLNOut, idx)
+	}
+
+	for idx, held := range m.fusedSDPAHeld {
+		m.releaseFusedSDPAHeld(held)
+		delete(m.fusedSDPAHeld, idx)
+	}
+
 	for buf := range m.refs {
 		delete(m.refs, buf)
 		m.cache.release(buf)

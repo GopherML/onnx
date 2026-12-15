@@ -231,12 +231,9 @@ func TestProductionMiniLMEncoderMetal(t *testing.T) {
 			}
 
 			// After ONNX-08 constant folding (3 nodes), partial Shape-15 folding
-			// (seq_shape + pos_slice -> 2 nodes), and ONNX-09 Transpose+MatMul fusion
-			// (1 node), the 51-node graph compiles to 45 runtime ops:
-			// 40 DeviceOps (tok_gather on Metal + Expand, Split, both ReduceMean ops)
-			// and 5 HostFallbackOps (pure-integer/cast/metadata ops), executing in
-			// a single Metal ScopeSubmit.
-			if stats.DeviceOps != 40 || stats.HostFallbackOps != 5 || stats.ScopeSubmits != 1 || stats.ActivationBuffers == 0 {
+			// With Phase B fused SDPA (collapsing 4 attention ops into 1), the 51-node
+			// graph compiles to 36 DeviceOps and 5 HostFallbackOps in 1 ScopeSubmit.
+			if stats.DeviceOps != 36 || stats.HostFallbackOps != 5 || stats.ScopeSubmits != 1 || stats.ActivationBuffers == 0 {
 				t.Fatalf("unexpected MiniLMEncoder Metal stats (%s): %+v", prec.name, stats)
 			}
 		})
