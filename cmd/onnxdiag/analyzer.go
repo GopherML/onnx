@@ -673,6 +673,8 @@ func isSupportedDType(dt int32) (supported bool) {
 		dt == int32(onnxpb.TensorProto_FLOAT16) ||
 		dt == int32(onnxpb.TensorProto_INT64) ||
 		dt == int32(onnxpb.TensorProto_INT32) ||
+		dt == int32(onnxpb.TensorProto_INT8) ||
+		dt == int32(onnxpb.TensorProto_UINT8) ||
 		dt == int32(onnxpb.TensorProto_BOOL)
 }
 
@@ -835,6 +837,21 @@ func inferNodeOutputDTypes(node *onnxpb.NodeProto, inTypes []int32) (outTypes []
 		}
 
 		outTypes[0] = dtype
+	case "QuantizeLinear":
+		if len(inTypes) >= 3 && inTypes[2] != 0 {
+			outTypes[0] = inTypes[2]
+		} else {
+			outTypes[0] = int32(onnxpb.TensorProto_UINT8)
+			for _, attr := range node.Attribute {
+				if attr.GetName() == "output_dtype" && attr.GetI() == int64(onnxpb.TensorProto_INT8) {
+					outTypes[0] = int32(onnxpb.TensorProto_INT8)
+				}
+			}
+		}
+	case "DequantizeLinear":
+		if len(inTypes) >= 2 && inTypes[1] != 0 {
+			outTypes[0] = inTypes[1]
+		}
 	default:
 		if len(inTypes) > 0 && inTypes[0] != 0 {
 			for i := range outTypes {
@@ -968,6 +985,25 @@ func checkSpecialAttrValue(opType string, attr *onnxpb.AttributeProto) (reason s
 				return fmt.Sprintf("Resize exclude_outside=%d unsupported (require 0)", attr.GetI())
 			}
 		}
+	case "QuantizeLinear":
+		switch name {
+		case "saturate":
+			if attr.GetI() != 1 {
+				return fmt.Sprintf("QuantizeLinear saturate=%d unsupported (require 1)", attr.GetI())
+			}
+		case "block_size":
+			if attr.GetI() != 0 {
+				return fmt.Sprintf("QuantizeLinear block_size=%d unsupported (require 0)", attr.GetI())
+			}
+		case "output_dtype":
+			if v := attr.GetI(); v != 0 && v != int64(onnxpb.TensorProto_UINT8) && v != int64(onnxpb.TensorProto_INT8) {
+				return fmt.Sprintf("QuantizeLinear output_dtype=%d unsupported", v)
+			}
+		}
+	case "DequantizeLinear":
+		if name == "block_size" && attr.GetI() != 0 {
+			return fmt.Sprintf("DequantizeLinear block_size=%d unsupported (require 0)", attr.GetI())
+		}
 	}
 
 	return ""
@@ -1039,6 +1075,10 @@ func acceptsOperatorOutputDType(op string, allowed []string, dt int32) (accepted
 		return dt == int32(onnxpb.TensorProto_BOOL)
 	case "Shape", "Size":
 		return dt == int32(onnxpb.TensorProto_INT64)
+	case "QuantizeLinear":
+		return dt == int32(onnxpb.TensorProto_UINT8) || dt == int32(onnxpb.TensorProto_INT8)
+	case "DequantizeLinear":
+		return dt == int32(onnxpb.TensorProto_FLOAT) || dt == int32(onnxpb.TensorProto_FLOAT16)
 	}
 
 	return acceptsOperatorDTypeList(allowed, dt)
@@ -1086,6 +1126,28 @@ func acceptsOperatorInputDType(op string, schemaVersion int64, slot int, allowed
 
 	if op == "Where" && slot == 0 {
 		return dt == int32(onnxpb.TensorProto_BOOL)
+	}
+
+	if op == "QuantizeLinear" {
+		switch slot {
+		case 0:
+			return dt == int32(onnxpb.TensorProto_FLOAT) || dt == int32(onnxpb.TensorProto_FLOAT16) || dt == int32(onnxpb.TensorProto_INT32)
+		case 1:
+			return dt == int32(onnxpb.TensorProto_FLOAT) || dt == int32(onnxpb.TensorProto_FLOAT16)
+		case 2:
+			return dt == int32(onnxpb.TensorProto_UINT8) || dt == int32(onnxpb.TensorProto_INT8)
+		}
+	}
+
+	if op == "DequantizeLinear" {
+		switch slot {
+		case 0:
+			return dt == int32(onnxpb.TensorProto_UINT8) || dt == int32(onnxpb.TensorProto_INT8) || dt == int32(onnxpb.TensorProto_INT32)
+		case 1:
+			return dt == int32(onnxpb.TensorProto_FLOAT) || dt == int32(onnxpb.TensorProto_FLOAT16)
+		case 2:
+			return dt == int32(onnxpb.TensorProto_UINT8) || dt == int32(onnxpb.TensorProto_INT8) || dt == int32(onnxpb.TensorProto_INT32)
+		}
 	}
 
 	return acceptsOperatorDTypeList(allowed, dt)

@@ -7791,3 +7791,121 @@ func TestMetalPhaseBFusionsConvActChannelFirstLNAndSDPA(t *testing.T) {
 		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-5)
 	})
 }
+
+func TestMetalQDQConstantFoldingAndParity(t *testing.T) {
+	requireMetal(t)
+
+	convW := make([]int32, 3*2*3*3)
+	for i := range convW {
+		convW[i] = int32(((i * 17) % 41) - 20)
+	}
+
+	mmW := make([]int32, 12*4)
+	for i := range mmW {
+		mmW[i] = int32(((i * 13) % 31) - 15)
+	}
+
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(13)}},
+		Graph: &onnxpb.GraphProto{
+			Name: proto.String("qdq_conv_relu_matmul"),
+			Input: []*onnxpb.ValueInfoProto{
+				makeFixedFloatValueInfo("x", []int64{1, 2, 4, 4}),
+			},
+			Output: []*onnxpb.ValueInfoProto{
+				makeFixedFloatValueInfo("y", []int64{1, 4}),
+			},
+			Initializer: []*onnxpb.TensorProto{
+				makeFloatInitializer("act_scale", nil, []float32{0.05}),
+				{Name: proto.String("act_zp"), DataType: proto.Int32(int32(onnxpb.TensorProto_UINT8)), RawData: []byte{128}},
+				{Name: proto.String("conv_w_q"), DataType: proto.Int32(int32(onnxpb.TensorProto_INT8)), Dims: []int64{3, 2, 3, 3}, Int32Data: convW},
+				makeFloatInitializer("conv_w_scale", []int64{3}, []float32{0.05, 0.08, 0.06}),
+				{Name: proto.String("conv_w_zp"), DataType: proto.Int32(int32(onnxpb.TensorProto_INT8)), Dims: []int64{3}, Int32Data: []int32{0, 1, -2}},
+				makeFloatInitializer("conv_b", []int64{3}, []float32{0.1, -0.2, 0.05}),
+				{Name: proto.String("reshape_shape"), DataType: proto.Int32(int32(onnxpb.TensorProto_INT64)), Dims: []int64{2}, Int64Data: []int64{1, 12}},
+				{Name: proto.String("mm_w_q"), DataType: proto.Int32(int32(onnxpb.TensorProto_INT8)), Dims: []int64{12, 4}, Int32Data: mmW},
+				makeFloatInitializer("mm_w_scale", nil, []float32{0.04}),
+				{Name: proto.String("mm_w_zp"), DataType: proto.Int32(int32(onnxpb.TensorProto_INT8)), Int32Data: []int32{0}},
+			},
+			Node: []*onnxpb.NodeProto{
+				{Name: proto.String("q_act"), OpType: proto.String("QuantizeLinear"), Input: []string{"x", "act_scale", "act_zp"}, Output: []string{"x_q"}},
+				{Name: proto.String("dq_act"), OpType: proto.String("DequantizeLinear"), Input: []string{"x_q", "act_scale", "act_zp"}, Output: []string{"x_dq"}},
+				{
+					Name:   proto.String("dq_conv_w"),
+					OpType: proto.String("DequantizeLinear"),
+					Input:  []string{"conv_w_q", "conv_w_scale", "conv_w_zp"},
+					Output: []string{"conv_w_f32"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(0)},
+					},
+				},
+				{Name: proto.String("conv"), OpType: proto.String("Conv"), Input: []string{"x_dq", "conv_w_f32", "conv_b"}, Output: []string{"conv_out"}},
+				{Name: proto.String("relu"), OpType: proto.String("Relu"), Input: []string{"conv_out"}, Output: []string{"relu_out"}},
+				{Name: proto.String("reshape"), OpType: proto.String("Reshape"), Input: []string{"relu_out", "reshape_shape"}, Output: []string{"flat"}},
+				{Name: proto.String("dq_mm_w"), OpType: proto.String("DequantizeLinear"), Input: []string{"mm_w_q", "mm_w_scale", "mm_w_zp"}, Output: []string{"mm_w_f32"}},
+				{Name: proto.String("matmul"), OpType: proto.String("MatMul"), Input: []string{"flat", "mm_w_f32"}, Output: []string{"y"}},
+			},
+		},
+	}
+
+	data := modelBytes(t, wire)
+	cpuModel := loadedModel(t, data, Options{})
+	countQDQ := func(m *Model) (qCount, dqCount int) {
+		for _, step := range m.plan.steps {
+			switch step.Operator {
+			case "QuantizeLinear":
+				qCount++
+			case "DequantizeLinear":
+				dqCount++
+			}
+		}
+
+		return qCount, dqCount
+	}
+
+	if q, dq := countQDQ(cpuModel); q != 1 || dq != 1 {
+		t.Fatalf("expected weight DequantizeLinear nodes folded (want 1 Q, 1 DQ), got %d Q, %d DQ", q, dq)
+	}
+
+	inputs := map[string]*Tensor{
+		"x": floatTensor(t, []int64{1, 2, 4, 4}, deterministicFloats(2*4*4, 2025)),
+	}
+	cpuOut, err := modelSession(t, cpuModel).Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		prec WeightPrecision
+		tol  float64
+	}{
+		{"FP32", WeightFloat32, 1e-4},
+		{"FP16", WeightFloat16, 1e-2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gpuModel := loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: tc.prec}})
+			if q, dq := countQDQ(gpuModel); q != 1 || dq != 1 {
+				t.Fatalf("Metal model expected weight DequantizeLinear folded (want 1 Q, 1 DQ), got %d Q, %d DQ", q, dq)
+			}
+
+			gpuSess := modelSession(t, gpuModel)
+			gpuOut, runErr := gpuSess.Run(context.Background(), inputs, RunOptions{})
+			if runErr != nil {
+				t.Fatal(runErr)
+			}
+
+			stats, statsErr := gpuSess.GPUStats()
+			if statsErr != nil {
+				t.Fatal(statsErr)
+			}
+
+			if stats.HostFallbackOps != 2 || stats.DeviceOps < 2 || stats.ScopeSubmits != 1 {
+				t.Fatalf("unexpected Metal QDQ stats (want 2 fallback Q/DQ, >=2 device ops, 1 submit): %+v", stats)
+			}
+
+			compareOutputsAgainstCPU(t, cpuOut, gpuOut, tc.tol, tc.tol)
+		})
+	}
+}

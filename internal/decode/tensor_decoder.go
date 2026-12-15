@@ -87,6 +87,8 @@ type DecodedTensor struct {
 	Bools    []bool
 	Int32s   []int32
 	Float16s []uint16
+	Int8s    []int8
+	Uint8s   []uint8
 }
 
 // Decode validates a dense float32 or int64 tensor before allocating storage.
@@ -112,15 +114,15 @@ func (d *TensorDecoder) DecodeValue(ctx context.Context, value *onnxpb.TensorPro
 		return nil, nil, nil, err
 	}
 
-	if decoded.DataType == Int32 || decoded.DataType == Float16 {
+	if decoded.DataType == Int32 || decoded.DataType == Float16 || decoded.DataType == Int8 || decoded.DataType == Uint8 {
 		return nil, nil, nil, fmt.Errorf("decode tensor %q: %w: tensor data type %d", value.GetName(), ErrUnsupported, value.GetDataType())
 	}
 
 	return decoded.Numeric, decoded.Shape, decoded.Bools, nil
 }
 
-// DecodeTensor validates a dense tensor (float32, int64, bool, int32, or float16)
-// before allocating storage.
+// DecodeTensor validates a dense tensor (float32, int64, bool, int32, float16,
+// int8, or uint8) before allocating storage.
 func (d *TensorDecoder) DecodeTensor(ctx context.Context, value *onnxpb.TensorProto) (decoded DecodedTensor, err error) {
 	if d == nil || d.tensors == nil || ctx == nil || value == nil || !d.tensors[value] {
 		return decoded, fmt.Errorf("%w: unregistered tensor or invalid decoder/context", ErrInvalidArgument)
@@ -194,6 +196,14 @@ func (d *TensorDecoder) DecodeTensor(ctx context.Context, value *onnxpb.TensorPr
 		if decoded.Shape, decoded.Float16s, err = convertFloat16Tensor(ctx, conversion, elements); err != nil {
 			return decoded, fmt.Errorf("decode tensor %q location %q: %w", value.GetName(), external.location, err)
 		}
+	case Int8:
+		if decoded.Shape, decoded.Int8s, err = convertInt8Tensor(ctx, conversion, elements); err != nil {
+			return decoded, fmt.Errorf("decode tensor %q location %q: %w", value.GetName(), external.location, err)
+		}
+	case Uint8:
+		if decoded.Shape, decoded.Uint8s, err = convertUint8Tensor(ctx, conversion, elements); err != nil {
+			return decoded, fmt.Errorf("decode tensor %q location %q: %w", value.GetName(), external.location, err)
+		}
 	default:
 		if decoded.Numeric, err = convertTensor(ctx, conversion, dataType, elements); err != nil {
 			return decoded, fmt.Errorf("decode tensor %q location %q: %w", value.GetName(), external.location, err)
@@ -258,6 +268,10 @@ func (d *TensorDecoder) validate(value *onnxpb.TensorProto) (dataType tensor.Dat
 		dataType = Int32
 	case int32(onnxpb.TensorProto_FLOAT16):
 		dataType = Float16
+	case int32(onnxpb.TensorProto_INT8):
+		dataType = Int8
+	case int32(onnxpb.TensorProto_UINT8):
+		dataType = Uint8
 	default:
 		return dataType, 0, 0, fmt.Errorf("%w: tensor data type %d", ErrUnsupported, value.GetDataType())
 	}
@@ -318,7 +332,7 @@ func validateEncoding(value *onnxpb.TensorProto, dataType tensor.DataType, eleme
 		}
 
 		count = int64(len(value.Int64Data))
-	case Bool, Int32, Float16:
+	case Bool, Int32, Float16, Int8, Uint8:
 		if len(value.FloatData) != 0 || len(value.Int64Data) != 0 {
 			return fmt.Errorf("%w: incompatible typed payload for data type %d", ErrInvalidTensor, value.GetDataType())
 		}
@@ -442,6 +456,80 @@ func convertFloat16Tensor(ctx context.Context, value *onnxpb.TensorProto, elemen
 	}
 
 	return shape, bits, nil
+}
+
+func convertInt8Tensor(ctx context.Context, value *onnxpb.TensorProto, elements int64) (shape []int64, values []int8, err error) {
+	shape = make([]int64, len(value.Dims))
+	copy(shape, value.Dims)
+	values = make([]int8, int(elements))
+	if value.RawData != nil {
+		for index, raw := range value.RawData {
+			if index%1024 == 0 {
+				if err = ctx.Err(); err != nil {
+					return nil, nil, err
+				}
+			}
+
+			values[index] = int8(raw)
+		}
+	} else {
+		for index, raw := range value.Int32Data {
+			if index%1024 == 0 {
+				if err = ctx.Err(); err != nil {
+					return nil, nil, err
+				}
+			}
+
+			if raw < math.MinInt8 || raw > math.MaxInt8 {
+				return nil, nil, fmt.Errorf("%w: int8 value %d out of range [-128, 127]", ErrInvalidTensor, raw)
+			}
+
+			values[index] = int8(raw)
+		}
+	}
+
+	if err = ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	return shape, values, nil
+}
+
+func convertUint8Tensor(ctx context.Context, value *onnxpb.TensorProto, elements int64) (shape []int64, values []uint8, err error) {
+	shape = make([]int64, len(value.Dims))
+	copy(shape, value.Dims)
+	values = make([]uint8, int(elements))
+	if value.RawData != nil {
+		for index, raw := range value.RawData {
+			if index%1024 == 0 {
+				if err = ctx.Err(); err != nil {
+					return nil, nil, err
+				}
+			}
+
+			values[index] = raw
+		}
+	} else {
+		for index, raw := range value.Int32Data {
+			if index%1024 == 0 {
+				if err = ctx.Err(); err != nil {
+					return nil, nil, err
+				}
+			}
+
+			if raw < 0 || raw > math.MaxUint8 {
+				return nil, nil, fmt.Errorf("%w: uint8 value %d out of range [0, 255]", ErrInvalidTensor, raw)
+			}
+
+			values[index] = uint8(raw)
+		}
+	}
+
+	if err = ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	return shape, values, nil
 }
 
 func convertTensor(ctx context.Context, value *onnxpb.TensorProto, dataType tensor.DataType, elements int64) (out *tensor.Tensor, err error) {

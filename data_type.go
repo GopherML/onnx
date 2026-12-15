@@ -18,4 +18,8 @@ const (
 	Int32 DataType = 4
 	// Float16 stores IEEE 754 binary16 bit patterns as uint16 values.
 	Float16 DataType = 5
+	// Int8 stores signed 8-bit integers without conversion.
+	Int8 DataType = 6
+	// Uint8 stores unsigned 8-bit integers without conversion.
+	Uint8 DataType = 7
 )

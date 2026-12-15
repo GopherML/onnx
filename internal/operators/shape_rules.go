@@ -676,3 +676,33 @@ func ResolveResizeGeometry(
 
 	return geo, nil
 }
+
+// ResolveQDQAxis validates QuantizeLinear / DequantizeLinear scale shape against
+// xShape and returns whether per-axis mode is active along with the normalized axis.
+func ResolveQDQAxis(xShape, scaleShape []int64, step Step) (perAxis bool, axis int, err error) {
+	if len(scaleShape) > 1 {
+		return false, 0, fmt.Errorf("%w: %s scale must be scalar or rank 1", graph.ErrInvalidModel, step.Operator)
+	}
+
+	if len(scaleShape) == 0 || scaleShape[0] == 1 {
+		return false, 0, nil
+	}
+
+	if step.SchemaVersion < 13 {
+		return false, 0, fmt.Errorf("%w: %s-%d supports scalar scale only", graph.ErrInvalidModel, step.Operator, step.SchemaVersion)
+	}
+
+	if len(xShape) == 0 {
+		return false, 0, fmt.Errorf("%w: %s per-axis requires input rank >= 1", graph.ErrInvalidModel, step.Operator)
+	}
+
+	if axis, err = tensor.NormalizeAxis(step.Axis, len(xShape)); err != nil {
+		return false, 0, fmt.Errorf("%w: %s axis: %w", graph.ErrInvalidModel, step.Operator, err)
+	}
+
+	if scaleShape[0] != xShape[axis] {
+		return false, 0, fmt.Errorf("%w: %s scale length %d differs from axis %d dimension %d", graph.ErrInvalidModel, step.Operator, scaleShape[0], axis, xShape[axis])
+	}
+
+	return true, axis, nil
+}

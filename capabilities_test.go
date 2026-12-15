@@ -17,7 +17,7 @@ import (
 
 func TestCapabilitiesCanonicalManifest(t *testing.T) {
 	records := Capabilities()
-	if len(records) != 146 {
+	if len(records) != 154 {
 		t.Fatalf("capability count = %d", len(records))
 	}
 
@@ -52,7 +52,7 @@ func TestCapabilitiesCanonicalManifest(t *testing.T) {
 		}
 	}
 
-	if implemented != 146 {
+	if implemented != 154 {
 		t.Fatalf("implemented count = %d", implemented)
 	}
 
@@ -130,7 +130,7 @@ func TestCapabilitiesCanonicalManifest(t *testing.T) {
 		}
 	}
 
-	if manifest.Weights.Status != "implemented" || manifest.Weights.Task != "RT-14" || !slices.Equal(manifest.Weights.Storage, []string{"inline", "external"}) || !slices.Equal(manifest.Weights.DataTypes, []string{"float32", "int64", "bool", "int32", "float16"}) || len(manifest.Weights.Restrictions) == 0 || !slices.Contains(manifest.Unsupported, "external_checksum_metadata") || slices.Contains(manifest.Unsupported, "external_data_until_RT-14") || slices.Contains(manifest.Unsupported, "dynamic_nonleading_input_dimensions") {
+	if manifest.Weights.Status != "implemented" || manifest.Weights.Task != "RT-14" || !slices.Equal(manifest.Weights.Storage, []string{"inline", "external"}) || !slices.Equal(manifest.Weights.DataTypes, []string{"float32", "int64", "bool", "int32", "float16", "int8", "uint8"}) || len(manifest.Weights.Restrictions) == 0 || !slices.Contains(manifest.Unsupported, "external_checksum_metadata") || slices.Contains(manifest.Unsupported, "external_data_until_RT-14") || slices.Contains(manifest.Unsupported, "dynamic_nonleading_input_dimensions") {
 		t.Fatal("external weight or dynamic-dim manifest status differs")
 	}
 }

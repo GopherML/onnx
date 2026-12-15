@@ -855,3 +855,140 @@ func parseResizeAttributes(node graph.Node, step *Step) (err error) {
 
 	return nil
 }
+
+func inferQDQ(node graph.Node, step *Step, inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
+	if err = parseQDQAttributes(node, step); err != nil {
+		return info, err
+	}
+
+	scaleInfo := inputs[1]
+	if scaleInfo.DataType != tensor.Invalid && scaleInfo.DataType != tensor.Float32 && scaleInfo.DataType != Float16 {
+		return info, fmt.Errorf("%w: %s scale must be float32 or float16", graph.ErrUnsupported, node.Operator)
+	}
+
+	if scaleInfo.ShapeKnown && len(scaleInfo.Dimensions) > 1 {
+		return info, fmt.Errorf("%w: %s scale must be scalar or rank 1", graph.ErrInvalidModel, node.Operator)
+	}
+
+	hasZP := len(inputs) > 2 && step.Inputs[2] >= 0
+	if hasZP {
+		zpInfo := inputs[2]
+		if zpInfo.ShapeKnown && len(zpInfo.Dimensions) > 1 {
+			return info, fmt.Errorf("%w: %s zero_point must be scalar or rank 1", graph.ErrInvalidModel, node.Operator)
+		}
+
+		if scaleInfo.ShapeKnown && zpInfo.ShapeKnown {
+			if len(scaleInfo.Dimensions) != len(zpInfo.Dimensions) {
+				return info, fmt.Errorf("%w: %s scale and zero_point ranks differ", graph.ErrInvalidModel, node.Operator)
+			}
+
+			if len(scaleInfo.Dimensions) == 1 && scaleInfo.Dimensions[0].Kind == graph.FixedDimension && zpInfo.Dimensions[0].Kind == graph.FixedDimension &&
+				scaleInfo.Dimensions[0].Value != zpInfo.Dimensions[0].Value {
+				return info, fmt.Errorf("%w: %s scale and zero_point shapes differ", graph.ErrInvalidModel, node.Operator)
+			}
+		}
+	}
+
+	if node.Operator == "QuantizeLinear" {
+		if inputs[0].DataType != tensor.Invalid && inputs[0].DataType != tensor.Float32 && inputs[0].DataType != Float16 && inputs[0].DataType != Int32 {
+			return info, fmt.Errorf("%w: QuantizeLinear x dtype %v unsupported", graph.ErrUnsupported, inputs[0].DataType)
+		}
+
+		if hasZP {
+			zpType := inputs[2].DataType
+			if zpType != tensor.Invalid {
+				if zpType != Uint8 && zpType != Int8 {
+					return info, fmt.Errorf("%w: QuantizeLinear y_zero_point dtype %v unsupported", graph.ErrUnsupported, zpType)
+				}
+
+				if (step.QDQOutputDType == 2 && zpType != Uint8) || (step.QDQOutputDType == 3 && zpType != Int8) {
+					return info, fmt.Errorf("%w: QuantizeLinear output_dtype %d contradicts y_zero_point dtype %v", graph.ErrInvalidModel, step.QDQOutputDType, zpType)
+				}
+
+				info.DataType = zpType
+			} else if step.QDQOutputDType == 2 {
+				info.DataType = Uint8
+			} else if step.QDQOutputDType == 3 {
+				info.DataType = Int8
+			}
+		} else if step.QDQOutputDType == 3 {
+			info.DataType = Int8
+		} else {
+			info.DataType = Uint8
+		}
+	} else {
+		if inputs[0].DataType != tensor.Invalid && inputs[0].DataType != Uint8 && inputs[0].DataType != Int8 && inputs[0].DataType != Int32 {
+			return info, fmt.Errorf("%w: DequantizeLinear x dtype %v unsupported", graph.ErrUnsupported, inputs[0].DataType)
+		}
+
+		if hasZP && inputs[2].DataType != tensor.Invalid && inputs[0].DataType != tensor.Invalid && inputs[2].DataType != inputs[0].DataType {
+			return info, fmt.Errorf("%w: DequantizeLinear x and x_zero_point types differ (%v vs %v)", graph.ErrInvalidModel, inputs[0].DataType, inputs[2].DataType)
+		}
+
+		info.DataType = scaleInfo.DataType
+	}
+
+	if scaleInfo.ShapeKnown && len(scaleInfo.Dimensions) == 1 && scaleInfo.Dimensions[0].Kind == graph.FixedDimension && scaleInfo.Dimensions[0].Value != 1 {
+		if step.SchemaVersion < 13 {
+			return info, fmt.Errorf("%w: %s-%d supports scalar scale only", graph.ErrInvalidModel, node.Operator, step.SchemaVersion)
+		}
+
+		if inputs[0].ShapeKnown {
+			rank := len(inputs[0].Dimensions)
+			if rank == 0 {
+				return info, fmt.Errorf("%w: %s per-axis requires input rank >= 1", graph.ErrInvalidModel, node.Operator)
+			}
+
+			var axis int
+			if axis, err = tensor.NormalizeAxis(step.Axis, rank); err != nil {
+				return info, fmt.Errorf("%w: %s axis: %w", graph.ErrInvalidModel, node.Operator, err)
+			}
+
+			xDim := inputs[0].Dimensions[axis]
+			if xDim.Kind == graph.FixedDimension && xDim.Value != scaleInfo.Dimensions[0].Value {
+				return info, fmt.Errorf("%w: %s scale length %d differs from axis %d dimension %d", graph.ErrInvalidModel, node.Operator, scaleInfo.Dimensions[0].Value, axis, xDim.Value)
+			}
+		}
+	}
+
+	info.ShapeKnown, info.Dimensions = inputs[0].ShapeKnown, slices.Clone(inputs[0].Dimensions)
+	return info, nil
+}
+
+func parseQDQAttributes(node graph.Node, step *Step) (err error) {
+	step.Axis = 1
+	step.QDQOutputDType = 0
+	for _, attribute := range node.Attributes {
+		switch attribute.Name {
+		case "axis":
+			step.Axis = attribute.Int
+		case "saturate":
+			if attribute.Int == 0 {
+				return fmt.Errorf("%w: QuantizeLinear saturate=0 unsupported", graph.ErrUnsupported)
+			}
+
+			if attribute.Int != 1 {
+				return fmt.Errorf("%w: QuantizeLinear saturate must be 0 or 1", graph.ErrInvalidModel)
+			}
+		case "block_size":
+			if attribute.Int < 0 {
+				return fmt.Errorf("%w: %s block_size must be nonnegative", graph.ErrInvalidModel, node.Operator)
+			}
+
+			if attribute.Int > 0 {
+				return fmt.Errorf("%w: %s block_size=%d unsupported", graph.ErrUnsupported, node.Operator, attribute.Int)
+			}
+		case "output_dtype":
+			step.QDQOutputDType = attribute.Int
+			if attribute.Int < 0 {
+				return fmt.Errorf("%w: QuantizeLinear output_dtype %d invalid", graph.ErrInvalidModel, attribute.Int)
+			}
+
+			if attribute.Int != 0 && attribute.Int != 2 && attribute.Int != 3 {
+				return fmt.Errorf("%w: QuantizeLinear output_dtype %d unsupported", graph.ErrUnsupported, attribute.Int)
+			}
+		}
+	}
+
+	return nil
+}

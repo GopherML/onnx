@@ -713,6 +713,10 @@ func (p *shapePlanner) cast(node graph.Node) (info graph.ValueInfo, err error) {
 	switch to {
 	case 1:
 		p.step.CastTo = tensor.Float32
+	case 2:
+		p.step.CastTo = Uint8
+	case 3:
+		p.step.CastTo = Int8
 	case 6:
 		p.step.CastTo = Int32
 	case 7:

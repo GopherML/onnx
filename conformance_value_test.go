@@ -56,6 +56,14 @@ func (v conformanceValue) read() (out NamedTensor, err error) {
 		if value.float16s, err = newScalarTensor(Float16, decoded.Shape, decoded.Float16s); err != nil {
 			return out, fmt.Errorf("decode float16 value %q: %w", v.Name, err)
 		}
+	case Int8:
+		if value.int8s, err = newScalarTensor(Int8, decoded.Shape, decoded.Int8s); err != nil {
+			return out, fmt.Errorf("decode int8 value %q: %w", v.Name, err)
+		}
+	case Uint8:
+		if value.uint8s, err = newScalarTensor(Uint8, decoded.Shape, decoded.Uint8s); err != nil {
+			return out, fmt.Errorf("decode uint8 value %q: %w", v.Name, err)
+		}
 	}
 
 	return NamedTensor{Name: v.Name, Tensor: &value}, nil

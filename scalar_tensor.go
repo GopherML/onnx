@@ -5,7 +5,7 @@ import (
 	"slices"
 )
 
-func newScalarTensor[T int32 | uint16](dataType DataType, shape []int64, values []T) (out *scalarTensor[T], err error) {
+func newScalarTensor[T int32 | uint16 | int8 | uint8](dataType DataType, shape []int64, values []T) (out *scalarTensor[T], err error) {
 	var elements int64
 	if elements, _, err = validateShape(shape, dataType); err != nil {
 		return nil, err
@@ -25,7 +25,7 @@ func newScalarTensor[T int32 | uint16](dataType DataType, shape []int64, values 
 	return &s, nil
 }
 
-func newZeroScalarTensor[T int32 | uint16](dataType DataType, shape []int64) (out *scalarTensor[T], err error) {
+func newZeroScalarTensor[T int32 | uint16 | int8 | uint8](dataType DataType, shape []int64) (out *scalarTensor[T], err error) {
 	var elements int64
 	if elements, _, err = validateShape(shape, dataType); err != nil {
 		return nil, err
@@ -42,7 +42,7 @@ func newZeroScalarTensor[T int32 | uint16](dataType DataType, shape []int64) (ou
 
 // newOwnedScalarTensor wraps caller-allocated shape and values without copying.
 // The caller must have validated shape and length and must not mutate either slice.
-func newOwnedScalarTensor[T int32 | uint16](dataType DataType, shape []int64, values []T) (out *scalarTensor[T]) {
+func newOwnedScalarTensor[T int32 | uint16 | int8 | uint8](dataType DataType, shape []int64, values []T) (out *scalarTensor[T]) {
 	var s scalarTensor[T]
 	s.dataType = dataType
 	s.shape = make([]int64, len(shape))
@@ -52,8 +52,8 @@ func newOwnedScalarTensor[T int32 | uint16](dataType DataType, shape []int64, va
 	return &s
 }
 
-// scalarTensor owns contiguous row-major scalar storage for extended dtypes (Int32, Float16).
-type scalarTensor[T int32 | uint16] struct {
+// scalarTensor owns contiguous row-major scalar storage for extended dtypes (Int32, Float16, Int8, Uint8).
+type scalarTensor[T int32 | uint16 | int8 | uint8] struct {
 	dataType DataType
 	shape    []int64
 	values   []T
@@ -92,11 +92,14 @@ func (s *scalarTensor[T]) len() (elements int64) {
 }
 
 func (s *scalarTensor[T]) byteSize() (bytes int64) {
-	if s.dataType == Int32 {
+	switch s.dataType {
+	case Int32:
 		return int64(len(s.values)) * 4
+	case Float16:
+		return int64(len(s.values)) * 2
+	default:
+		return int64(len(s.values))
 	}
-
-	return int64(len(s.values)) * 2
 }
 
 func (s *scalarTensor[T]) valuesCopy() (values []T) {

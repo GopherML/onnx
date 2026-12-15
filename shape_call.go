@@ -16,7 +16,7 @@ func newShapeCall(step operators.Step, inputs []*tensor.Tensor, limits Limits) (
 }
 
 func isSupportedShapeDataType(dt DataType) (supported bool) {
-	return dt == Float32 || dt == Int64 || dt == Bool || dt == Int32 || dt == Float16
+	return dt == Float32 || dt == Int64 || dt == Bool || dt == Int32 || dt == Float16 || dt == Int8 || dt == Uint8
 }
 
 func newShapeCallWithExt(step operators.Step, inputs []*tensor.Tensor, extInputs []extValue, limits Limits) (out *shapeCall, err error) {
@@ -707,6 +707,38 @@ func (c *shapeCall) runValue(ctx context.Context, destination *tensor.Tensor) (o
 			}
 
 			extOut.float16s = newOwnedScalarTensor(Float16, c.shape, outVals)
+		case Int8:
+			inSlices := make([][]int8, len(c.extInputs))
+			inShapes := make([][]int64, len(c.extInputs))
+			for idx, ext := range c.extInputs {
+				if ext.int8s != nil {
+					inSlices[idx] = ext.int8s.values
+					inShapes[idx] = ext.int8s.shape
+				}
+			}
+
+			var outVals []int8
+			if outVals, err = runExtShapeSlice(ctx, c.step.Operator, inSlices, inShapes, c.inputs, c.shape, c.permutation, c.step.Axis); err != nil {
+				return nil, extOut, err
+			}
+
+			extOut.int8s = newOwnedScalarTensor(Int8, c.shape, outVals)
+		case Uint8:
+			inSlices := make([][]uint8, len(c.extInputs))
+			inShapes := make([][]int64, len(c.extInputs))
+			for idx, ext := range c.extInputs {
+				if ext.uint8s != nil {
+					inSlices[idx] = ext.uint8s.values
+					inShapes[idx] = ext.uint8s.shape
+				}
+			}
+
+			var outVals []uint8
+			if outVals, err = runExtShapeSlice(ctx, c.step.Operator, inSlices, inShapes, c.inputs, c.shape, c.permutation, c.step.Axis); err != nil {
+				return nil, extOut, err
+			}
+
+			extOut.uint8s = newOwnedScalarTensor(Uint8, c.shape, outVals)
 		}
 
 		return nil, extOut, ctx.Err()
@@ -750,6 +782,10 @@ func (c *shapeCall) allocateExtZero(dataType DataType, shape []int64) (extOut ex
 		extOut.int32s, err = newZeroScalarTensor[int32](Int32, shape)
 	case Float16:
 		extOut.float16s, err = newZeroScalarTensor[uint16](Float16, shape)
+	case Int8:
+		extOut.int8s, err = newZeroScalarTensor[int8](Int8, shape)
+	case Uint8:
+		extOut.uint8s, err = newZeroScalarTensor[uint8](Uint8, shape)
 	}
 
 	return extOut, err
@@ -920,6 +956,22 @@ func (c *shapeCall) runSlice(ctx context.Context) (out *tensor.Tensor, extOut ex
 
 		extOut.float16s = newOwnedScalarTensor(Float16, c.shape, outVals)
 		return nil, extOut, ctx.Err()
+	case Int8:
+		var outVals []int8
+		if outVals, err = sliceCopy(ctx, c.extInputs[0].int8s.values, inShape, c.shape, int(c.bytes), c.sliceAxisStart, c.sliceAxisStep); err != nil {
+			return nil, extOut, err
+		}
+
+		extOut.int8s = newOwnedScalarTensor(Int8, c.shape, outVals)
+		return nil, extOut, ctx.Err()
+	case Uint8:
+		var outVals []uint8
+		if outVals, err = sliceCopy(ctx, c.extInputs[0].uint8s.values, inShape, c.shape, int(c.bytes), c.sliceAxisStart, c.sliceAxisStep); err != nil {
+			return nil, extOut, err
+		}
+
+		extOut.uint8s = newOwnedScalarTensor(Uint8, c.shape, outVals)
+		return nil, extOut, ctx.Err()
 	case Float32:
 		var inVals []float32
 		if inVals, err = c.inputs[0].Float32Values(); err != nil {
@@ -955,7 +1007,7 @@ func (c *shapeCall) runSlice(ctx context.Context) (out *tensor.Tensor, extOut ex
 	}
 }
 
-func sliceCopy[T float32 | int64 | bool | int32 | uint16](
+func sliceCopy[T float32 | int64 | bool | int32 | uint16 | int8 | uint8](
 	ctx context.Context,
 	inVals []T,
 	inShape []int64,
@@ -1048,7 +1100,7 @@ func castSlice[S, D any](ctx context.Context, in []S, fn func(S) D) (out []D, er
 	return out, ctx.Err()
 }
 
-func boolToNum[D int64 | int32 | float32](value bool) (out D) {
+func boolToNum[D int64 | int32 | int8 | uint8 | float32](value bool) (out D) {
 	if value {
 		return 1
 	}
@@ -1080,6 +1132,8 @@ func (c *shapeCall) runCast(ctx context.Context) (out *tensor.Tensor, extOut ext
 		srcB   []bool
 		srcI32 []int32
 		srcF16 []uint16
+		srcI8  []int8
+		srcU8  []uint8
 	)
 
 	switch srcType {
@@ -1097,6 +1151,10 @@ func (c *shapeCall) runCast(ctx context.Context) (out *tensor.Tensor, extOut ext
 		srcI32 = c.extInputs[0].int32s.values
 	case Float16:
 		srcF16 = c.extInputs[0].float16s.values
+	case Int8:
+		srcI8 = c.extInputs[0].int8s.values
+	case Uint8:
+		srcU8 = c.extInputs[0].uint8s.values
 	}
 
 	switch c.dataType {
@@ -1111,6 +1169,10 @@ func (c *shapeCall) runCast(ctx context.Context) (out *tensor.Tensor, extOut ext
 			outVals, err = castSlice(ctx, srcI64, func(v int64) float32 { return float32(v) })
 		case Int32:
 			outVals, err = castSlice(ctx, srcI32, func(v int32) float32 { return float32(v) })
+		case Int8:
+			outVals, err = castSlice(ctx, srcI8, func(v int8) float32 { return float32(v) })
+		case Uint8:
+			outVals, err = castSlice(ctx, srcU8, func(v uint8) float32 { return float32(v) })
 		case Bool:
 			outVals, err = castSlice(ctx, srcB, boolToNum[float32])
 		}
@@ -1135,6 +1197,10 @@ func (c *shapeCall) runCast(ctx context.Context) (out *tensor.Tensor, extOut ext
 			outBits, err = castSlice(ctx, srcI64, func(v int64) uint16 { return float32ToFloat16(float32(v)) })
 		case Int32:
 			outBits, err = castSlice(ctx, srcI32, func(v int32) uint16 { return float32ToFloat16(float32(v)) })
+		case Int8:
+			outBits, err = castSlice(ctx, srcI8, func(v int8) uint16 { return float32ToFloat16(float32(v)) })
+		case Uint8:
+			outBits, err = castSlice(ctx, srcU8, func(v uint8) uint16 { return float32ToFloat16(float32(v)) })
 		case Bool:
 			outBits, err = castSlice(ctx, srcB, func(v bool) uint16 {
 				if v {
@@ -1162,6 +1228,10 @@ func (c *shapeCall) runCast(ctx context.Context) (out *tensor.Tensor, extOut ext
 			outVals, err = castSlice(ctx, srcF16, func(v uint16) int64 { return int64(float16ToFloat32(v)) })
 		case Int32:
 			outVals, err = castSlice(ctx, srcI32, func(v int32) int64 { return int64(v) })
+		case Int8:
+			outVals, err = castSlice(ctx, srcI8, func(v int8) int64 { return int64(v) })
+		case Uint8:
+			outVals, err = castSlice(ctx, srcU8, func(v uint8) int64 { return int64(v) })
 		case Bool:
 			outVals, err = castSlice(ctx, srcB, boolToNum[int64])
 		}
@@ -1186,6 +1256,10 @@ func (c *shapeCall) runCast(ctx context.Context) (out *tensor.Tensor, extOut ext
 			outVals, err = castSlice(ctx, srcF16, func(v uint16) int32 { return int32(float16ToFloat32(v)) })
 		case Int64:
 			outVals, err = castSlice(ctx, srcI64, func(v int64) int32 { return int32(v) })
+		case Int8:
+			outVals, err = castSlice(ctx, srcI8, func(v int8) int32 { return int32(v) })
+		case Uint8:
+			outVals, err = castSlice(ctx, srcU8, func(v uint8) int32 { return int32(v) })
 		case Bool:
 			outVals, err = castSlice(ctx, srcB, boolToNum[int32])
 		}
@@ -1195,6 +1269,56 @@ func (c *shapeCall) runCast(ctx context.Context) (out *tensor.Tensor, extOut ext
 		}
 
 		extOut.int32s = newOwnedScalarTensor(Int32, c.shape, outVals)
+		return nil, extOut, ctx.Err()
+	case Int8:
+		var outVals []int8
+		switch srcType {
+		case Int8:
+			outVals = slices.Clone(srcI8)
+		case Float32:
+			outVals, err = castSlice(ctx, srcF32, func(v float32) int8 { return int8(v) })
+		case Float16:
+			outVals, err = castSlice(ctx, srcF16, func(v uint16) int8 { return int8(float16ToFloat32(v)) })
+		case Int64:
+			outVals, err = castSlice(ctx, srcI64, func(v int64) int8 { return int8(v) })
+		case Int32:
+			outVals, err = castSlice(ctx, srcI32, func(v int32) int8 { return int8(v) })
+		case Uint8:
+			outVals, err = castSlice(ctx, srcU8, func(v uint8) int8 { return int8(v) })
+		case Bool:
+			outVals, err = castSlice(ctx, srcB, boolToNum[int8])
+		}
+
+		if err != nil {
+			return nil, extOut, err
+		}
+
+		extOut.int8s = newOwnedScalarTensor(Int8, c.shape, outVals)
+		return nil, extOut, ctx.Err()
+	case Uint8:
+		var outVals []uint8
+		switch srcType {
+		case Uint8:
+			outVals = slices.Clone(srcU8)
+		case Float32:
+			outVals, err = castSlice(ctx, srcF32, func(v float32) uint8 { return uint8(v) })
+		case Float16:
+			outVals, err = castSlice(ctx, srcF16, func(v uint16) uint8 { return uint8(float16ToFloat32(v)) })
+		case Int64:
+			outVals, err = castSlice(ctx, srcI64, func(v int64) uint8 { return uint8(v) })
+		case Int32:
+			outVals, err = castSlice(ctx, srcI32, func(v int32) uint8 { return uint8(v) })
+		case Int8:
+			outVals, err = castSlice(ctx, srcI8, func(v int8) uint8 { return uint8(v) })
+		case Bool:
+			outVals, err = castSlice(ctx, srcB, boolToNum[uint8])
+		}
+
+		if err != nil {
+			return nil, extOut, err
+		}
+
+		extOut.uint8s = newOwnedScalarTensor(Uint8, c.shape, outVals)
 		return nil, extOut, ctx.Err()
 	default:
 		var outVals []bool
@@ -1209,6 +1333,10 @@ func (c *shapeCall) runCast(ctx context.Context) (out *tensor.Tensor, extOut ext
 			outVals, err = castSlice(ctx, srcI64, func(v int64) bool { return v != 0 })
 		case Int32:
 			outVals, err = castSlice(ctx, srcI32, func(v int32) bool { return v != 0 })
+		case Int8:
+			outVals, err = castSlice(ctx, srcI8, func(v int8) bool { return v != 0 })
+		case Uint8:
+			outVals, err = castSlice(ctx, srcU8, func(v uint8) bool { return v != 0 })
 		}
 
 		if err != nil {
@@ -1663,7 +1791,7 @@ func expandCopy[T float32 | int64 | bool | int32 | uint16](
 	return outVals, ctx.Err()
 }
 
-func runExtShapeSlice[T bool | int32 | uint16](
+func runExtShapeSlice[T bool | int32 | uint16 | int8 | uint8](
 	ctx context.Context,
 	operator string,
 	inSlices [][]T,
@@ -1687,7 +1815,7 @@ func runExtShapeSlice[T bool | int32 | uint16](
 	}
 }
 
-func transposeSlice[T bool | int32 | uint16](ctx context.Context, inVals []T, inShape, outShape, permutation []int64) (outVals []T, err error) {
+func transposeSlice[T bool | int32 | uint16 | int8 | uint8](ctx context.Context, inVals []T, inShape, outShape, permutation []int64) (outVals []T, err error) {
 	if len(inVals) == 0 || len(inShape) == 0 {
 		return slices.Clone(inVals), nil
 	}
@@ -1732,7 +1860,7 @@ func transposeSlice[T bool | int32 | uint16](ctx context.Context, inVals []T, in
 	return outVals, ctx.Err()
 }
 
-func gatherSlice[T bool | int32 | uint16](ctx context.Context, dataVals []T, dataShape []int64, indicesTensor *tensor.Tensor, outShape []int64, rawAxis int64) (outVals []T, err error) {
+func gatherSlice[T bool | int32 | uint16 | int8 | uint8](ctx context.Context, dataVals []T, dataShape []int64, indicesTensor *tensor.Tensor, outShape []int64, rawAxis int64) (outVals []T, err error) {
 	var axis int
 	if axis, err = tensor.NormalizeAxis(rawAxis, len(dataShape)); err != nil {
 		return nil, fmt.Errorf("%w: Gather axis: %w", ErrInvalidModel, err)
@@ -1796,7 +1924,7 @@ func gatherSlice[T bool | int32 | uint16](ctx context.Context, dataVals []T, dat
 	return outVals, ctx.Err()
 }
 
-func concatSlice[T bool | int32 | uint16](ctx context.Context, inSlices [][]T, inShapes [][]int64, outShape []int64, rawAxis int64) (outVals []T, err error) {
+func concatSlice[T bool | int32 | uint16 | int8 | uint8](ctx context.Context, inSlices [][]T, inShapes [][]int64, outShape []int64, rawAxis int64) (outVals []T, err error) {
 	var axis int
 	if axis, err = tensor.NormalizeAxis(rawAxis, len(outShape)); err != nil {
 		return nil, fmt.Errorf("%w: Concat axis: %w", ErrInvalidModel, err)

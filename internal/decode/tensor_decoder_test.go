@@ -830,3 +830,162 @@ func TestDecodeInt32AndFloat16(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeInt8AndUint8(t *testing.T) {
+	ctx := context.Background()
+
+	type testcase struct {
+		name      string
+		wire      *onnxpb.TensorProto
+		resolver  ExternalDataResolver
+		wantType  tensor.DataType
+		wantShape []int64
+		wantInt8  []int8
+		wantUint8 []uint8
+		wantErr   error
+	}
+
+	tests := []testcase{
+		{
+			name: "int8_raw",
+			wire: &onnxpb.TensorProto{
+				DataType: proto.Int32(int32(onnxpb.TensorProto_INT8)),
+				Dims:     []int64{3},
+				RawData:  []byte{0x80, 0xff, 0x7f},
+			},
+			wantType:  Int8,
+			wantShape: []int64{3},
+			wantInt8:  []int8{-128, -1, 127},
+		},
+		{
+			name: "int8_int32_data",
+			wire: &onnxpb.TensorProto{
+				DataType:  proto.Int32(int32(onnxpb.TensorProto_INT8)),
+				Dims:      []int64{2, 2},
+				Int32Data: []int32{-128, -5, 0, 127},
+			},
+			wantType:  Int8,
+			wantShape: []int64{2, 2},
+			wantInt8:  []int8{-128, -5, 0, 127},
+		},
+		{
+			name: "int8_int32_data_out_of_range_high",
+			wire: &onnxpb.TensorProto{
+				DataType:  proto.Int32(int32(onnxpb.TensorProto_INT8)),
+				Dims:      []int64{1},
+				Int32Data: []int32{128},
+			},
+			wantErr: ErrInvalidTensor,
+		},
+		{
+			name: "int8_int32_data_out_of_range_low",
+			wire: &onnxpb.TensorProto{
+				DataType:  proto.Int32(int32(onnxpb.TensorProto_INT8)),
+				Dims:      []int64{1},
+				Int32Data: []int32{-129},
+			},
+			wantErr: ErrInvalidTensor,
+		},
+		{
+			name: "uint8_raw",
+			wire: &onnxpb.TensorProto{
+				DataType: proto.Int32(int32(onnxpb.TensorProto_UINT8)),
+				Dims:     []int64{3},
+				RawData:  []byte{0, 128, 255},
+			},
+			wantType:  Uint8,
+			wantShape: []int64{3},
+			wantUint8: []uint8{0, 128, 255},
+		},
+		{
+			name: "uint8_int32_data",
+			wire: &onnxpb.TensorProto{
+				DataType:  proto.Int32(int32(onnxpb.TensorProto_UINT8)),
+				Dims:      []int64{2},
+				Int32Data: []int32{0, 255},
+			},
+			wantType:  Uint8,
+			wantShape: []int64{2},
+			wantUint8: []uint8{0, 255},
+		},
+		{
+			name: "uint8_int32_data_out_of_range_high",
+			wire: &onnxpb.TensorProto{
+				DataType:  proto.Int32(int32(onnxpb.TensorProto_UINT8)),
+				Dims:      []int64{1},
+				Int32Data: []int32{256},
+			},
+			wantErr: ErrInvalidTensor,
+		},
+		{
+			name: "uint8_int32_data_out_of_range_low",
+			wire: &onnxpb.TensorProto{
+				DataType:  proto.Int32(int32(onnxpb.TensorProto_UINT8)),
+				Dims:      []int64{1},
+				Int32Data: []int32{-1},
+			},
+			wantErr: ErrInvalidTensor,
+		},
+		{
+			name: "uint8_empty",
+			wire: &onnxpb.TensorProto{
+				DataType: proto.Int32(int32(onnxpb.TensorProto_UINT8)),
+				Dims:     []int64{0, 3},
+			},
+			wantType:  Uint8,
+			wantShape: []int64{0, 3},
+			wantUint8: []uint8{},
+		},
+		{
+			name: "int8_external",
+			wire: &onnxpb.TensorProto{
+				DataType:     proto.Int32(int32(onnxpb.TensorProto_INT8)),
+				Dims:         []int64{2},
+				DataLocation: onnxpb.TensorProto_EXTERNAL.Enum(),
+				ExternalData: []*onnxpb.StringStringEntryProto{
+					{Key: proto.String("location"), Value: proto.String("q.bin")},
+					{Key: proto.String("offset"), Value: proto.String("0")},
+					{Key: proto.String("length"), Value: proto.String("2")},
+				},
+			},
+			resolver:  &rangeResolver{reader: &rangeReader{data: []byte{0xfe, 0x05}}},
+			wantType:  Int8,
+			wantShape: []int64{2},
+			wantInt8:  []int8{-2, 5},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			decoder, err := NewTensorDecoderWithResolver(ctx, tt.wire, 16, TensorLimits{}, tt.resolver)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			decoded, err := decoder.DecodeTensor(ctx, tt.wire)
+			if tt.wantErr != nil {
+				if !errors.Is(err, tt.wantErr) {
+					t.Fatalf("DecodeTensor error = %v, want %v", err, tt.wantErr)
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("DecodeTensor error = %v", err)
+			}
+
+			if decoded.DataType != tt.wantType || !reflect.DeepEqual(decoded.Shape, tt.wantShape) {
+				t.Fatalf("DecodeTensor meta = (%v, %v), want (%v, %v)", decoded.DataType, decoded.Shape, tt.wantType, tt.wantShape)
+			}
+
+			if tt.wantInt8 != nil && !reflect.DeepEqual(decoded.Int8s, tt.wantInt8) {
+				t.Fatalf("Int8s = %v, want %v", decoded.Int8s, tt.wantInt8)
+			}
+
+			if tt.wantUint8 != nil && !reflect.DeepEqual(decoded.Uint8s, tt.wantUint8) {
+				t.Fatalf("Uint8s = %v, want %v", decoded.Uint8s, tt.wantUint8)
+			}
+		})
+	}
+}
