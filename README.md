@@ -19,7 +19,7 @@ GopherML's Go-native ONNX inference runtime and graph compiler, powered by [`Gop
 
 - **Pure-Go, zero-Python ONNX runtime**: Load `.onnx` models, supply named `float32`, `float16`, `int64`, `int32`, or `bool` tensors, and read named outputs on CPU without Python, `cgo`, or native C++ runtime libraries.
 - **Load-time graph compiler & optimizer**: Performs budget-bounded constant folding (including partial fixed-axis `Shape` folding), redundant node elimination (`Identity`, no-op `Transpose`/`Reshape`), pattern fusions (`LayerNormalization`, `Gelu`, `SiLU`, `MatMul + Add` to `Gemm`, `Pad + Conv`, `Conv + BatchNormalization`, and `Transpose + MatMul`), per-session `Shape` vector caching, and lifetime-aware Metal activation buffer pooling.
-- **Powered by `GopherML/neuralnetwork v0.22.1`**: Combines vectorized CPU execution (ARM64 NEON / x86-64 SIMD) with opt-in resident Apple Silicon Metal GPU execution (`DeviceMetal`) supporting single-`Scope` transformer and vision residency (including Metal `Sqrt`, `ResizeNearest2D`, and in-place `AddRowVector` bias epilogues), `WeightFloat32`/`WeightFloat16`/`WeightBFloat16` weights, and opt-in `ActivationFloat16` CNN activations.
+- **Powered by `GopherML/neuralnetwork v0.23.0`**: Combines vectorized CPU execution (ARM64 NEON / x86-64 SIMD) with opt-in resident Apple Silicon Metal GPU execution (`DeviceMetal`) supporting single-`Scope` transformer and vision residency (including Metal `Sqrt`, `ResizeNearest2D`, and in-place `AddRowVector` bias epilogues), `WeightFloat32`/`WeightFloat16`/`WeightBFloat16` weights, and full end-to-end `ActivationFloat16` Metal residency across transformers and vision backbones.
 - **Audited conformance & safety**: Supports **67 operators** across ONNX IR 6–10 and standard-domain opsets **11–21** (146 audited records in [CAPABILITIES.md](CAPABILITIES.md)) including dynamic non-leading input dimensions (`[batch, seq_len]`, `[batch, C, H, W]`), finite resource budgets (`Options.Limits`), explicit `ExternalDataResolver` authorization, and `context.Context` cancellation.
 - **Safe concurrent inference**: `Model` shares immutable compiled plans and resident weights across goroutines, while each `Session` isolates per-run state, rejects overlapping `Run`/`Close` with `ErrBusy`, and returns independent owned output copies.
 
@@ -137,21 +137,21 @@ CGO_ENABLED=0 go run ./examples/inference -graph mlp -batch 1
 | Backend | Build Mode | Target | Precision / Capabilities |
 | :--- | :--- | :--- | :--- |
 | **Portable purego** | `CGO_ENABLED=0 -tags=purego` | Any Go OS/Arch | Portable `float32`/`float16`/`int64`/`int32`/`bool` CPU reference kernels across all 67 operators and opsets 11–21; zero `cgo` or assembly |
-| **CPU NEON (ARM64)** | `CGO_ENABLED=0` (default) | Apple Silicon & ARM64 (`GOARM64`) | Vectorized `float32`/`float16`/`int64`/`int32`/`bool` CPU execution via `GopherML/neuralnetwork v0.22.1` with zero `cgo` (`amd64` uses `tphakala/simd` + Go fallbacks; portable fallback elsewhere) |
-| **Metal GPU (Apple Silicon)** | `CGO_ENABLED=1 -tags=metal` | `darwin/arm64` (Apple Silicon) | Opt-in `DeviceMetal` single-`Scope` resident execution with `metalCache` pooling, 2D-flattened `MatMul`, in-place `AddRowVector` bias, `WeightFloat32`/`WeightFloat16`/`WeightBFloat16` weights, `ActivationFloat16` CNN activations, and seamless CPU fallback for host-only ops |
+| **CPU NEON (ARM64)** | `CGO_ENABLED=0` (default) | Apple Silicon & ARM64 (`GOARM64`) | Vectorized `float32`/`float16`/`int64`/`int32`/`bool` CPU execution via `GopherML/neuralnetwork v0.23.0` with zero `cgo` (`amd64` uses `tphakala/simd` + Go fallbacks; portable fallback elsewhere) |
+| **Metal GPU (Apple Silicon)** | `CGO_ENABLED=1 -tags=metal` | `darwin/arm64` (Apple Silicon) | Opt-in `DeviceMetal` single-`Scope` resident execution with `metalCache` pooling, 2D-flattened `MatMul`, in-place `AddRowVector` bias, `WeightFloat32`/`WeightFloat16`/`WeightBFloat16` weights, full end-to-end `ActivationFloat16` residency (including `simdgroup_half8x8` MatMul), and seamless CPU fallback for host-only ops |
 
 ## Apple Silicon Benchmarks
 
-Verified measurements captured on **Apple M3** (`darwin/arm64`) with `GopherML/neuralnetwork v0.22.1` against live ONNX Runtime (`CPUExecutionProvider`):
+Verified measurements captured on **Apple M3** (`darwin/arm64`) with `GopherML/neuralnetwork v0.23.0` against live ONNX Runtime (`CPUExecutionProvider`):
 
 ### Full Real-World Models (End-to-End Parity Verified vs. ONNX Runtime)
 
-| Model | Workload / Input Shape | Nodes | Go CPU NEON | Go Metal FP32 | ORT CPU | Metal vs. CPU / ORT CPU | Parity vs. ORT |
-| :--- | :--- | ---: | ---: | ---: | ---: | :--- | ---: |
-| **`all-MiniLM-L6-v2`** | BERT/MiniLM encoder (`[1, 8]`) | 780 | 4.54 ms | **3.02 ms** (`min 2.86 ms`) | 0.97 ms | **1.5× CPU** (`ScopeSubmits=1`) | `max_abs = 3.10e-6` |
-| **`vit-base-patch16-224`** | Vision Transformer (`[1, 3, 224, 224]`) | 1,242 | 419.56 ms | **29.50 ms** (`min 29.44 ms`) | 90.67 ms | **14.2× CPU · 3.1× ORT CPU** (`ScopeSubmits=1`) | `max_abs = 5.42e-6` |
-| **`yolov8n`** | Object Detector (`[1, 3, 640, 640]`) | 233 | 89.46 ms | **17.05 ms** (`min 16.63 ms`) | 32.14 ms | **5.2× CPU · 1.89× ORT CPU** (`ScopeSubmits=1`) | `mean_abs = 1.55e-6` |
-| **`convnext-tiny-224`** | Modern ConvNet (`[1, 3, 224, 224]`) | 573 | 192.79 ms | **13.14 ms** (`min 12.86 ms`) | 34.08 ms | **14.7× CPU · 2.59× ORT CPU** (`ScopeSubmits=1`) | `max_abs = 5.20e-6` |
+| Model | Workload / Input Shape | Nodes | Go CPU NEON | Go Metal FP32 | Go Metal FP16 (`ActFP16`) | ORT CPU | Best Metal vs. ORT CPU | Parity vs. ORT (FP32) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- | ---: |
+| **`all-MiniLM-L6-v2`** | BERT/MiniLM encoder (`[1, 8]`) | 780 | 4.54 ms | **3.02 ms** (`min 2.86 ms`) | 4.09 ms (`0.1 MB` act) | 0.97 ms | `ScopeSubmits=1` | `max_abs = 3.10e-6` |
+| **`vit-base-patch16-224`** | Vision Transformer (`[1, 3, 224, 224]`) | 1,242 | 419.56 ms | 29.50 ms (`min 29.44 ms`) | **28.68 ms** (`6.7 MB` act) | 90.67 ms | **3.16× ORT CPU** (`ScopeSubmits=1`) | `max_abs = 5.42e-6` |
+| **`yolov8n`** | Object Detector (`[1, 3, 640, 640]`) | 233 | 89.46 ms | 17.05 ms (`min 16.63 ms`) | **15.38 ms** (`43.4 MB` act) | 32.14 ms | **2.09× ORT CPU** (`ScopeSubmits=1`) | `mean_abs = 1.55e-6` |
+| **`convnext-tiny-224`** | Modern ConvNet (`[1, 3, 224, 224]`) | 573 | 192.79 ms | 13.14 ms (`min 12.86 ms`) | **12.05 ms** (`11.0 MB` act) | 34.08 ms | **2.83× ORT CPU** (`ScopeSubmits=1`) | `max_abs = 5.20e-6` |
 
 - **MNIST CNN (CPU NEON vs. ORT 1.19.2, graph optimizations disabled):** **50.917 µs** (Go `CGO_ENABLED=0`, `GOMAXPROCS=1`) vs. **44.667 µs** (ORT `CPUExecutionProvider`, 1T) — **1.14× ORT latency**, down from an initial `1,187.81 µs` baseline (**23.3×** speedup).
 - **Production-style Metal GPU vs. CPU NEON & live ORT 1.22.2 (`ORT_ENABLE_ALL`, [GPU_ONNX_REPORT.md](GPU_ONNX_REPORT.md) `ONNX-20` / `ONNX-19`):**
@@ -167,7 +167,7 @@ Tiny graphs and small `batch=1` MLPs remain faster on CPU NEON (`mlp.onnx`: `3.4
 
 ### Performance vs. ONNX Runtime (MNIST CPU)
 
-The archived [Pass 20 measurements](https://github.com/GopherML/onnx/blob/ffc64b74c79167e64ca2354785bc5e3338640127/PERFORMANCE_PASS20.md) compare the same pinned pretrained MNIST CNN and named inputs on **Apple M3, macOS arm64, Go 1.27.2**, using `neuralnetwork` v0.10.10 (at the time of that archived pass; current `main` uses `GopherML/neuralnetwork v0.22.1`) and **ORT 1.19.2 CPUExecutionProvider**.
+The archived [Pass 20 measurements](https://github.com/GopherML/onnx/blob/ffc64b74c79167e64ca2354785bc5e3338640127/PERFORMANCE_PASS20.md) compare the same pinned pretrained MNIST CNN and named inputs on **Apple M3, macOS arm64, Go 1.27.2**, using `neuralnetwork` v0.10.10 (at the time of that archived pass; current `main` uses `GopherML/neuralnetwork v0.23.0`) and **ORT 1.19.2 CPUExecutionProvider**.
 
 | Runtime | Median inference latency | Range of seven report medians |
 | :--- | ---: | ---: |

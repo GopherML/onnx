@@ -145,10 +145,7 @@ func (m *metalEvaluation) tryActivation(e *evaluation, step operators.Step) (han
 		return true, err
 	}
 
-	target := gpu.Float32
-	if step.Operator == "Relu" {
-		target = m.activationDType()
-	}
+	target := m.activationDType()
 
 	var (
 		input        *gpu.Tensor
@@ -407,16 +404,17 @@ func (m *metalEvaluation) trySoftmax(e *evaluation, step operators.Step) (handle
 		dstRoot      *gpu.Tensor
 	)
 
+	target := m.activationDType()
 	if input, err = m.ensureDeviceInput(e, inIdx); err != nil {
 		return true, err
 	}
 
-	if input, inputTmpRoot, err = m.ensureDType(input, gpu.Float32); err != nil {
+	if input, inputTmpRoot, err = m.ensureDType(input, target); err != nil {
 		return true, err
 	}
 
 	defer m.releaseBuffer(inputTmpRoot)
-	if dst, dstRoot, err = m.acquireBuffer(inShape); err != nil {
+	if dst, dstRoot, err = m.acquireBufferForDType(target, inShape); err != nil {
 		return true, fmt.Errorf("allocate Metal Softmax destination: %w", err)
 	}
 
@@ -492,54 +490,45 @@ func (m *metalEvaluation) tryMatMul(e *evaluation, step operators.Step) (handled
 		preTransposed bool
 	)
 
-	if left, err = m.ensureDeviceInput(e, leftIdx); err != nil {
-		return true, err
-	}
-
-	if left, leftTmpRoot, err = m.ensureDType(left, gpu.Float32); err != nil {
-		return true, err
-	}
-
-	defer m.releaseBuffer(leftTmpRoot)
+	target := m.activationDType()
 	if isDeferred {
 		right = deferred.srcTensor
-		if right, rightTmpRoot, err = m.ensureDType(right, gpu.Float32); err != nil {
-			return true, err
-		}
-
-		defer m.releaseBuffer(rightTmpRoot)
 	} else if len(rightShape) == 2 {
 		if weightT, ok := m.plan.transposedWeights[rightIdx]; ok {
 			right = weightT
 			preTransposed = true
-		} else {
-			if right, err = m.ensureDeviceInput(e, rightIdx); err != nil {
-				return true, err
-			}
-
-			if _, isWeight := m.plan.weights[rightIdx]; !isWeight {
-				if right, rightTmpRoot, err = m.ensureDType(right, gpu.Float32); err != nil {
-					return true, err
-				}
-
-				defer m.releaseBuffer(rightTmpRoot)
-			}
+		} else if right, err = m.ensureDeviceInput(e, rightIdx); err != nil {
+			return true, err
 		}
 	} else {
 		if right, err = m.ensureDeviceInput(e, rightIdx); err != nil {
 			return true, err
 		}
-
-		if _, isWeight := m.plan.weights[rightIdx]; !isWeight {
-			if right, rightTmpRoot, err = m.ensureDType(right, gpu.Float32); err != nil {
-				return true, err
-			}
-
-			defer m.releaseBuffer(rightTmpRoot)
-		}
 	}
 
-	if dst, dstRoot, err = m.acquireBuffer(outShape); err != nil {
+	_, rightIsWeight := m.plan.weights[rightIdx]
+	if target == gpu.Float16 && (preTransposed || rightIsWeight) && right.DType() != gpu.Float16 {
+		target = gpu.Float32
+	}
+
+	if left, err = m.ensureDeviceInput(e, leftIdx); err != nil {
+		return true, err
+	}
+
+	if left, leftTmpRoot, err = m.ensureDType(left, target); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(leftTmpRoot)
+	if isDeferred || (!preTransposed && !rightIsWeight) {
+		if right, rightTmpRoot, err = m.ensureDType(right, target); err != nil {
+			return true, err
+		}
+
+		defer m.releaseBuffer(rightTmpRoot)
+	}
+
+	if dst, dstRoot, err = m.acquireBufferForDType(target, outShape); err != nil {
 		return true, fmt.Errorf("allocate Metal MatMul destination: %w", err)
 	}
 
@@ -745,15 +734,11 @@ func (m *metalEvaluation) tryGemm(e *evaluation, step operators.Step) (handled b
 		preTransposed bool
 	)
 
-	if left, err = m.ensureDeviceInput(e, leftIdx); err != nil {
-		return true, err
+	target := m.activationDType()
+	if step.Gemm.TransposeA && !step.Gemm.TransposeB {
+		target = gpu.Float32
 	}
 
-	if left, leftTmpRoot, err = m.ensureDType(left, gpu.Float32); err != nil {
-		return true, err
-	}
-
-	defer m.releaseBuffer(leftTmpRoot)
 	if !step.Gemm.TransposeA && !step.Gemm.TransposeB {
 		if weightT, ok := m.plan.transposedWeights[rightIdx]; ok {
 			right = weightT
@@ -765,17 +750,31 @@ func (m *metalEvaluation) tryGemm(e *evaluation, step operators.Step) (handled b
 		if right, err = m.ensureDeviceInput(e, rightIdx); err != nil {
 			return true, err
 		}
-
-		if _, isWeight := m.plan.weights[rightIdx]; !isWeight {
-			if right, rightTmpRoot, err = m.ensureDType(right, gpu.Float32); err != nil {
-				return true, err
-			}
-
-			defer m.releaseBuffer(rightTmpRoot)
-		}
 	}
 
-	if dst, dstRoot, err = m.acquireBuffer(outShape); err != nil {
+	_, rightIsWeight := m.plan.weights[rightIdx]
+	if target == gpu.Float16 && (preTransposed || rightIsWeight) && right.DType() != gpu.Float16 {
+		target = gpu.Float32
+	}
+
+	if left, err = m.ensureDeviceInput(e, leftIdx); err != nil {
+		return true, err
+	}
+
+	if left, leftTmpRoot, err = m.ensureDType(left, target); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(leftTmpRoot)
+	if !preTransposed && !rightIsWeight {
+		if right, rightTmpRoot, err = m.ensureDType(right, target); err != nil {
+			return true, err
+		}
+
+		defer m.releaseBuffer(rightTmpRoot)
+	}
+
+	if dst, dstRoot, err = m.acquireBufferForDType(target, outShape); err != nil {
 		return true, fmt.Errorf("allocate Metal Gemm destination: %w", err)
 	}
 
@@ -784,7 +783,7 @@ func (m *metalEvaluation) tryGemm(e *evaluation, step operators.Step) (handled b
 	prodDst := dst
 	var prodRoot *gpu.Tensor
 	if needAlpha || (useBias && !inPlaceRowBias) {
-		if prodDst, prodRoot, err = m.acquireBuffer(outShape); err != nil {
+		if prodDst, prodRoot, err = m.acquireBufferForDType(target, outShape); err != nil {
 			return true, fmt.Errorf("allocate Metal Gemm product buffer: %w", err)
 		}
 	}
@@ -810,7 +809,7 @@ func (m *metalEvaluation) tryGemm(e *evaluation, step operators.Step) (handled b
 			leftTRoot *gpu.Tensor
 		)
 
-		if leftT, leftTRoot, err = m.acquireBuffer([]int64{rows, kDim}); err != nil {
+		if leftT, leftTRoot, err = m.acquireBufferForDType(target, []int64{rows, kDim}); err != nil {
 			return true, fmt.Errorf("allocate Metal Gemm transposed left buffer: %w", err)
 		}
 
@@ -832,7 +831,7 @@ func (m *metalEvaluation) tryGemm(e *evaluation, step operators.Step) (handled b
 		scaleDst := dst
 		var scaleRoot *gpu.Tensor
 		if useBias && !inPlaceRowBias {
-			if scaleDst, scaleRoot, err = m.acquireBuffer(outShape); err != nil {
+			if scaleDst, scaleRoot, err = m.acquireBufferForDType(target, outShape); err != nil {
 				return true, fmt.Errorf("allocate Metal Gemm alpha buffer: %w", err)
 			}
 		}
@@ -856,7 +855,7 @@ func (m *metalEvaluation) tryGemm(e *evaluation, step operators.Step) (handled b
 			return true, err
 		}
 
-		if bias, biasTmpRoot, err = m.ensureDType(bias, gpu.Float32); err != nil {
+		if bias, biasTmpRoot, err = m.ensureDType(bias, target); err != nil {
 			return true, err
 		}
 
@@ -869,7 +868,7 @@ func (m *metalEvaluation) tryGemm(e *evaluation, step operators.Step) (handled b
 		)
 
 		if step.Gemm.Beta != 1 {
-			if scaledBias, scaledBiasRoot, err = m.acquireBuffer(bias.Shape()); err != nil {
+			if scaledBias, scaledBiasRoot, err = m.acquireBufferForDType(target, bias.Shape()); err != nil {
 				return true, fmt.Errorf("allocate Metal Gemm beta buffer: %w", err)
 			}
 
@@ -959,7 +958,7 @@ func (m *metalEvaluation) tryElementwise(e *evaluation, step operators.Step) (ha
 
 	var (
 		sameShape    = slices.Equal(leftShape, rightShape) && len(leftShape) > 0
-		target       = gpu.Float32
+		target       = m.activationDType()
 		left         *gpu.Tensor
 		leftTmpRoot  *gpu.Tensor
 		right        *gpu.Tensor
@@ -967,10 +966,6 @@ func (m *metalEvaluation) tryElementwise(e *evaluation, step operators.Step) (ha
 		dst          *gpu.Tensor
 		dstRoot      *gpu.Tensor
 	)
-
-	if m.plan.options.ActivationPrecision == ActivationFloat16 && step.Operator == "Add" && sameShape {
-		target = gpu.Float16
-	}
 
 	if left, err = m.ensureDeviceInput(e, leftIdx); err != nil {
 		return true, err
@@ -1043,16 +1038,17 @@ func (m *metalEvaluation) encodeMetalScale(
 		dstRoot      *gpu.Tensor
 	)
 
+	target := m.activationDType()
 	if input, err = m.ensureDeviceInput(e, inputIdx); err != nil {
 		return true, err
 	}
 
-	if input, inputTmpRoot, err = m.ensureDType(input, gpu.Float32); err != nil {
+	if input, inputTmpRoot, err = m.ensureDType(input, target); err != nil {
 		return true, err
 	}
 
 	defer m.releaseBuffer(inputTmpRoot)
-	if dst, dstRoot, err = m.acquireBuffer(outShape); err != nil {
+	if dst, dstRoot, err = m.acquireBufferForDType(target, outShape); err != nil {
 		return true, fmt.Errorf("allocate Metal Mul scale destination: %w", err)
 	}
 
@@ -1086,7 +1082,7 @@ func (m *metalEvaluation) tryInPlaceAddRowVector(
 
 	val := m.values[valIdx]
 	root := m.roots[valIdx]
-	if val == nil || root == nil || val.DType() != gpu.Float32 || m.refs[root] != 1 {
+	if val == nil || root == nil || (val.DType() != gpu.Float32 && val.DType() != gpu.Float16) || m.refs[root] != 1 {
 		return false, nil
 	}
 
@@ -1104,7 +1100,7 @@ func (m *metalEvaluation) tryInPlaceAddRowVector(
 		return true, err
 	}
 
-	if bias, biasTmpRoot, err = m.ensureDType(bias, gpu.Float32); err != nil {
+	if bias, biasTmpRoot, err = m.ensureDType(bias, val.DType()); err != nil {
 		return true, err
 	}
 
@@ -1202,11 +1198,12 @@ func (m *metalEvaluation) tryLayerNorm(e *evaluation, step operators.Step) (hand
 		dstRoot      *gpu.Tensor
 	)
 
+	target := m.activationDType()
 	if input, err = m.ensureDeviceInput(e, xIdx); err != nil {
 		return true, err
 	}
 
-	if input, inputTmpRoot, err = m.ensureDType(input, gpu.Float32); err != nil {
+	if input, inputTmpRoot, err = m.ensureDType(input, target); err != nil {
 		return true, err
 	}
 
@@ -1222,7 +1219,7 @@ func (m *metalEvaluation) tryLayerNorm(e *evaluation, step operators.Step) (hand
 		}
 	}
 
-	if dst, dstRoot, err = m.acquireBuffer(xShape); err != nil {
+	if dst, dstRoot, err = m.acquireBufferForDType(target, xShape); err != nil {
 		return true, fmt.Errorf("allocate Metal LayerNormalization destination: %w", err)
 	}
 
@@ -1626,7 +1623,12 @@ func (m *metalEvaluation) tryGather(e *evaluation, step operators.Step) (handled
 		return true, err
 	}
 
-	if dst, dstRoot, err = m.acquireBuffer(outShape); err != nil {
+	dstDType := gpu.Float32
+	if m.activationDType() == gpu.Float16 && data.DType() == gpu.Float16 {
+		dstDType = gpu.Float16
+	}
+
+	if dst, dstRoot, err = m.acquireBufferForDType(dstDType, outShape); err != nil {
 		return true, fmt.Errorf("allocate Metal Gather destination: %w", err)
 	}
 
@@ -2163,16 +2165,17 @@ func (m *metalEvaluation) tryExpand(e *evaluation, step operators.Step) (handled
 		dstRoot     *gpu.Tensor
 	)
 
+	target := m.activationDType()
 	if data, err = m.ensureDeviceInput(e, dataIdx); err != nil {
 		return true, err
 	}
 
-	if data, dataTmpRoot, err = m.ensureDType(data, gpu.Float32); err != nil {
+	if data, dataTmpRoot, err = m.ensureDType(data, target); err != nil {
 		return true, err
 	}
 
 	defer m.releaseBuffer(dataTmpRoot)
-	if dst, dstRoot, err = m.acquireBuffer(outShape); err != nil {
+	if dst, dstRoot, err = m.acquireBufferForDType(target, outShape); err != nil {
 		return true, fmt.Errorf("allocate Metal Expand destination: %w", err)
 	}
 
@@ -2195,7 +2198,7 @@ func (m *metalEvaluation) tryExpand(e *evaluation, step operators.Step) (handled
 		onesRoot *gpu.Tensor
 	)
 
-	if onesBuf, onesRoot, err = m.acquireBuffer(outShape); err != nil {
+	if onesBuf, onesRoot, err = m.acquireBufferForDType(target, outShape); err != nil {
 		m.releaseBuffer(dstRoot)
 		return true, fmt.Errorf("allocate Metal Expand ones buffer: %w", err)
 	}
@@ -2259,11 +2262,12 @@ func (m *metalEvaluation) trySplit(e *evaluation, step operators.Step) (handled 
 		inputTmpRoot *gpu.Tensor
 	)
 
+	target := m.activationDType()
 	if input, err = m.ensureDeviceInput(e, inIdx); err != nil {
 		return true, err
 	}
 
-	if input, inputTmpRoot, err = m.ensureDType(input, gpu.Float32); err != nil {
+	if input, inputTmpRoot, err = m.ensureDType(input, target); err != nil {
 		return true, err
 	}
 
@@ -2378,7 +2382,7 @@ func (m *metalEvaluation) encodeSplitOuterOne(
 			dstRoot *gpu.Tensor
 		)
 
-		if dst, dstRoot, err = m.acquireBuffer(outShapes[0]); err != nil {
+		if dst, dstRoot, err = m.acquireBufferForDType(input.DType(), outShapes[0]); err != nil {
 			return fmt.Errorf("allocate Metal Split destination: %w", err)
 		}
 
@@ -2418,7 +2422,7 @@ func (m *metalEvaluation) encodeSplitOuterOne(
 			outView *gpu.Tensor
 		)
 
-		if dst, dstRoot, err = m.acquireBuffer(outShapes[slot]); err != nil {
+		if dst, dstRoot, err = m.acquireBufferForDType(input.DType(), outShapes[slot]); err != nil {
 			return fmt.Errorf("allocate Metal Split destination %d: %w", slot, err)
 		}
 
@@ -2466,7 +2470,7 @@ func (m *metalEvaluation) encodeSplitEqualOuterMany(
 			dstRoot *gpu.Tensor
 		)
 
-		if dst, dstRoot, err = m.acquireBuffer(outShapes[0]); err != nil {
+		if dst, dstRoot, err = m.acquireBufferForDType(input.DType(), outShapes[0]); err != nil {
 			return fmt.Errorf("allocate Metal Split destination: %w", err)
 		}
 
@@ -2493,7 +2497,7 @@ func (m *metalEvaluation) encodeSplitEqualOuterMany(
 		return fmt.Errorf("create Metal Split input view: %w", err)
 	}
 
-	if tmp, tmpRoot, err = m.acquireBuffer([]int64{int64(numOutputs), outer, chunkInner}); err != nil {
+	if tmp, tmpRoot, err = m.acquireBufferForDType(input.DType(), []int64{int64(numOutputs), outer, chunkInner}); err != nil {
 		_ = inView.Close()
 		return fmt.Errorf("allocate Metal Split transpose scratch: %w", err)
 	}
@@ -2526,7 +2530,7 @@ func (m *metalEvaluation) encodeSplitEqualOuterMany(
 			outView *gpu.Tensor
 		)
 
-		if dst, dstRoot, err = m.acquireBuffer(outShapes[slot]); err != nil {
+		if dst, dstRoot, err = m.acquireBufferForDType(input.DType(), outShapes[slot]); err != nil {
 			return fmt.Errorf("allocate Metal Split destination %d: %w", slot, err)
 		}
 
@@ -2627,7 +2631,8 @@ func (m *metalEvaluation) tryReduceMean(e *evaluation, step operators.Step) (han
 		return true, err
 	}
 
-	if input, inputTmpRoot, err = m.ensureDType(input, gpu.Float32); err != nil {
+	target := m.activationDType()
+	if input, inputTmpRoot, err = m.ensureDType(input, target); err != nil {
 		return true, err
 	}
 
@@ -2640,7 +2645,7 @@ func (m *metalEvaluation) tryReduceMean(e *evaluation, step operators.Step) (han
 		_ = inView.Close()
 	}()
 
-	if dst, dstRoot, err = m.acquireBuffer(bufShape); err != nil {
+	if dst, dstRoot, err = m.acquireBufferForDType(target, bufShape); err != nil {
 		return true, fmt.Errorf("allocate Metal ReduceMean destination: %w", err)
 	}
 
@@ -2738,16 +2743,17 @@ func (m *metalEvaluation) tryPow(e *evaluation, step operators.Step) (handled bo
 		dstRoot      *gpu.Tensor
 	)
 
+	target := m.activationDType()
 	if input, err = m.ensureDeviceInput(e, baseIdx); err != nil {
 		return true, err
 	}
 
-	if input, inputTmpRoot, err = m.ensureDType(input, gpu.Float32); err != nil {
+	if input, inputTmpRoot, err = m.ensureDType(input, target); err != nil {
 		return true, err
 	}
 
 	defer m.releaseBuffer(inputTmpRoot)
-	if dst, dstRoot, err = m.acquireBuffer(inShape); err != nil {
+	if dst, dstRoot, err = m.acquireBufferForDType(target, inShape); err != nil {
 		return true, fmt.Errorf("allocate Metal Pow destination: %w", err)
 	}
 
@@ -2848,16 +2854,17 @@ func (m *metalEvaluation) tryResize(e *evaluation, step operators.Step) (handled
 		dstRoot      *gpu.Tensor
 	)
 
+	target := m.activationDType()
 	if input, err = m.ensureDeviceInput(e, inIdx); err != nil {
 		return true, err
 	}
 
-	if input, inputTmpRoot, err = m.ensureDType(input, gpu.Float32); err != nil {
+	if input, inputTmpRoot, err = m.ensureDType(input, target); err != nil {
 		return true, err
 	}
 
 	defer m.releaseBuffer(inputTmpRoot)
-	if dst, dstRoot, err = m.acquireBuffer(outShape); err != nil {
+	if dst, dstRoot, err = m.acquireBufferForDType(target, outShape); err != nil {
 		return true, fmt.Errorf("allocate Metal Resize destination: %w", err)
 	}
 
@@ -2905,16 +2912,17 @@ func (m *metalEvaluation) trySlice(e *evaluation, step operators.Step) (handled 
 		dstRoot      *gpu.Tensor
 	)
 
+	target := m.activationDType()
 	if input, err = m.ensureDeviceInput(e, dataIdx); err != nil {
 		return true, err
 	}
 
-	if input, inputTmpRoot, err = m.ensureDType(input, gpu.Float32); err != nil {
+	if input, inputTmpRoot, err = m.ensureDType(input, target); err != nil {
 		return true, err
 	}
 
 	defer m.releaseBuffer(inputTmpRoot)
-	if dst, dstRoot, err = m.acquireBuffer(outShape); err != nil {
+	if dst, dstRoot, err = m.acquireBufferForDType(target, outShape); err != nil {
 		return true, fmt.Errorf("allocate Metal Slice destination: %w", err)
 	}
 
@@ -3406,6 +3414,48 @@ func (m *metalEvaluation) castUploadedInputToFloat16(f32Buf, f32Root *gpu.Tensor
 	// Retain f32Root in scopeLeased until m.flush() completes Wait(), then pool it.
 	m.releaseBuffer(f32Root)
 	return out, root, nil
+}
+
+func (m *metalEvaluation) prepareOutputsForDownload(e *evaluation, indices []int) (err error) {
+	for _, valueIndex := range indices {
+		if valueIndex < 0 || e.storage.values[valueIndex] != nil {
+			continue
+		}
+
+		if e.storage.ext != nil && !e.storage.ext[valueIndex].isZero() {
+			continue
+		}
+
+		resident := m.values[valueIndex]
+		if resident == nil || resident.DType() == gpu.Float32 || resident.DType().IsQuantized() {
+			continue
+		}
+
+		if err = m.ensureScope(); err != nil {
+			return err
+		}
+
+		var (
+			f32Dst  *gpu.Tensor
+			f32Root *gpu.Tensor
+		)
+
+		if f32Dst, f32Root, err = m.acquireBufferForDType(gpu.Float32, resident.Shape()); err != nil {
+			return fmt.Errorf("allocate Metal output cast buffer: %w", err)
+		}
+
+		if err = m.scope.Cast(resident, f32Dst); err != nil {
+			m.releaseBuffer(f32Root)
+			return fmt.Errorf("encode Metal %s->float32 output cast: %w", resident.DType(), err)
+		}
+
+		oldRoot := m.roots[valueIndex]
+		m.values[valueIndex] = f32Dst
+		m.roots[valueIndex] = f32Root
+		m.releaseBuffer(oldRoot)
+	}
+
+	return nil
 }
 
 func (m *metalEvaluation) materialize(e *evaluation, valueIndex int) (out *tensor.Tensor, err error) {
