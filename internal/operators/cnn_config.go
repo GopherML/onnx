@@ -11,12 +11,13 @@ import (
 // CNNConfig retains schema defaults and fixed-size spatial attributes. Automatic
 // padding is resolved separately for each concrete invocation, including weights.
 type CNNConfig struct {
-	Conv      tensor.Conv2DConfig
-	Pool      tensor.Pool2DConfig
-	AutoPad   string
-	KernelSet bool
-	Epsilon   float32
-	Momentum  float32
+	Conv        tensor.Conv2DConfig
+	Pool        tensor.Pool2DConfig
+	AutoPad     string
+	SpatialDims int
+	KernelSet   bool
+	Epsilon     float32
+	Momentum    float32
 }
 
 func (c *CNNConfig) parse(node graph.Node) (err error) {
@@ -25,7 +26,7 @@ func (c *CNNConfig) parse(node graph.Node) (err error) {
 	c.AutoPad, c.Epsilon, c.Momentum = "NOTSET", 1e-5, 0.9
 	var padsSet bool
 	for _, attribute := range node.Attributes {
-		if err = c.attribute(attribute); err != nil {
+		if err = c.attribute(node.Operator, attribute); err != nil {
 			return err
 		}
 
@@ -60,18 +61,38 @@ func (c *CNNConfig) parse(node graph.Node) (err error) {
 	return nil
 }
 
-func (c *CNNConfig) attribute(attribute graph.Attribute) (err error) {
+func (c *CNNConfig) attribute(operator string, attribute graph.Attribute) (err error) {
 	switch attribute.Name {
 	case "auto_pad":
 		c.AutoPad = string(attribute.String)
 	case "group":
 		c.Conv.Groups = attribute.Int
 	case "kernel_shape", "strides", "dilations":
-		if len(attribute.Ints) != 2 || attribute.Ints[0] <= 0 || attribute.Ints[1] <= 0 {
-			return fmt.Errorf("%w: %s requires two positive values", graph.ErrInvalidModel, attribute.Name)
+		var pair [2]int64
+		if operator == "Conv" && len(attribute.Ints) == 1 {
+			if c.SpatialDims == 2 {
+				return fmt.Errorf("%w: %s mixes 1D and 2D spatial attributes", graph.ErrInvalidModel, attribute.Name)
+			}
+
+			if attribute.Ints[0] <= 0 {
+				return fmt.Errorf("%w: %s requires positive value", graph.ErrInvalidModel, attribute.Name)
+			}
+
+			c.SpatialDims = 1
+			pair = [2]int64{1, attribute.Ints[0]}
+		} else {
+			if len(attribute.Ints) != 2 || attribute.Ints[0] <= 0 || attribute.Ints[1] <= 0 {
+				return fmt.Errorf("%w: %s requires two positive values", graph.ErrInvalidModel, attribute.Name)
+			}
+
+			if c.SpatialDims == 1 {
+				return fmt.Errorf("%w: %s mixes 1D and 2D spatial attributes", graph.ErrInvalidModel, attribute.Name)
+			}
+
+			c.SpatialDims = 2
+			pair = [2]int64{attribute.Ints[0], attribute.Ints[1]}
 		}
 
-		pair := [2]int64{attribute.Ints[0], attribute.Ints[1]}
 		switch attribute.Name {
 		case "kernel_shape":
 			c.Pool.Kernel, c.KernelSet = pair, true
@@ -81,10 +102,32 @@ func (c *CNNConfig) attribute(attribute graph.Attribute) (err error) {
 			c.Conv.Dilations, c.Pool.Dilations = pair, pair
 		}
 	case "pads":
+		if operator == "Conv" && len(attribute.Ints) == 2 {
+			if c.SpatialDims == 2 {
+				return fmt.Errorf("%w: pads mixes 1D and 2D spatial attributes", graph.ErrInvalidModel)
+			}
+
+			for _, value := range attribute.Ints {
+				if value < 0 {
+					return fmt.Errorf("%w: pads must be nonnegative", graph.ErrInvalidModel)
+				}
+			}
+
+			c.SpatialDims = 1
+			c.Conv.Pads = [4]int64{0, attribute.Ints[0], 0, attribute.Ints[1]}
+			c.Pool.Pads = c.Conv.Pads
+			return nil
+		}
+
 		if len(attribute.Ints) != 4 {
 			return fmt.Errorf("%w: pads requires four values", graph.ErrInvalidModel)
 		}
 
+		if c.SpatialDims == 1 {
+			return fmt.Errorf("%w: pads mixes 1D and 2D spatial attributes", graph.ErrInvalidModel)
+		}
+
+		c.SpatialDims = 2
 		for axis, value := range attribute.Ints {
 			if value < 0 {
 				return fmt.Errorf("%w: pads must be nonnegative", graph.ErrInvalidModel)
@@ -176,8 +219,46 @@ func (c CNNConfig) Shape(operator string, shapes [][]int64) (shape []int64, conv
 		return left, conv, pool, nil
 	}
 
+	if operator == "Conv" && len(left) == 3 {
+		if c.SpatialDims == 2 {
+			return nil, conv, pool, fmt.Errorf("%w: Conv 1D input conflicts with 2D spatial attributes", graph.ErrInvalidModel)
+		}
+
+		if len(shapes) < 2 || len(shapes[1]) != 3 {
+			return nil, conv, pool, fmt.Errorf("%w: Conv 1D weights require rank three", graph.ErrInvalidModel)
+		}
+
+		weights := shapes[1]
+		kernel := [2]int64{1, weights[2]}
+		if c.KernelSet && kernel != pool.Kernel {
+			return nil, conv, pool, fmt.Errorf("%w: kernel_shape differs from weights", graph.ErrInvalidModel)
+		}
+
+		if len(shapes) > 2 && shapes[2] != nil && (len(shapes[2]) != 1 || shapes[2][0] != weights[0]) {
+			return nil, conv, pool, fmt.Errorf("%w: Conv bias must be [M]", graph.ErrInvalidModel)
+		}
+
+		if conv.Pads, err = c.Pads([2]int64{1, left[2]}, kernel, conv.Strides, conv.Dilations); err != nil {
+			return nil, conv, pool, err
+		}
+
+		pool.Pads = conv.Pads
+		left2D := []int64{left[0], left[1], 1, left[2]}
+		weights2D := []int64{weights[0], weights[1], 1, weights[2]}
+		var shape2D []int64
+		if shape2D, err = tensor.Conv2DShape(left2D, weights2D, conv); err != nil {
+			return nil, conv, pool, err
+		}
+
+		return []int64{shape2D[0], shape2D[1], shape2D[3]}, conv, pool, nil
+	}
+
 	if len(left) != 4 {
 		return nil, conv, pool, fmt.Errorf("%w: CNN input must be NCHW rank four", graph.ErrUnsupported)
+	}
+
+	if operator == "Conv" && c.SpatialDims == 1 {
+		return nil, conv, pool, fmt.Errorf("%w: Conv 2D input conflicts with 1D spatial attributes", graph.ErrInvalidModel)
 	}
 
 	if operator == "GlobalAveragePool" {

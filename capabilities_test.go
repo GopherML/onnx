@@ -17,7 +17,7 @@ import (
 
 func TestCapabilitiesCanonicalManifest(t *testing.T) {
 	records := Capabilities()
-	if len(records) != 154 {
+	if len(records) != 155 {
 		t.Fatalf("capability count = %d", len(records))
 	}
 
@@ -52,7 +52,7 @@ func TestCapabilitiesCanonicalManifest(t *testing.T) {
 		}
 	}
 
-	if implemented != 154 {
+	if implemented != 155 {
 		t.Fatalf("implemented count = %d", implemented)
 	}
 
@@ -110,8 +110,8 @@ func TestCapabilitiesCanonicalManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if len(manifest.Profiles) != 5 {
-		t.Fatal("manifest must list exactly five IR profiles (IR 6..10)")
+	if len(manifest.Profiles) != 7 {
+		t.Fatal("manifest must list exactly seven IR profiles (IR 4..10)")
 	}
 
 	for ir := int64(1); ir <= 12; ir++ {

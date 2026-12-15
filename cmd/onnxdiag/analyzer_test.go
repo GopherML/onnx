@@ -512,6 +512,7 @@ func Test_Analyzer_Helpers(t *testing.T) {
 
 		rep := Report{
 			IRVersion:                 8,
+			OpsetImports:              []OpsetImportSummary{{Domain: "", Version: 13, ProfileAccepted: true}},
 			FileBytes:                 65 << 20,
 			InitializerBytes:          257 << 20,
 			MaxInitializerTensorBytes: 65 << 20,

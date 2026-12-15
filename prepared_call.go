@@ -79,10 +79,11 @@ func (p *preparedCall) run(e *evaluation, inputs []*tensor.Tensor) (out *tensor.
 	case p.cnn != nil:
 		call := *p.cnn
 		call.inputs = inputs
-		if destination, err = e.storage.destination(Float32, call.shape, call.bytes, 0); err != nil {
+		if destination, err = e.storage.destination(Float32, call.shape, call.bytes, call.workspace); err != nil {
 			return nil, err
 		}
 
+		defer e.budget.releaseWorkspace()
 		return call.run(e.ctx, destination)
 	case p.numerical != nil:
 		call := *p.numerical

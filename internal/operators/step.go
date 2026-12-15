@@ -8,7 +8,7 @@ import (
 )
 
 // fixedStepBytes bounds scalar payload, including both CNN configs and version flags.
-const fixedStepBytes int64 = 296
+const fixedStepBytes int64 = 424
 
 // Step identifies a resolved node and value-table slots. Empty optional slots
 // use -1. Gemm coefficients and Softmax axis contain resolved ONNX defaults.
@@ -26,6 +26,7 @@ type Step struct {
 	Outputs                  []int
 	Constant                 *graph.Constant
 	CNN                      CNNConfig
+	ConvTranspose            ConvTransposeConfig
 	Gemm                     tensor.GemmConfig
 	AllowZero                bool
 	ShapeStart               int64

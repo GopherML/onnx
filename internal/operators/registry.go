@@ -101,7 +101,7 @@ func hasPlanner(record capability.Record) (supported bool) {
 		return record.SchemaVersion == 1 || record.SchemaVersion == 13
 	case "Shape":
 		return record.SchemaVersion == 1 || record.SchemaVersion == 13 || record.SchemaVersion == 15
-	case "Conv", "AveragePool":
+	case "Conv", "AveragePool", "ConvTranspose":
 		return record.SchemaVersion == 11
 	case "MaxPool":
 		return record.SchemaVersion == 11 || record.SchemaVersion == 12

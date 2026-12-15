@@ -128,11 +128,33 @@ func (a *Analyzer) inspectEnvelope(wire *onnxpb.ModelProto, report *Report) {
 		report.GraphName = wire.Graph.GetName()
 	}
 
-	allAccepted := len(wire.OpsetImport) > 0
+	usedDomains := make(map[string]bool)
+	if wire.Graph != nil {
+		for _, node := range wire.Graph.Node {
+			if node != nil {
+				usedDomains[node.GetDomain()] = true
+			}
+		}
+	}
+
+	var (
+		hasDefault  bool
+		allAccepted = len(wire.OpsetImport) > 0
+	)
+
 	for _, imp := range wire.OpsetImport {
 		domain := imp.GetDomain()
 		version := imp.GetVersion()
-		accepted := profile.Accepts(report.IRVersion, domain, version)
+		var accepted bool
+		if domain == "" {
+			accepted = profile.Accepts(report.IRVersion, domain, version)
+			if accepted {
+				hasDefault = true
+			}
+		} else {
+			accepted = wire.Graph != nil && !usedDomains[domain]
+		}
+
 		if !accepted {
 			allAccepted = false
 		}
@@ -152,7 +174,7 @@ func (a *Analyzer) inspectEnvelope(wire *onnxpb.ModelProto, report *Report) {
 		report.PrimaryOpset = wire.OpsetImport[0].GetVersion()
 	}
 
-	report.ProfileAccepted = allAccepted
+	report.ProfileAccepted = allAccepted && hasDefault
 
 	if len(wire.Functions) > 0 {
 		report.UnsupportedModelFeatures = append(report.UnsupportedModelFeatures,
@@ -444,20 +466,37 @@ func (a *Analyzer) classifyNode(node *onnxpb.NodeProto, opset int64, inTypes, ou
 }
 
 func (a *Analyzer) collectBlockingGaps(report *Report) {
-	if report.IRVersion < 6 || report.IRVersion > 10 {
+	if report.IRVersion < 4 || report.IRVersion > 10 {
 		report.BlockingGaps = append(report.BlockingGaps, BlockingGap{
 			Category: "ENVELOPE",
-			Detail:   fmt.Sprintf("IR version %d unsupported (runtime requires IR 6..10)", report.IRVersion),
+			Detail:   fmt.Sprintf("IR version %d unsupported (runtime requires IR 4..10)", report.IRVersion),
 		})
 	}
 
+	var hasDefault bool
 	for _, imp := range report.OpsetImports {
+		if imp.Domain == "" && imp.ProfileAccepted {
+			hasDefault = true
+		}
+
 		if !imp.ProfileAccepted {
+			detail := fmt.Sprintf("opset import domain=%q version=%d rejected by profile (requires empty domain opset 11..21)", imp.Domain, imp.Version)
+			if imp.Domain != "" {
+				detail = fmt.Sprintf("opset import domain=%q version=%d referenced by graph nodes or missing graph", imp.Domain, imp.Version)
+			}
+
 			report.BlockingGaps = append(report.BlockingGaps, BlockingGap{
 				Category: "ENVELOPE",
-				Detail:   fmt.Sprintf("opset import domain=%q version=%d rejected by profile (requires empty domain opset 11..21)", imp.Domain, imp.Version),
+				Detail:   detail,
 			})
 		}
+	}
+
+	if !hasDefault {
+		report.BlockingGaps = append(report.BlockingGaps, BlockingGap{
+			Category: "ENVELOPE",
+			Detail:   "missing default empty-domain opset import (requires opset 11..21)",
+		})
 	}
 
 	for _, feature := range report.UnsupportedModelFeatures {
@@ -964,11 +1003,7 @@ func checkSpecialAttrValue(opType string, attr *onnxpb.AttributeProto) (reason s
 		switch name {
 		case "mode":
 			val := string(attr.GetS())
-			if val == "cubic" {
-				return "Resize mode=\"cubic\" unsupported"
-			}
-
-			if val != "nearest" && val != "linear" {
+			if val != "nearest" && val != "linear" && val != "cubic" {
 				return fmt.Sprintf("Resize mode=%q invalid", val)
 			}
 		case "coordinate_transformation_mode":

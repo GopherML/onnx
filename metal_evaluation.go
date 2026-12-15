@@ -1824,11 +1824,20 @@ func (m *metalEvaluation) tryConv(e *evaluation, step operators.Step) (handled b
 		gpuCfg.Activation = fusedAct.activation
 	}
 
-	if _, err = gpu.Conv2DShape(xShape, wShape, gpuCfg); err != nil {
+	x2DShape := xShape
+	w2DShape := wShape
+	out2DShape := outShape
+	if len(xShape) == 3 {
+		x2DShape = []int64{xShape[0], xShape[1], 1, xShape[2]}
+		w2DShape = []int64{wShape[0], wShape[1], 1, wShape[2]}
+		out2DShape = []int64{outShape[0], outShape[1], 1, outShape[2]}
+	}
+
+	if _, err = gpu.Conv2DShape(x2DShape, w2DShape, gpuCfg); err != nil {
 		return false, nil
 	}
 
-	if !conv2DGeometryFitsInt32(xShape, wShape, outShape, gpuCfg) {
+	if !conv2DGeometryFitsInt32(x2DShape, w2DShape, out2DShape, gpuCfg) {
 		return false, nil
 	}
 
@@ -1885,7 +1894,28 @@ func (m *metalEvaluation) tryConv(e *evaluation, step operators.Step) (handled b
 		return true, err
 	}
 
-	if err = m.scope.Conv2D(input, weights, bias, dst, gpuCfg); err != nil {
+	convInput := input
+	convWeights := weights
+	convDst := dst
+	if len(xShape) == 3 {
+		if convInput, err = input.View(x2DShape); err != nil {
+			return true, fmt.Errorf("create Metal Conv1D input view: %w", err)
+		}
+
+		m.views = append(m.views, convInput)
+		if convWeights, err = weights.View(w2DShape); err != nil {
+			return true, fmt.Errorf("create Metal Conv1D weights view: %w", err)
+		}
+
+		m.views = append(m.views, convWeights)
+		if convDst, err = dst.View(out2DShape); err != nil {
+			return true, fmt.Errorf("create Metal Conv1D output view: %w", err)
+		}
+
+		m.views = append(m.views, convDst)
+	}
+
+	if err = m.scope.Conv2D(convInput, convWeights, bias, convDst, gpuCfg); err != nil {
 		return true, fmt.Errorf("encode Metal Conv: %w", err)
 	}
 

@@ -721,7 +721,7 @@ func (p *metalPlan) classifyStepInputs(
 
 		if weights := step.Inputs[1]; weights >= 0 {
 			usedGeneral[weights] = true
-			if constants[weights] != nil && constants[weights].Rank() == 4 {
+			if constants[weights] != nil && (constants[weights].Rank() == 3 || constants[weights].Rank() == 4) {
 				reducedEligible[weights] = true
 			} else if !fp16Act {
 				needsFloat32[weights] = true

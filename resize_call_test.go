@@ -549,17 +549,6 @@ func TestResizeInvalidInputsAndAttributes(t *testing.T) {
 			wantErr: ErrInvalidModel,
 		},
 		{
-			name:     "unsupported_cubic_mode",
-			opset:    13,
-			inputs:   []string{"x", "", "scales"},
-			inProtos: []*onnxpb.ValueInfoProto{tensorValueInfoFixedProto("x", onnxpb.TensorProto_FLOAT, []int64{2, 2})},
-			inits: []*onnxpb.TensorProto{
-				makeFloatInitializer("scales", []int64{2}, []float32{1, 1}),
-			},
-			attrs:   []*onnxpb.AttributeProto{strAttr("mode", "cubic")},
-			wantErr: ErrUnsupported,
-		},
-		{
 			name:     "unsupported_antialias_1",
 			opset:    18,
 			inputs:   []string{"x", "", "scales"},
@@ -860,4 +849,150 @@ func parsePositiveInt64(s string, dst *int64) (ok bool, err error) {
 
 	*dst = val
 	return true, nil
+}
+
+func TestResizeCubicModes(t *testing.T) {
+	cubic1DRef := func(in []float32, inLen, outLen int64, coordMode string, a float64, excludeOutside bool) []float32 {
+		scale := float64(outLen) / float64(inLen)
+		out := make([]float32, outLen)
+		for y := int64(0); y < outLen; y++ {
+			coord := transformResizeCoord(y, scale, inLen, outLen, coordMode)
+			xInt := int64(math.Floor(coord))
+			s := coord - float64(xInt)
+			w := cubicKeysWeights(s, a)
+			var (
+				sum  float64
+				wSum float64
+			)
+
+			for j := int64(0); j < 4; j++ {
+				k := xInt - 1 + j
+				if excludeOutside {
+					if k < 0 || k >= inLen {
+						continue
+					}
+
+					wSum += w[j]
+					sum += w[j] * float64(in[k])
+					continue
+				}
+
+				if k < 0 {
+					k = 0
+				} else if k >= inLen {
+					k = inLen - 1
+				}
+
+				sum += w[j] * float64(in[k])
+			}
+
+			if excludeOutside && wSum != 0 {
+				sum /= wSum
+			}
+
+			out[y] = float32(sum)
+		}
+
+		return out
+	}
+
+	in1D := []float32{1, 4, 2, 7}
+	in2D := []float32{
+		1, 2, 3, 4,
+		5, 6, 7, 8,
+		9, 10, 11, 12,
+		13, 14, 15, 16,
+	}
+
+	for _, tc := range []struct {
+		name      string
+		coordMode string
+		coeffA    float32
+	}{
+		{"half_pixel_default_a", "half_pixel", -0.75},
+		{"align_corners_default_a", "align_corners", -0.75},
+		{"asymmetric_a_neg05", "asymmetric", -0.5},
+		{"pytorch_half_pixel", "pytorch_half_pixel", -0.75},
+		{"half_pixel_symmetric", "half_pixel_symmetric", -0.75},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := &onnxpb.ModelProto{
+				IrVersion:   proto.Int64(9),
+				OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(14)}},
+				Graph: &onnxpb.GraphProto{
+					Name:   proto.String("resize_cubic_" + tc.name),
+					Input:  []*onnxpb.ValueInfoProto{tensorValueInfoFixedProto("x", onnxpb.TensorProto_FLOAT, []int64{1, 1, 4, 4})},
+					Output: []*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", int32(onnxpb.TensorProto_FLOAT), nil, false)},
+					Initializer: []*onnxpb.TensorProto{
+						{Name: proto.String("sizes"), DataType: proto.Int32(int32(onnxpb.TensorProto_INT64)), Dims: []int64{4}, Int64Data: []int64{1, 1, 6, 8}},
+					},
+					Node: []*onnxpb.NodeProto{{
+						Name:   proto.String("resize"),
+						OpType: proto.String("Resize"),
+						Input:  []string{"x", "", "", "sizes"},
+						Output: []string{"y"},
+						Attribute: []*onnxpb.AttributeProto{
+							strAttr("mode", "cubic"),
+							strAttr("coordinate_transformation_mode", tc.coordMode),
+							floatAttr("cubic_coeff_a", tc.coeffA),
+						},
+					}},
+				},
+			}
+
+			sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+			outputs, err := sess.Run(context.Background(), map[string]*Tensor{
+				"x": floatTensor(t, []int64{1, 1, 4, 4}, in2D),
+			}, RunOptions{})
+			if err != nil {
+				t.Fatalf("Run() err = %v", err)
+			}
+
+			// Compute separable 1D-by-1D reference: W (4->8) then H (4->6).
+			tmp := make([]float32, 4*8)
+			for r := 0; r < 4; r++ {
+				row := cubic1DRef(in2D[r*4:(r+1)*4], 4, 8, tc.coordMode, float64(tc.coeffA), false)
+				copy(tmp[r*8:(r+1)*8], row)
+			}
+
+			want := make([]float32, 6*8)
+			for c := 0; c < 8; c++ {
+				colIn := []float32{tmp[0*8+c], tmp[1*8+c], tmp[2*8+c], tmp[3*8+c]}
+				colOut := cubic1DRef(colIn, 4, 6, tc.coordMode, float64(tc.coeffA), false)
+				for r := 0; r < 6; r++ {
+					want[r*8+c] = colOut[r]
+				}
+			}
+
+			got := outputs[0].Tensor
+			if !slices.Equal(got.Shape(), []int64{1, 1, 6, 8}) {
+				t.Fatalf("shape = %v, want [1 1 6 8]", got.Shape())
+			}
+
+			gotVals, err := got.Float32Values()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for i := range want {
+				if diff := math.Abs(float64(gotVals[i] - want[i])); diff > 1e-5 {
+					t.Fatalf("index %d: got %g, want %g (diff=%g)", i, gotVals[i], want[i], diff)
+				}
+			}
+		})
+	}
+
+	t.Run("exclude_outside_direct", func(t *testing.T) {
+		got, err := resizeCubic(context.Background(), in1D, []int64{4}, []int64{8}, []float64{2.0}, []bool{true}, "half_pixel", -0.75, true, 8)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		want := cubic1DRef(in1D, 4, 8, "half_pixel", -0.75, true)
+		for i := range want {
+			if diff := math.Abs(float64(got[i] - want[i])); diff > 1e-6 {
+				t.Fatalf("index %d: got %g, want %g", i, got[i], want[i])
+			}
+		}
+	})
 }

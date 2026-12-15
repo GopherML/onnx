@@ -25,10 +25,24 @@ func properties(wires []*onnxpb.StringStringEntryProto) (out []Property, err err
 	return out, nil
 }
 
+func defaultOpset(model *onnxpb.ModelProto) (opset int64) {
+	for _, imported := range model.OpsetImport {
+		if imported != nil && imported.GetDomain() == "" {
+			return imported.GetVersion()
+		}
+	}
+
+	if len(model.OpsetImport) > 0 && model.OpsetImport[0] != nil {
+		return model.OpsetImport[0].GetVersion()
+	}
+
+	return 0
+}
+
 func readMetadata(model *onnxpb.ModelProto) (metadata Metadata, err error) {
 	metadata.Name = model.Graph.GetName()
 	metadata.IRVersion = model.GetIrVersion()
-	metadata.Opset = model.OpsetImport[0].GetVersion()
+	metadata.Opset = defaultOpset(model)
 	metadata.Producer = model.GetProducerName()
 	metadata.ProducerVersion = model.GetProducerVersion()
 	metadata.ModelDomain = model.GetDomain()

@@ -786,10 +786,8 @@ func parseResizeAttributes(node graph.Node, step *Step) (err error) {
 		case "mode":
 			mode := string(attribute.String)
 			switch mode {
-			case "nearest", "linear":
+			case "nearest", "linear", "cubic":
 				step.ResizeMode = mode
-			case "cubic":
-				return fmt.Errorf("%w: Resize mode %q unsupported", graph.ErrUnsupported, mode)
 			default:
 				return fmt.Errorf("%w: invalid Resize mode %q", graph.ErrInvalidModel, mode)
 			}
@@ -991,4 +989,134 @@ func parseQDQAttributes(node graph.Node, step *Step) (err error) {
 	}
 
 	return nil
+}
+
+func inferConvTranspose(node graph.Node, step *Step, inputs []graph.ValueInfo, maxDim int64) (info graph.ValueInfo, err error) {
+	if err = step.ConvTranspose.parse(node); err != nil {
+		return info, err
+	}
+
+	expectedType := tensor.Invalid
+	for slot, input := range inputs {
+		if slot > 0 && step.Inputs[slot] < 0 {
+			continue
+		}
+
+		if input.DataType != tensor.Invalid {
+			if expectedType == tensor.Invalid {
+				expectedType = input.DataType
+			} else if expectedType != input.DataType {
+				return info, fmt.Errorf("%w: ConvTranspose input dtypes must match", graph.ErrInvalidModel)
+			}
+		}
+
+		if !input.ShapeKnown {
+			continue
+		}
+
+		rank := len(input.Dimensions)
+		switch slot {
+		case 0:
+			if rank != 4 {
+				return info, fmt.Errorf("%w: ConvTranspose input rank %d", graph.ErrUnsupported, rank)
+			}
+		case 1:
+			if rank != 4 {
+				return info, fmt.Errorf("%w: ConvTranspose weights rank %d", graph.ErrInvalidModel, rank)
+			}
+		case 2:
+			if rank != 1 {
+				return info, fmt.Errorf("%w: ConvTranspose bias rank %d", graph.ErrInvalidModel, rank)
+			}
+		}
+	}
+
+	if expectedType == tensor.Invalid {
+		expectedType = tensor.Float32
+	}
+
+	info.DataType = expectedType
+	if inputs[0].ShapeKnown {
+		channels := inputs[0].Dimensions[1]
+		if channels.Kind == graph.FixedDimension && (channels.Value <= 0 || channels.Value%step.ConvTranspose.Groups != 0) {
+			return info, fmt.Errorf("%w: ConvTranspose input channels/group", graph.ErrInvalidModel)
+		}
+	}
+
+	var outChannels graph.Dimension
+	if inputs[1].ShapeKnown {
+		weights := inputs[1].Dimensions
+		for _, dim := range weights {
+			if dim.Kind == graph.FixedDimension && dim.Value <= 0 {
+				return info, fmt.Errorf("%w: ConvTranspose weights must be positive", graph.ErrInvalidModel)
+			}
+		}
+
+		if inputs[0].ShapeKnown && inputs[0].Dimensions[1].Kind == graph.FixedDimension && weights[0].Kind == graph.FixedDimension && inputs[0].Dimensions[1].Value != weights[0].Value {
+			return info, fmt.Errorf("%w: ConvTranspose input/weight channels mismatch", graph.ErrInvalidModel)
+		}
+
+		for axis := 0; axis < 2; axis++ {
+			if step.ConvTranspose.KernelSet && weights[axis+2].Kind == graph.FixedDimension && weights[axis+2].Value != step.ConvTranspose.Kernel[axis] {
+				return info, fmt.Errorf("%w: kernel_shape differs from weights", graph.ErrInvalidModel)
+			}
+		}
+
+		if weights[1].Kind == graph.FixedDimension {
+			if weights[1].Value > math.MaxInt64/step.ConvTranspose.Groups {
+				return info, fmt.Errorf("%w: ConvTranspose output channels overflow", graph.ErrInvalidModel)
+			}
+
+			oc := weights[1].Value * step.ConvTranspose.Groups
+			if oc > maxDim {
+				return info, fmt.Errorf("%w: ConvTranspose output channels %d exceeds limit %d", graph.ErrLimit, oc, maxDim)
+			}
+
+			outChannels = fixed(oc)
+			if len(inputs) > 2 && step.Inputs[2] >= 0 && inputs[2].ShapeKnown && inputs[2].Dimensions[0].Kind == graph.FixedDimension && inputs[2].Dimensions[0].Value != oc {
+				return info, fmt.Errorf("%w: ConvTranspose bias must be [C_out]", graph.ErrInvalidModel)
+			}
+		}
+	}
+
+	for axis := 0; axis < 2; axis++ {
+		kernel := step.ConvTranspose.Kernel[axis]
+		if !step.ConvTranspose.KernelSet && inputs[1].ShapeKnown && inputs[1].Dimensions[axis+2].Kind == graph.FixedDimension {
+			kernel = inputs[1].Dimensions[axis+2].Value
+		}
+
+		if kernel > 0 && kernel-1 > (math.MaxInt64-1)/step.ConvTranspose.Dilations[axis] {
+			return info, fmt.Errorf("%w: effective kernel overflow", graph.ErrInvalidModel)
+		}
+	}
+
+	if !inputs[0].ShapeKnown {
+		return info, nil
+	}
+
+	info.ShapeKnown = true
+	info.Dimensions = []graph.Dimension{inputs[0].Dimensions[0], outChannels, {}, {}}
+
+	for axis := 0; axis < 2; axis++ {
+		inDim := inputs[0].Dimensions[axis+2]
+		var kernelDim graph.Dimension
+		if inputs[1].ShapeKnown {
+			kernelDim = inputs[1].Dimensions[axis+2]
+		} else if step.ConvTranspose.KernelSet {
+			kernelDim = fixed(step.ConvTranspose.Kernel[axis])
+		}
+
+		if inDim.Kind != graph.FixedDimension || kernelDim.Kind != graph.FixedDimension {
+			continue
+		}
+
+		outDim, _, _, axisErr := step.ConvTranspose.axisGeometry(axis, inDim.Value, kernelDim.Value, maxDim)
+		if axisErr != nil {
+			return info, axisErr
+		}
+
+		info.Dimensions[axis+2] = fixed(outDim)
+	}
+
+	return info, nil
 }

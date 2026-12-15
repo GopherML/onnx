@@ -12,10 +12,11 @@ func Test_Accepts(t *testing.T) {
 	}
 
 	tests := []testcase{
-		{name: "min_supported", ir: 6, domain: "", opset: 11, expected: true},
+		{name: "min_supported", ir: 4, domain: "", opset: 11, expected: true},
+		{name: "ir5_supported", ir: 5, domain: "", opset: 13, expected: true},
 		{name: "mid_supported", ir: 8, domain: "", opset: 15, expected: true},
 		{name: "max_supported", ir: 10, domain: "", opset: 21, expected: true},
-		{name: "ir_below_min", ir: 5, domain: "", opset: 11, expected: false},
+		{name: "ir_below_min", ir: 3, domain: "", opset: 11, expected: false},
 		{name: "ir_zero", ir: 0, domain: "", opset: 15, expected: false},
 		{name: "ir_negative", ir: -1, domain: "", opset: 15, expected: false},
 		{name: "ir_above_max", ir: 11, domain: "", opset: 21, expected: false},

@@ -271,6 +271,10 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 		return e.evalQDQ(step)
 	}
 
+	if step.Operator == "ConvTranspose" {
+		return e.evalConvTranspose(step)
+	}
+
 	var (
 		backend    *tensor.Tensor
 		extBackend extValue
@@ -312,10 +316,11 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 			}
 
 			var destination *tensor.Tensor
-			if destination, err = e.storage.destination(Float32, cnn.shape, cnn.bytes, 0); err != nil {
+			if destination, err = e.storage.destination(Float32, cnn.shape, cnn.bytes, cnn.workspace); err != nil {
 				return err
 			}
 
+			defer e.budget.releaseWorkspace()
 			if backend, err = cnn.run(e.ctx, destination); err != nil {
 				return err
 			}
@@ -807,6 +812,49 @@ func (e *evaluation) evalQDQ(step operators.Step) (err error) {
 	return nil
 }
 
+func (e *evaluation) evalConvTranspose(step operators.Step) (err error) {
+	inputs, extInputs := e.nodeSlotArguments(step.Inputs)
+	var call *convTransposeCall
+	if call, err = newConvTransposeCall(step, inputs, extInputs, e.plan.limits); err != nil {
+		return err
+	}
+
+	if err = e.storage.reserve(0, call.workspace); err != nil {
+		return err
+	}
+
+	defer e.budget.releaseWorkspace()
+	if err = e.storage.reserve(call.bytes, 0); err != nil {
+		return err
+	}
+
+	var (
+		outNumeric *tensor.Tensor
+		outExt     extValue
+	)
+
+	if outNumeric, outExt, err = call.run(e.ctx); err != nil {
+		return err
+	}
+
+	index := step.Outputs[0]
+	if !outExt.isZero() {
+		if err = e.checkValueShape(e.plan.values[index], outExt.dataType(), outExt.shape(), ErrInvalidModel); err != nil {
+			return operationError("run", err, e.plan.values[index].Name)
+		}
+
+		e.storage.setExt(index, outExt)
+		return nil
+	}
+
+	if err = e.checkValue(e.plan.values[index], outNumeric, ErrInvalidModel); err != nil {
+		return operationError("run", err, e.plan.values[index].Name)
+	}
+
+	e.storage.values[index] = outNumeric
+	return nil
+}
+
 func (e *evaluation) nodeSlotArguments(indices []int) (inputs []*tensor.Tensor, extInputs []extValue) {
 	inputs = e.nodeArguments(len(indices))
 	for slot, valueIndex := range indices {
@@ -860,18 +908,21 @@ func (e *evaluation) checkValueShape(value operators.Value, dataType DataType, s
 		}
 	}
 
-	// Inference can refine away a symbol or unknown axis. Original declarations
-	// still constrain that concrete value and bind symbols for the entire run.
+	// Graph inputs strictly bind and validate symbolic dim_param values across
+	// inputs. Outputs and intermediate value_info declarations still enforce
+	// dtype, rank, and fixed dimensions while permitting reused dim_param names
+	// on downsampled or resized runtime shapes.
+	bindSymbols := value.Input || kind == ErrInvalidArgument
 	for _, declaration := range value.Declarations {
-		if err = e.checkInfo(declaration, dataType, shape, kind); err != nil {
+		if err = e.checkInfo(declaration, dataType, shape, kind, bindSymbols); err != nil {
 			return err
 		}
 	}
 
-	return e.checkInfo(value.Info, dataType, shape, kind)
+	return e.checkInfo(value.Info, dataType, shape, kind, bindSymbols)
 }
 
-func (e *evaluation) checkInfo(info graph.ValueInfo, dataType DataType, shape []int64, kind error) (err error) {
+func (e *evaluation) checkInfo(info graph.ValueInfo, dataType DataType, shape []int64, kind error, bindSymbols bool) (err error) {
 	if err = e.ctx.Err(); err != nil {
 		return err
 	}
@@ -898,7 +949,7 @@ func (e *evaluation) checkInfo(info graph.ValueInfo, dataType DataType, shape []
 			return fmt.Errorf("%w: axis %d size %d, declared %d", kind, axis, size, dimension.Value)
 		}
 
-		if dimension.Kind != graph.SymbolicDimension {
+		if dimension.Kind != graph.SymbolicDimension || !bindSymbols {
 			continue
 		}
 

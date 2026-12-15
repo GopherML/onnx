@@ -27,11 +27,12 @@ func newBuilder(ctx context.Context, model *onnxpb.ModelProto, encodedBytes int6
 		return nil, err
 	}
 
-	if err = validateFeatures(ctx, model.Graph, b.limits, model.OpsetImport[0].GetVersion()); err != nil {
+	opset := defaultOpset(model)
+	if err = validateFeatures(ctx, model.Graph, b.limits, opset); err != nil {
 		return nil, err
 	}
 
-	if err = validateValueCount(ctx, model.Graph, b.limits.MaxValues, model.OpsetImport[0].GetVersion()); err != nil {
+	if err = validateValueCount(ctx, model.Graph, b.limits.MaxValues, opset); err != nil {
 		return nil, err
 	}
 
@@ -245,6 +246,10 @@ func (b *builder) declarations(wires []*onnxpb.ValueInfoProto, required bool, la
 		seen[info.Name] = true
 		valueIndex, exists := b.graph.indices[info.Name]
 		if !exists {
+			if !required {
+				continue
+			}
+
 			return nil, fmt.Errorf("graph %s value %q: %w: no producer", label, info.Name, ErrInvalidModel)
 		}
 
