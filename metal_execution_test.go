@@ -5219,14 +5219,7 @@ func TestMetalPadConvBatchNormFusionParity(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// When the graph output itself stays Float16, publish() flushes the compute
-			// scope and downloadFloat32() submits a GPU Float16->Float32 cast scope.
-			wantSubmits := 1
-			if tc.ap == ActivationFloat16 {
-				wantSubmits = 2
-			}
-
-			if stats.DeviceOps != 1 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != wantSubmits {
+			if stats.DeviceOps != 1 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
 				t.Fatalf("unexpected Pad+Conv+BN Metal stats (%s): %+v", tc.name, stats)
 			}
 
@@ -6173,7 +6166,7 @@ func TestMetalONNX20SingleScopeChain(t *testing.T) {
 		tol         float64
 	}{
 		{"FP32", WeightFloat32, ActivationFloat32, 1, 1e-5},
-		{"FP16_ActFP16", WeightFloat16, ActivationFloat16, 2, 1e-2},
+		{"FP16_ActFP16", WeightFloat16, ActivationFloat16, 1, 1e-2},
 	}
 
 	for _, tc := range cases {
@@ -7518,4 +7511,87 @@ func TestMetalSqrtAndResizeNearest2DParity(t *testing.T) {
 
 		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-5)
 	})
+}
+
+func TestMetalFullActivationFloat16TransformerAndVisionParity(t *testing.T) {
+	requireMetal(t)
+
+	// Exercises MatMul, Add (broadcast bias), LayerNormalization, Silu, Sqrt,
+	// and Softmax end-to-end in ActivationFloat16 with ScopeSubmits=1.
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(17)}},
+		Graph: &onnxpb.GraphProto{
+			Name: proto.String("metal_full_act_fp16_chain"),
+			Input: []*onnxpb.ValueInfoProto{
+				makeFixedFloatValueInfo("x", []int64{1, 4, 8}),
+			},
+			Output: []*onnxpb.ValueInfoProto{
+				makeFixedFloatValueInfo("y", []int64{1, 4, 8}),
+			},
+			Initializer: []*onnxpb.TensorProto{
+				makeFloatInitializer("w", []int64{8, 8}, deterministicFloats(64, 9901)),
+				makeFloatInitializer("b", []int64{8}, deterministicFloats(8, 9902)),
+				makeFloatInitializer("ln_scale", []int64{8}, []float32{1, 1, 1, 1, 1, 1, 1, 1}),
+				makeFloatInitializer("ln_bias", []int64{8}, []float32{0, 0, 0, 0, 0, 0, 0, 0}),
+				makeFloatInitializer("eps_shift", []int64{1}, []float32{2.0}),
+			},
+			Node: []*onnxpb.NodeProto{
+				{Name: proto.String("mm"), OpType: proto.String("MatMul"), Input: []string{"x", "w"}, Output: []string{"mm_out"}},
+				{Name: proto.String("bias"), OpType: proto.String("Add"), Input: []string{"mm_out", "b"}, Output: []string{"b_out"}},
+				{
+					Name:   proto.String("ln"),
+					OpType: proto.String("LayerNormalization"),
+					Input:  []string{"b_out", "ln_scale", "ln_bias"},
+					Output: []string{"ln_out"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(-1)},
+						{Name: proto.String("epsilon"), Type: onnxpb.AttributeProto_FLOAT.Enum(), F: proto.Float32(1e-5)},
+					},
+				},
+				{Name: proto.String("sig"), OpType: proto.String("Sigmoid"), Input: []string{"ln_out"}, Output: []string{"sig_out"}},
+				{Name: proto.String("silu"), OpType: proto.String("Mul"), Input: []string{"ln_out", "sig_out"}, Output: []string{"silu_out"}},
+				{Name: proto.String("shift"), OpType: proto.String("Add"), Input: []string{"silu_out", "eps_shift"}, Output: []string{"pos_out"}},
+				{Name: proto.String("sqrt"), OpType: proto.String("Sqrt"), Input: []string{"pos_out"}, Output: []string{"sqrt_out"}},
+				{
+					Name:   proto.String("sm"),
+					OpType: proto.String("Softmax"),
+					Input:  []string{"sqrt_out"},
+					Output: []string{"y"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(-1)},
+					},
+				},
+			},
+		},
+	}
+
+	data := modelBytes(t, wire)
+	inputs := map[string]*Tensor{
+		"x": floatTensor(t, []int64{1, 4, 8}, deterministicFloats(32, 9903)),
+	}
+
+	cpuOut, err := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gpuSess := modelSession(t, loadedModel(t, data, Options{
+		Execution: ExecutionOptions{
+			Device:              DeviceMetal,
+			WeightPrecision:     WeightFloat16,
+			ActivationPrecision: ActivationFloat16,
+		},
+	}))
+	gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stats, err := gpuSess.GPUStats()
+	if err != nil || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 || stats.HostUploads != 1 || stats.HostDownloads != 1 {
+		t.Fatalf("expected single-Scope ActivationFloat16 residency, got %+v err=%v", stats, err)
+	}
+
+	compareOutputsAgainstCPU(t, cpuOut, gpuOut, 5e-3, 5e-3)
 }

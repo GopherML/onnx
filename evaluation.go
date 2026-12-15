@@ -932,6 +932,10 @@ func (e *evaluation) constantExtValue(constant *graph.Constant) (out extValue, e
 
 func (e *evaluation) publish(indices []int) (outputs []NamedTensor, err error) {
 	if e.metal != nil {
+		if err = e.metal.prepareOutputsForDownload(e, indices); err != nil {
+			return nil, err
+		}
+
 		if err = e.metal.flush(); err != nil {
 			return nil, err
 		}

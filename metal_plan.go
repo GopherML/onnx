@@ -233,7 +233,9 @@ func (p *metalPlan) uploadConstants(
 
 		if usedGeneral[index] {
 			dtype := gpu.Float32
-			if p.options.WeightPrecision != WeightFloat32 && reducedEligible[index] && !needsFloat32[index] && len(shape) >= 1 && len(shape) <= 6 {
+			if p.options.ActivationPrecision == ActivationFloat16 && !needsFloat32[index] && len(uploadShape) >= 1 && len(uploadShape) <= 6 {
+				dtype = gpu.Float16
+			} else if p.options.WeightPrecision != WeightFloat32 && reducedEligible[index] && !needsFloat32[index] && len(shape) >= 1 && len(shape) <= 6 {
 				dtype = p.options.WeightPrecision.gpuDType()
 			}
 
@@ -597,11 +599,14 @@ func (p *metalPlan) classifyStepInputs(
 	needsFloat32 []bool,
 	reducedEligible []bool,
 ) {
+	fp16Act := p.options.ActivationPrecision == ActivationFloat16
 	switch step.Operator {
 	case "MatMul":
 		if left := step.Inputs[0]; left >= 0 {
 			usedGeneral[left] = true
-			needsFloat32[left] = true
+			if !fp16Act {
+				needsFloat32[left] = true
+			}
 		}
 
 		if right := step.Inputs[1]; right >= 0 {
@@ -611,15 +616,18 @@ func (p *metalPlan) classifyStepInputs(
 				usedGeneral[right] = true
 				if constants[right] != nil && constants[right].Rank() >= 2 && constants[right].Rank() <= 6 {
 					reducedEligible[right] = true
-				} else {
+				} else if !fp16Act {
 					needsFloat32[right] = true
 				}
 			}
 		}
 	case "Gemm":
+		gemmNeedsF32 := !fp16Act || (step.Gemm.TransposeA && !step.Gemm.TransposeB)
 		if left := step.Inputs[0]; left >= 0 {
 			usedGeneral[left] = true
-			needsFloat32[left] = true
+			if gemmNeedsF32 {
+				needsFloat32[left] = true
+			}
 		}
 
 		if right := step.Inputs[1]; right >= 0 {
@@ -629,7 +637,7 @@ func (p *metalPlan) classifyStepInputs(
 				usedGeneral[right] = true
 				if constants[right] != nil && constants[right].Rank() == 2 {
 					reducedEligible[right] = true
-				} else {
+				} else if gemmNeedsF32 {
 					needsFloat32[right] = true
 				}
 			}
@@ -638,46 +646,60 @@ func (p *metalPlan) classifyStepInputs(
 		if len(step.Inputs) > 2 && step.Inputs[2] >= 0 {
 			bias := step.Inputs[2]
 			usedGeneral[bias] = true
-			needsFloat32[bias] = true
+			if gemmNeedsF32 {
+				needsFloat32[bias] = true
+			}
 		}
 	case "Add", "Sub", "Mul", "Div":
 		if left := step.Inputs[0]; left >= 0 {
 			usedGeneral[left] = true
-			needsFloat32[left] = true
+			if !fp16Act {
+				needsFloat32[left] = true
+			}
 		}
 
 		if right := step.Inputs[1]; right >= 0 {
 			usedGeneral[right] = true
-			needsFloat32[right] = true
+			if !fp16Act {
+				needsFloat32[right] = true
+			}
 		}
 	case "Relu", "LeakyRelu", "Sigmoid", "Tanh", "Gelu", "Silu", "Sqrt", "Softmax", "Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze",
 		"MaxPool", "AveragePool", "GlobalAveragePool":
 		if input := step.Inputs[0]; input >= 0 {
 			usedGeneral[input] = true
-			needsFloat32[input] = true
+			if !fp16Act {
+				needsFloat32[input] = true
+			}
 		}
 	case "Clip":
 		if input := step.Inputs[0]; input >= 0 {
 			usedGeneral[input] = true
-			needsFloat32[input] = true
+			if !fp16Act {
+				needsFloat32[input] = true
+			}
 		}
 	case "Cast":
 		if step.CastTo == Float32 && step.Inputs[0] >= 0 {
 			input := step.Inputs[0]
 			usedGeneral[input] = true
-			needsFloat32[input] = true
+			if !fp16Act {
+				needsFloat32[input] = true
+			}
 		}
 	case "Conv":
 		if input := step.Inputs[0]; input >= 0 {
 			usedGeneral[input] = true
-			needsFloat32[input] = true
+			if !fp16Act {
+				needsFloat32[input] = true
+			}
 		}
 
 		if weights := step.Inputs[1]; weights >= 0 {
 			usedGeneral[weights] = true
 			if constants[weights] != nil && constants[weights].Rank() == 4 {
 				reducedEligible[weights] = true
-			} else {
+			} else if !fp16Act {
 				needsFloat32[weights] = true
 			}
 		}
@@ -687,28 +709,41 @@ func (p *metalPlan) classifyStepInputs(
 			usedGeneral[bias] = true
 			if constants[bias] != nil && constants[bias].Rank() == 1 {
 				reducedEligible[bias] = true
-			} else {
+			} else if !fp16Act {
 				needsFloat32[bias] = true
 			}
 		}
-	case "BatchNormalization", "Concat":
+	case "BatchNormalization":
+		for slot, input := range step.Inputs {
+			if input >= 0 {
+				usedGeneral[input] = true
+				if slot > 0 || !fp16Act {
+					needsFloat32[input] = true
+				}
+			}
+		}
+	case "Concat":
 		for _, input := range step.Inputs {
 			if input >= 0 {
 				usedGeneral[input] = true
-				needsFloat32[input] = true
+				if !fp16Act {
+					needsFloat32[input] = true
+				}
 			}
 		}
 	case "LayerNormalization":
 		if input := step.Inputs[0]; input >= 0 {
 			usedGeneral[input] = true
-			needsFloat32[input] = true
+			if !fp16Act {
+				needsFloat32[input] = true
+			}
 		}
 
 		if scale := step.Inputs[1]; scale >= 0 {
 			usedGeneral[scale] = true
 			if constants[scale] != nil && constants[scale].Rank() == 1 {
 				reducedEligible[scale] = true
-			} else {
+			} else if !fp16Act {
 				needsFloat32[scale] = true
 			}
 		}
@@ -718,7 +753,7 @@ func (p *metalPlan) classifyStepInputs(
 			usedGeneral[bias] = true
 			if constants[bias] != nil && constants[bias].Rank() == 1 {
 				reducedEligible[bias] = true
-			} else {
+			} else if !fp16Act {
 				needsFloat32[bias] = true
 			}
 		}
@@ -728,14 +763,16 @@ func (p *metalPlan) classifyStepInputs(
 			usedGeneral[data] = true
 			if step.Axis == 0 && constants[data] != nil && constants[data].Rank() == 2 {
 				reducedEligible[data] = true
-			} else {
+			} else if !fp16Act {
 				needsFloat32[data] = true
 			}
 		}
 	case "Expand", "Split", "ReduceMean", "Pow", "Resize", "Slice":
 		if len(step.Inputs) > 0 && step.Inputs[0] >= 0 {
 			usedGeneral[step.Inputs[0]] = true
-			needsFloat32[step.Inputs[0]] = true
+			if !fp16Act {
+				needsFloat32[step.Inputs[0]] = true
+			}
 		}
 	}
 }
@@ -870,9 +907,20 @@ func (p *metalPlan) computeActivationFloat32Needs(
 			} else if len(step.Inputs) > 2 && step.Inputs[2] >= 0 && p.weights[step.Inputs[2]] == nil {
 				needs[step.Inputs[2]] = true
 			}
-		case "Relu", "LeakyRelu", "MaxPool", "AveragePool", "GlobalAveragePool",
-			"Concat", "Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze", "Identity":
+		case "Relu", "LeakyRelu", "Sigmoid", "Tanh", "Gelu", "Silu", "Sqrt",
+			"Softmax", "LayerNormalization", "MaxPool", "AveragePool", "GlobalAveragePool",
+			"Concat", "Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze", "Identity",
+			"Add", "Sub", "Mul", "Div", "Gather", "Expand", "Split", "ReduceMean", "Pow", "Resize", "Slice",
+			"MatMul":
 			continue
+		case "Gemm":
+			if step.Gemm.TransposeA && !step.Gemm.TransposeB {
+				for _, idx := range step.Inputs {
+					if idx >= 0 {
+						needs[idx] = true
+					}
+				}
+			}
 		case "Clip":
 			for slot := 1; slot < len(step.Inputs); slot++ {
 				if idx := step.Inputs[slot]; idx >= 0 && constants[idx] == nil {
@@ -882,16 +930,6 @@ func (p *metalPlan) computeActivationFloat32Needs(
 		case "Cast":
 			if step.CastTo != Float32 && len(step.Inputs) > 0 && step.Inputs[0] >= 0 {
 				needs[step.Inputs[0]] = true
-			}
-		case "Add":
-			if len(step.Inputs) == 2 && sameDeclaredShape(values, step.Inputs[0], step.Inputs[1]) {
-				continue
-			}
-
-			for _, idx := range step.Inputs {
-				if idx >= 0 {
-					needs[idx] = true
-				}
 			}
 		default:
 			for _, idx := range step.Inputs {
