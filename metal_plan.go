@@ -44,6 +44,16 @@ func newMetalPlan(
 	p.foldedBNStep = make(map[int]int)
 	p.fusedTransposeStep = make(map[int]fusedTransposeInfo)
 	p.fusedMatMulStep = make(map[int]int)
+	p.fusedConvAct = make(map[int]fusedConvActInfo)
+	p.fusedConvActStep = make(map[int]int)
+	p.fusedLNChFirst = make(map[int]fusedLNChFirstInfo)
+	p.fusedLNChFirstSkip = make(map[int]int)
+	p.fusedLNChFirstFinal = make(map[int]int)
+	p.fusedSDPA = make(map[int]fusedSDPAInfo)
+	p.fusedSDPASkip = make(map[int]int)
+	p.fusedSDPAFinal = make(map[int]int)
+	p.fusedSDPATransposeSkip = make(map[int]int)
+	p.fusedSDPATransposeRewrite = make(map[int][]int64)
 	p.scalarFloat32Constants = make(map[int]float32)
 	p.stats = GPUStats{
 		Active:              true,
@@ -74,18 +84,28 @@ type fusedTransposeInfo struct {
 // metalPlan owns the immutable Metal device handle and pre-uploaded constant
 // weights shared across sessions of one loaded Model.
 type metalPlan struct {
-	device                 *gpu.Device
-	options                ExecutionOptions
-	weights                map[int]*gpu.Tensor
-	transposedWeights      map[int]*gpu.Tensor
-	foldedConvs            map[int]foldedConv
-	foldedBNStep           map[int]int
-	fusedTransposeStep     map[int]fusedTransposeInfo
-	fusedMatMulStep        map[int]int
-	scalarFloat32Constants map[int]float32
-	activationNeedsFloat32 []bool
-	allConsumersCPUOnly    []bool
-	stats                  GPUStats
+	device                    *gpu.Device
+	options                   ExecutionOptions
+	weights                   map[int]*gpu.Tensor
+	transposedWeights         map[int]*gpu.Tensor
+	foldedConvs               map[int]foldedConv
+	foldedBNStep              map[int]int
+	fusedTransposeStep        map[int]fusedTransposeInfo
+	fusedMatMulStep           map[int]int
+	fusedConvAct              map[int]fusedConvActInfo
+	fusedConvActStep          map[int]int
+	fusedLNChFirst            map[int]fusedLNChFirstInfo
+	fusedLNChFirstSkip        map[int]int
+	fusedLNChFirstFinal       map[int]int
+	fusedSDPA                 map[int]fusedSDPAInfo
+	fusedSDPASkip             map[int]int
+	fusedSDPAFinal            map[int]int
+	fusedSDPATransposeSkip    map[int]int
+	fusedSDPATransposeRewrite map[int][]int64
+	scalarFloat32Constants    map[int]float32
+	activationNeedsFloat32    []bool
+	allConsumersCPUOnly       []bool
+	stats                     GPUStats
 }
 
 func (p *metalPlan) uploadConstants(
@@ -261,6 +281,10 @@ func (p *metalPlan) uploadConstants(
 			p.transposedWeights[index] = weightT
 			p.recordWeight(weightT, uint64(len(transposed))*4)
 		}
+	}
+
+	if err = p.detectPhaseBFusions(ctx, values, steps, constants, lifetimes, outputNames); err != nil {
+		return err
 	}
 
 	if p.options.ActivationPrecision == ActivationFloat16 {
@@ -830,6 +854,18 @@ func (p *metalPlan) close() (err error) {
 		}
 
 		delete(p.foldedConvs, index)
+	}
+
+	for index, ln := range p.fusedLNChFirst {
+		if ln.weight != nil {
+			err = errors.Join(err, ln.weight.Close())
+		}
+
+		if ln.bias != nil {
+			err = errors.Join(err, ln.bias.Close())
+		}
+
+		delete(p.fusedLNChFirst, index)
 	}
 
 	if p.device != nil {

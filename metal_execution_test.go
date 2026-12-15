@@ -2611,8 +2611,9 @@ func TestMetalLifetimePoolingMemoryReduction(t *testing.T) {
 
 		// Before ONNX-06: 26 buffers, 548,864 bytes.
 		// After ONNX-06: 9 buffers (-65.4%), 229,376 bytes (-58.2%).
-		if sStats.ActivationBuffers != 9 || sStats.ActivationBytes != 229376 {
-			t.Fatalf("expected 9 pooled buffers / 229376 bytes on Transformer block, got %d / %d", sStats.ActivationBuffers, sStats.ActivationBytes)
+		// After Phase B fused SDPA: 7 buffers (-73.1%), 212,992 bytes (-61.2%).
+		if sStats.ActivationBuffers != 7 || sStats.ActivationBytes != 212992 {
+			t.Fatalf("expected 7 pooled buffers / 212992 bytes on Transformer block, got %d / %d", sStats.ActivationBuffers, sStats.ActivationBytes)
 		}
 
 		if sStats.HostFallbackOps != 0 || sStats.ScopeSubmits != 1 {
@@ -3206,7 +3207,7 @@ func TestMetalGeluTransformerBlockParity(t *testing.T) {
 						t.Fatal(statsErr)
 					}
 
-					if sessStats.DeviceOps != 29 || sessStats.HostFallbackOps != 0 || sessStats.ScopeSubmits != 1 || sessStats.HostDownloads != 1 {
+					if sessStats.DeviceOps != 26 || sessStats.HostFallbackOps != 0 || sessStats.ScopeSubmits != 1 || sessStats.HostDownloads != 1 {
 						t.Fatalf("expected 100%% resident 1-Scope opset-20 GELU Transformer block, got %+v", sessStats)
 					}
 
@@ -3297,16 +3298,15 @@ func TestMetalTransposeMatMulFusionParity(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// 5 graph ops (Transpose, MatMul, Mul, Softmax, MatMul) fuse to 4 DeviceOps
-		// (Transpose [0,1,3,2] eliminated via BatchedMatMulRightTranspose).
-		if sStats.DeviceOps != 4 || sStats.HostFallbackOps != 0 || sStats.ScopeSubmits != 1 || sStats.HostDownloads != 1 {
-			t.Fatalf("expected 4 fused DeviceOps in 1 scope with 0 fallbacks, got %+v", sStats)
+		// 5 graph ops (Transpose, MatMul, Mul, Softmax, MatMul) fuse to 1 SDPA DeviceOp
+		// with zero [B,H,S,S] or [B,H,D,S] intermediate buffers.
+		if sStats.DeviceOps != 1 || sStats.HostFallbackOps != 0 || sStats.ScopeSubmits != 1 || sStats.HostDownloads != 1 {
+			t.Fatalf("expected 1 fused SDPA DeviceOp in 1 scope with 0 fallbacks, got %+v", sStats)
 		}
 
-		// 3 uploaded inputs (q, k, v) + 2 pooled [B,H,S,S] buffers (scores/scaled/probs) + 1 output = 6 buffers
-		// (no [B,H,D,S] intermediate buffer allocated for K^T).
-		if sStats.ActivationBuffers != 6 {
-			t.Fatalf("expected 6 activation buffers (no K^T intermediate buffer), got %+v", sStats)
+		// 3 uploaded inputs (q, k, v) + 1 output = 4 buffers (zero intermediate buffers).
+		if sStats.ActivationBuffers != 4 {
+			t.Fatalf("expected 4 activation buffers (zero intermediate buffers), got %+v", sStats)
 		}
 
 		compareOutputsAgainstCPU(t, cpuOutputs, gpuOutputs, 1e-5, 1e-5)
@@ -4369,7 +4369,7 @@ func TestMetalDecomposedTransformerBlockFusion(t *testing.T) {
 			}
 
 			stats, statsErr := gpuSess.GPUStats()
-			if statsErr != nil || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 || stats.DeviceOps != 29 {
+			if statsErr != nil || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 || stats.DeviceOps != 26 {
 				t.Fatalf("unexpected Metal decomposed transformer stats (%s): %+v err=%v", prec.name, stats, statsErr)
 			}
 
@@ -7594,4 +7594,200 @@ func TestMetalFullActivationFloat16TransformerAndVisionParity(t *testing.T) {
 	}
 
 	compareOutputsAgainstCPU(t, cpuOut, gpuOut, 5e-3, 5e-3)
+}
+
+func TestMetalPhaseBFusionsConvActChannelFirstLNAndSDPA(t *testing.T) {
+	requireMetal(t)
+
+	t.Run("conv_fused_silu_and_relu", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("metal_conv_fused_silu"),
+				Input: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("x", []int64{1, 4, 8, 8}),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("y", []int64{1, 8, 8, 8}),
+				},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("w1", []int64{8, 4, 3, 3}, deterministicFloats(8*4*9, 1001)),
+					makeFloatInitializer("b1", []int64{8}, deterministicFloats(8, 1002)),
+					makeFloatInitializer("w2", []int64{8, 8, 1, 1}, deterministicFloats(64, 1003)),
+					makeFloatInitializer("b2", []int64{8}, deterministicFloats(8, 1004)),
+				},
+				Node: []*onnxpb.NodeProto{
+					{
+						Name:   proto.String("c1"),
+						OpType: proto.String("Conv"),
+						Input:  []string{"x", "w1", "b1"},
+						Output: []string{"c1_out"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("pads"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1, 1, 1, 1}},
+						},
+					},
+					{Name: proto.String("sig"), OpType: proto.String("Sigmoid"), Input: []string{"c1_out"}, Output: []string{"s1"}},
+					{Name: proto.String("silu"), OpType: proto.String("Mul"), Input: []string{"c1_out", "s1"}, Output: []string{"a1"}},
+					{Name: proto.String("c2"), OpType: proto.String("Conv"), Input: []string{"a1", "w2", "b2"}, Output: []string{"c2_out"}},
+					{Name: proto.String("relu"), OpType: proto.String("Relu"), Input: []string{"c2_out"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		inputs := map[string]*Tensor{
+			"x": floatTensor(t, []int64{1, 4, 8, 8}, deterministicFloats(4*64, 1005)),
+		}
+		cpuOut, err := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuModel := loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}})
+		if len(gpuModel.plan.metal.fusedConvAct) != 2 {
+			t.Fatalf("expected 2 fused Conv+Act pairs, got %d", len(gpuModel.plan.metal.fusedConvAct))
+		}
+		gpuOut, err := modelSession(t, gpuModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-5)
+	})
+
+	t.Run("channel_first_layernorm_fusion", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("metal_chfirst_ln"),
+				Input: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("x", []int64{1, 8, 4, 4}),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("y", []int64{1, 8, 4, 4}),
+				},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("two", nil, []float32{2.0}),
+					makeFloatInitializer("eps", nil, []float32{1e-6}),
+					makeFloatInitializer("w", []int64{8, 1, 1}, deterministicFloats(8, 1101)),
+					makeFloatInitializer("b", []int64{8, 1, 1}, deterministicFloats(8, 1102)),
+				},
+				Node: []*onnxpb.NodeProto{
+					{
+						Name: proto.String("m1"), OpType: proto.String("ReduceMean"), Input: []string{"x"}, Output: []string{"mean"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("axes"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1}},
+							{Name: proto.String("keepdims"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)},
+						},
+					},
+					{Name: proto.String("sub"), OpType: proto.String("Sub"), Input: []string{"x", "mean"}, Output: []string{"diff"}},
+					{Name: proto.String("pow"), OpType: proto.String("Pow"), Input: []string{"diff", "two"}, Output: []string{"sq"}},
+					{
+						Name: proto.String("m2"), OpType: proto.String("ReduceMean"), Input: []string{"sq"}, Output: []string{"var"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("axes"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1}},
+							{Name: proto.String("keepdims"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)},
+						},
+					},
+					{Name: proto.String("add_eps"), OpType: proto.String("Add"), Input: []string{"var", "eps"}, Output: []string{"veps"}},
+					{Name: proto.String("sqrt"), OpType: proto.String("Sqrt"), Input: []string{"veps"}, Output: []string{"std"}},
+					{Name: proto.String("div"), OpType: proto.String("Div"), Input: []string{"diff", "std"}, Output: []string{"norm"}},
+					{Name: proto.String("mul"), OpType: proto.String("Mul"), Input: []string{"w", "norm"}, Output: []string{"scaled"}},
+					{Name: proto.String("add_b"), OpType: proto.String("Add"), Input: []string{"scaled", "b"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		inputs := map[string]*Tensor{
+			"x": floatTensor(t, []int64{1, 8, 4, 4}, deterministicFloats(8*16, 1103)),
+		}
+		cpuOut, err := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuModel := loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat16, ActivationPrecision: ActivationFloat16}})
+		if len(gpuModel.plan.metal.fusedLNChFirst) != 1 {
+			t.Fatalf("expected 1 fused channel-first LayerNorm, got %d", len(gpuModel.plan.metal.fusedLNChFirst))
+		}
+		gpuSess := modelSession(t, gpuModel)
+		gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stats, err := gpuSess.GPUStats()
+		if err != nil || stats.DeviceOps != 1 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
+			t.Fatalf("expected 1 fused DeviceOp and 1 ScopeSubmit, got %+v err=%v", stats, err)
+		}
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 5e-3, 5e-3)
+	})
+
+	t.Run("sdpa_fusion_with_mask", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("metal_sdpa_fusion"),
+				Input: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("q", []int64{1, 4, 8, 16}),
+					makeFixedFloatValueInfo("k", []int64{1, 4, 8, 16}),
+					makeFixedFloatValueInfo("v", []int64{1, 4, 8, 16}),
+					makeFixedFloatValueInfo("mask", []int64{1, 1, 1, 8}),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("y", []int64{1, 4, 8, 16}),
+				},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("scale_div", nil, []float32{4.0}),
+				},
+				Node: []*onnxpb.NodeProto{
+					{
+						Name: proto.String("tr_k"), OpType: proto.String("Transpose"), Input: []string{"k"}, Output: []string{"kt"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{0, 1, 3, 2}},
+						},
+					},
+					{Name: proto.String("mm1"), OpType: proto.String("MatMul"), Input: []string{"q", "kt"}, Output: []string{"scores"}},
+					{Name: proto.String("div"), OpType: proto.String("Div"), Input: []string{"scores", "scale_div"}, Output: []string{"scaled"}},
+					{Name: proto.String("add_m"), OpType: proto.String("Add"), Input: []string{"scaled", "mask"}, Output: []string{"masked"}},
+					{
+						Name: proto.String("sm"), OpType: proto.String("Softmax"), Input: []string{"masked"}, Output: []string{"probs"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(-1)},
+						},
+					},
+					{Name: proto.String("mm2"), OpType: proto.String("MatMul"), Input: []string{"probs", "v"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		inputs := map[string]*Tensor{
+			"q":    floatTensor(t, []int64{1, 4, 8, 16}, deterministicFloats(4*8*16, 1201)),
+			"k":    floatTensor(t, []int64{1, 4, 8, 16}, deterministicFloats(4*8*16, 1202)),
+			"v":    floatTensor(t, []int64{1, 4, 8, 16}, deterministicFloats(4*8*16, 1203)),
+			"mask": floatTensor(t, []int64{1, 1, 1, 8}, []float32{0, 0, 0, 0, 0, 0, -10000, -10000}),
+		}
+		cpuOut, err := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuModel := loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}})
+		if len(gpuModel.plan.metal.fusedSDPA) != 1 {
+			t.Fatalf("expected 1 fused SDPA block, got %d", len(gpuModel.plan.metal.fusedSDPA))
+		}
+		gpuSess := modelSession(t, gpuModel)
+		gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stats, err := gpuSess.GPUStats()
+		if err != nil || stats.DeviceOps != 1 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
+			t.Fatalf("expected 1 fused SDPA DeviceOp and 1 ScopeSubmit, got %+v err=%v", stats, err)
+		}
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-5)
+	})
 }
