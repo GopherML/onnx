@@ -463,7 +463,7 @@ func TestMetalEvaluationPureGoHelpersAndFallbacks(t *testing.T) {
 		{Operator: "Concat", Axis: 0, Inputs: []int{0, 1}, Outputs: []int{4}},
 		{Operator: "Expand", Inputs: []int{0, 0}, Outputs: []int{4}},
 		{Operator: "Split", SchemaVersion: 13, Axis: 0, Inputs: []int{0}, Outputs: []int{4}},
-		{Operator: "ReduceMean", SchemaVersion: 11, Axes: []int64{0, 1}, Inputs: []int{1}, Outputs: []int{4}},
+		{Operator: "ReduceMean", SchemaVersion: 11, Axes: []int64{0, 1}, Inputs: []int{0}, Outputs: []int{4}},
 		{Operator: "Slice", Inputs: []int{0, 0, 0}, Outputs: []int{4}},
 	}
 
@@ -479,11 +479,11 @@ func TestMetalEvaluationPureGoHelpersAndFallbacks(t *testing.T) {
 		t.Fatal("expected Split-18 mismatch false")
 	}
 
-	if ax, ok := resolveSingleReduceMeanAxis(eval, operators.Step{Operator: "ReduceMean", SchemaVersion: 11, Axes: []int64{-1}}, 3); !ok || ax != 2 {
-		t.Fatalf("resolveSingleReduceMeanAxis(-1) = (%d, %v)", ax, ok)
+	if first, last, ok := resolveContiguousReduceMeanAxes(eval, operators.Step{Operator: "ReduceMean", SchemaVersion: 11, Axes: []int64{-1}}, 3); !ok || first != 2 || last != 2 {
+		t.Fatalf("resolveContiguousReduceMeanAxes(-1) = (%d, %d, %v)", first, last, ok)
 	}
 
-	if _, ok := resolveSingleReduceMeanAxis(eval, operators.Step{Operator: "ReduceMean", SchemaVersion: 18, Inputs: []int{1, 5}}, 3); ok {
+	if _, _, ok := resolveContiguousReduceMeanAxes(eval, operators.Step{Operator: "ReduceMean", SchemaVersion: 18, Inputs: []int{1, 5}}, 3); ok {
 		t.Fatal("expected ReduceMean-18 missing axes tensor false")
 	}
 
@@ -1059,7 +1059,7 @@ func TestMetalPlanAndEvaluationExtraPureGoPaths(t *testing.T) {
 		t.Fatal("expected zero split size false")
 	}
 
-	if _, ok := resolveSingleReduceMeanAxis(eval, operators.Step{Operator: "ReduceMean", SchemaVersion: 18, Inputs: []int{0, 3}}, 2); !ok {
+	if _, _, ok := resolveContiguousReduceMeanAxes(eval, operators.Step{Operator: "ReduceMean", SchemaVersion: 18, Inputs: []int{0, 3}}, 2); !ok {
 		t.Fatal("expected ReduceMean-18 single axis true")
 	}
 

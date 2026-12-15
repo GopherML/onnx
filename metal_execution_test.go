@@ -5758,12 +5758,23 @@ func TestMetalReduceMeanParity(t *testing.T) {
 			wantSubmits:  1,
 		},
 		{
-			name:         "fallback_multi_axis",
+			name:         "contiguous_multi_axis_metal",
 			opset:        20,
 			inShape:      []int64{2, 4, 8},
 			axes:         []int64{1, 2},
 			keepdims:     0,
 			outShape:     []int64{2},
+			wantDevice:   1,
+			wantFallback: 0,
+			wantSubmits:  1,
+		},
+		{
+			name:         "fallback_noncontiguous_multi_axis",
+			opset:        20,
+			inShape:      []int64{2, 4, 8},
+			axes:         []int64{0, 2},
+			keepdims:     0,
+			outShape:     []int64{4},
 			wantDevice:   0,
 			wantFallback: 1,
 			wantSubmits:  0,
@@ -7316,6 +7327,65 @@ func TestMetalSiluFusionParity(t *testing.T) {
 	stats, err := gpuSess.GPUStats()
 	if err != nil || stats.DeviceOps != 1 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
 		t.Fatalf("expected 1 fused SiLU DeviceOp and 1 ScopeSubmit, got %+v err=%v", stats, err)
+	}
+
+	compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-5)
+}
+
+func TestMetalContiguousReduceMeanAndPowFastPath(t *testing.T) {
+	requireMetal(t)
+
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(17)}},
+		Graph: &onnxpb.GraphProto{
+			Name: proto.String("metal_contig_reducemean_pow"),
+			Input: []*onnxpb.ValueInfoProto{
+				makeFixedFloatValueInfo("x", []int64{2, 8, 6, 6}),
+			},
+			Output: []*onnxpb.ValueInfoProto{
+				makeFixedFloatValueInfo("y", []int64{2, 8}),
+			},
+			Initializer: []*onnxpb.TensorProto{
+				makeFloatInitializer("two", nil, []float32{2.0}),
+				makeFloatInitializer("one", nil, []float32{1.0}),
+			},
+			Node: []*onnxpb.NodeProto{
+				{Name: proto.String("pow2"), OpType: proto.String("Pow"), Input: []string{"x", "two"}, Output: []string{"sq"}},
+				{Name: proto.String("pow1"), OpType: proto.String("Pow"), Input: []string{"sq", "one"}, Output: []string{"sq1"}},
+				{
+					Name:   proto.String("rm"),
+					OpType: proto.String("ReduceMean"),
+					Input:  []string{"sq1"},
+					Output: []string{"y"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("axes"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{-2, -1}},
+						{Name: proto.String("keepdims"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(0)},
+					},
+				},
+			},
+		},
+	}
+
+	data := modelBytes(t, wire)
+	inputs := map[string]*Tensor{
+		"x": floatTensor(t, []int64{2, 8, 6, 6}, deterministicFloats(2*8*6*6, 9701)),
+	}
+
+	cpuOut, err := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gpuSess := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+	gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stats, err := gpuSess.GPUStats()
+	if err != nil || stats.DeviceOps != 3 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
+		t.Fatalf("expected 3 DeviceOps, 0 fallback, 1 ScopeSubmit, got %+v err=%v", stats, err)
 	}
 
 	compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-5)
