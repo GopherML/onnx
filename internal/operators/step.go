@@ -8,7 +8,7 @@ import (
 )
 
 // fixedStepBytes bounds scalar payload, including both CNN configs and version flags.
-const fixedStepBytes int64 = 288
+const fixedStepBytes int64 = 296
 
 // Step identifies a resolved node and value-table slots. Empty optional slots
 // use -1. Gemm coefficients and Softmax axis contain resolved ONNX defaults.
@@ -62,6 +62,7 @@ type Step struct {
 	ResizeKeepAspectRatio    string
 	ResizeCubicCoeffA        float32
 	ResizeExtrapolationValue float32
+	QDQOutputDType           int64
 }
 
 func (s Step) clone() (out Step) {

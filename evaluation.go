@@ -147,7 +147,13 @@ func (e *evaluation) bind(inputs map[string]*Tensor) (err error) {
 			}
 
 			backend = provided.value
-			extBackend = extValue{bools: provided.bools, int32s: provided.int32s, float16s: provided.float16s}
+			extBackend = extValue{
+				bools:    provided.bools,
+				int32s:   provided.int32s,
+				float16s: provided.float16s,
+				int8s:    provided.int8s,
+				uint8s:   provided.uint8s,
+			}
 		} else if value.Default != nil {
 			if isExtDataType(value.Default.DataType()) {
 				if extBackend, err = e.constantExtValue(value.Default); err != nil {
@@ -259,6 +265,10 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 
 	if step.Operator == "Resize" {
 		return e.evalResize(step)
+	}
+
+	if step.Operator == "QuantizeLinear" || step.Operator == "DequantizeLinear" {
+		return e.evalQDQ(step)
 	}
 
 	var (
@@ -754,6 +764,49 @@ func (e *evaluation) evalResize(step operators.Step) (err error) {
 	return nil
 }
 
+func (e *evaluation) evalQDQ(step operators.Step) (err error) {
+	inputs, extInputs := e.nodeSlotArguments(step.Inputs)
+	var call *qdqCall
+	if call, err = newQDQCall(step, inputs, extInputs, e.plan.limits); err != nil {
+		return err
+	}
+
+	if err = e.storage.reserve(0, call.workspace); err != nil {
+		return err
+	}
+
+	defer e.budget.releaseWorkspace()
+	if err = e.storage.reserve(call.bytes, 0); err != nil {
+		return err
+	}
+
+	var (
+		outNumeric *tensor.Tensor
+		outExt     extValue
+	)
+
+	if outNumeric, outExt, err = call.run(e.ctx); err != nil {
+		return err
+	}
+
+	index := step.Outputs[0]
+	if !outExt.isZero() {
+		if err = e.checkValueShape(e.plan.values[index], outExt.dataType(), outExt.shape(), ErrInvalidModel); err != nil {
+			return operationError("run", err, e.plan.values[index].Name)
+		}
+
+		e.storage.setExt(index, outExt)
+		return nil
+	}
+
+	if err = e.checkValue(e.plan.values[index], outNumeric, ErrInvalidModel); err != nil {
+		return operationError("run", err, e.plan.values[index].Name)
+	}
+
+	e.storage.values[index] = outNumeric
+	return nil
+}
+
 func (e *evaluation) nodeSlotArguments(indices []int) (inputs []*tensor.Tensor, extInputs []extValue) {
 	inputs = e.nodeArguments(len(indices))
 	for slot, valueIndex := range indices {
@@ -917,6 +970,24 @@ func (e *evaluation) constantExtValue(constant *graph.Constant) (out extValue, e
 		}
 
 		if out.float16s, err = newScalarTensor(Float16, shape, bits); err != nil {
+			return out, err
+		}
+	case Int8:
+		var values []int8
+		if values, err = constant.Int8Values(); err != nil {
+			return out, err
+		}
+
+		if out.int8s, err = newScalarTensor(Int8, shape, values); err != nil {
+			return out, err
+		}
+	case Uint8:
+		var values []uint8
+		if values, err = constant.Uint8Values(); err != nil {
+			return out, err
+		}
+
+		if out.uint8s, err = newScalarTensor(Uint8, shape, values); err != nil {
 			return out, err
 		}
 	default:

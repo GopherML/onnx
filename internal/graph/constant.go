@@ -28,6 +28,8 @@ func newConstant(ctx context.Context, decoder *decode.TensorDecoder, wire *onnxp
 		c.bools = decoded.Bools
 		c.int32s = decoded.Int32s
 		c.float16s = decoded.Float16s
+		c.int8s = decoded.Int8s
+		c.uint8s = decoded.Uint8s
 	}
 
 	c.name = wire.GetName()
@@ -102,6 +104,28 @@ func NewFloat16Constant(name string, shape []int64, bits []uint16) (out *Constan
 	return &c
 }
 
+// NewInt8Constant wraps owned int8 shape and values as an immutable Constant.
+func NewInt8Constant(name string, shape []int64, values []int8) (out *Constant) {
+	var c Constant
+	c.name = name
+	c.dataType = Int8
+	c.extShape = make([]int64, len(shape))
+	copy(c.extShape, shape)
+	c.int8s = slices.Clone(values)
+	return &c
+}
+
+// NewUint8Constant wraps owned uint8 shape and values as an immutable Constant.
+func NewUint8Constant(name string, shape []int64, values []uint8) (out *Constant) {
+	var c Constant
+	c.name = name
+	c.dataType = Uint8
+	c.extShape = make([]int64, len(shape))
+	copy(c.extShape, shape)
+	c.uint8s = slices.Clone(values)
+	return &c
+}
+
 // Constant owns an immutable decoded tensor. Execution may borrow it only as a
 // read-only source; writable consumers must Clone and budget the copy first.
 // Typed accessors also copy and require budgeted snapshots.
@@ -115,6 +139,8 @@ type Constant struct {
 	bools     []bool
 	int32s    []int32
 	float16s  []uint16
+	int8s     []int8
+	uint8s    []uint8
 }
 
 // Name returns the initializer or optional attribute tensor label.
@@ -157,6 +183,10 @@ func (c *Constant) Len() (elements int64) {
 		return int64(len(c.int32s))
 	case Float16:
 		return int64(len(c.float16s))
+	case Int8:
+		return int64(len(c.int8s))
+	case Uint8:
+		return int64(len(c.uint8s))
 	default:
 		return 0
 	}
@@ -186,6 +216,10 @@ func (c *Constant) ByteSize() (bytes int64) {
 		return int64(len(c.int32s)) * 4
 	case Float16:
 		return int64(len(c.float16s)) * 2
+	case Int8:
+		return int64(len(c.int8s))
+	case Uint8:
+		return int64(len(c.uint8s))
 	default:
 		return 0
 	}
@@ -236,6 +270,24 @@ func (c *Constant) Float16Values() (bits []uint16, err error) {
 	return slices.Clone(c.float16s), nil
 }
 
+// Int8Values returns an owned int8 snapshot.
+func (c *Constant) Int8Values() (values []int8, err error) {
+	if c.dataType != Int8 {
+		return nil, fmt.Errorf("tensor: int8 values requested from data type %d", c.DataType())
+	}
+
+	return slices.Clone(c.int8s), nil
+}
+
+// Uint8Values returns an owned uint8 snapshot.
+func (c *Constant) Uint8Values() (values []uint8, err error) {
+	if c.dataType != Uint8 {
+		return nil, fmt.Errorf("tensor: uint8 values requested from data type %d", c.DataType())
+	}
+
+	return slices.Clone(c.uint8s), nil
+}
+
 // Clone returns independent backend storage for a budgeted consumer.
 func (c *Constant) Clone() (out *tensor.Tensor, err error) {
 	if c.value == nil {
@@ -248,5 +300,5 @@ func (c *Constant) Clone() (out *tensor.Tensor, err error) {
 // Borrow returns the retained tensor for read-only execution. Consumers must
 // never write to it, use it as a destination, or place it in reusable storage.
 // Keeping the returned pointer retains its storage independently of the graph.
-// Returns nil for extended constants (bool, int32, float16).
+// Returns nil for extended constants (bool, int32, float16, int8, uint8).
 func (c *Constant) Borrow() (out *tensor.Tensor) { return c.value }

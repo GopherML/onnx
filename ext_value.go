@@ -8,19 +8,21 @@ import (
 )
 
 func isExtDataType(dataType DataType) (ext bool) {
-	return dataType == Bool || dataType == Int32 || dataType == Float16
+	return dataType == Bool || dataType == Int32 || dataType == Float16 || dataType == Int8 || dataType == Uint8
 }
 
-// extValue wraps non-neuralnetwork backend tensor storage (Bool, Int32, Float16)
+// extValue wraps non-neuralnetwork backend tensor storage (Bool, Int32, Float16, Int8, Uint8)
 // uniformly across runtime evaluation, storage retirement, and operators.
 type extValue struct {
 	bools    *boolTensor
 	int32s   *scalarTensor[int32]
 	float16s *scalarTensor[uint16]
+	int8s    *scalarTensor[int8]
+	uint8s   *scalarTensor[uint8]
 }
 
 func (v extValue) isZero() (zero bool) {
-	return v.bools == nil && v.int32s == nil && v.float16s == nil
+	return v.bools == nil && v.int32s == nil && v.float16s == nil && v.int8s == nil && v.uint8s == nil
 }
 
 func (v extValue) dataType() (dataType DataType) {
@@ -31,6 +33,10 @@ func (v extValue) dataType() (dataType DataType) {
 		return Int32
 	case v.float16s != nil:
 		return Float16
+	case v.int8s != nil:
+		return Int8
+	case v.uint8s != nil:
+		return Uint8
 	default:
 		return Invalid
 	}
@@ -44,6 +50,10 @@ func (v extValue) shape() (shape []int64) {
 		return v.int32s.shape
 	case v.float16s != nil:
 		return v.float16s.shape
+	case v.int8s != nil:
+		return v.int8s.shape
+	case v.uint8s != nil:
+		return v.uint8s.shape
 	default:
 		return nil
 	}
@@ -57,6 +67,10 @@ func (v extValue) shapeCopy() (shape []int64) {
 		return v.int32s.shapeCopy()
 	case v.float16s != nil:
 		return v.float16s.shapeCopy()
+	case v.int8s != nil:
+		return v.int8s.shapeCopy()
+	case v.uint8s != nil:
+		return v.uint8s.shapeCopy()
 	default:
 		return nil
 	}
@@ -70,6 +84,10 @@ func (v extValue) byteSize() (bytes int64) {
 		return v.int32s.byteSize()
 	case v.float16s != nil:
 		return v.float16s.byteSize()
+	case v.int8s != nil:
+		return v.int8s.byteSize()
+	case v.uint8s != nil:
+		return v.uint8s.byteSize()
 	default:
 		return 0
 	}
@@ -90,6 +108,14 @@ func (v extValue) cloneTensor() (out *Tensor, err error) {
 		if t.float16s, err = v.float16s.clone(); err != nil {
 			return nil, fmt.Errorf("clone requested float16 output: %w", err)
 		}
+	case v.int8s != nil:
+		if t.int8s, err = v.int8s.clone(); err != nil {
+			return nil, fmt.Errorf("clone requested int8 output: %w", err)
+		}
+	case v.uint8s != nil:
+		if t.uint8s, err = v.uint8s.clone(); err != nil {
+			return nil, fmt.Errorf("clone requested uint8 output: %w", err)
+		}
 	default:
 		return nil, fmt.Errorf("%w: clone empty extended output", ErrInvalidModel)
 	}
@@ -105,6 +131,10 @@ func (v extValue) toConstant(name string) (out *graph.Constant) {
 		return graph.NewInt32Constant(name, v.int32s.shape, v.int32s.values)
 	case v.float16s != nil:
 		return graph.NewFloat16Constant(name, v.float16s.shape, v.float16s.values)
+	case v.int8s != nil:
+		return graph.NewInt8Constant(name, v.int8s.shape, v.int8s.values)
+	case v.uint8s != nil:
+		return graph.NewUint8Constant(name, v.uint8s.shape, v.uint8s.values)
 	default:
 		return nil
 	}

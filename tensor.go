@@ -30,6 +30,18 @@ func NewTensor(dataType DataType, shape []int64) (out *Tensor, err error) {
 		}
 
 		return &t, nil
+	case Int8:
+		if t.int8s, err = newZeroScalarTensor[int8](Int8, shape); err != nil {
+			return nil, fmt.Errorf("%w: create tensor: %w", ErrInvalidArgument, err)
+		}
+
+		return &t, nil
+	case Uint8:
+		if t.uint8s, err = newZeroScalarTensor[uint8](Uint8, shape); err != nil {
+			return nil, fmt.Errorf("%w: create tensor: %w", ErrInvalidArgument, err)
+		}
+
+		return &t, nil
 	}
 
 	if t.value, err = tensor.New(dataType, shape); err != nil {
@@ -94,6 +106,28 @@ func NewFloat16(shape []int64, bits []uint16) (out *Tensor, err error) {
 	return &t, nil
 }
 
+// NewInt8 constructs a Tensor by copying shape and exact signed 8-bit integer values.
+// The value count must exactly match the concrete shape, including empty shapes.
+func NewInt8(shape []int64, values []int8) (out *Tensor, err error) {
+	var t Tensor
+	if t.int8s, err = newScalarTensor(Int8, shape, values); err != nil {
+		return nil, fmt.Errorf("%w: create int8 tensor: %w", ErrInvalidArgument, err)
+	}
+
+	return &t, nil
+}
+
+// NewUint8 constructs a Tensor by copying shape and exact unsigned 8-bit integer values.
+// The value count must exactly match the concrete shape, including empty shapes.
+func NewUint8(shape []int64, values []uint8) (out *Tensor, err error) {
+	var t Tensor
+	if t.uint8s, err = newScalarTensor(Uint8, shape, values); err != nil {
+		return nil, fmt.Errorf("%w: create uint8 tensor: %w", ErrInvalidArgument, err)
+	}
+
+	return &t, nil
+}
+
 // Tensor is an immutable facade over owned, contiguous backend tensor storage.
 // Constructors, shape/value accessors, and Clone copy their arguments or results.
 // Values may be shared across sessions and concurrent readers. Runtime outputs
@@ -104,6 +138,8 @@ type Tensor struct {
 	bools    *boolTensor
 	int32s   *scalarTensor[int32]
 	float16s *scalarTensor[uint16]
+	int8s    *scalarTensor[int8]
+	uint8s   *scalarTensor[uint8]
 }
 
 func (t *Tensor) storageCount() (count int) {
@@ -120,6 +156,14 @@ func (t *Tensor) storageCount() (count int) {
 	}
 
 	if t.float16s != nil {
+		count++
+	}
+
+	if t.int8s != nil {
+		count++
+	}
+
+	if t.uint8s != nil {
 		count++
 	}
 
@@ -147,6 +191,18 @@ func (t *Tensor) Validate() (err error) {
 		return nil
 	case t.float16s != nil:
 		if err = t.float16s.validate(); err != nil {
+			return fmt.Errorf("%w: validate tensor: %w", ErrInvalidArgument, err)
+		}
+
+		return nil
+	case t.int8s != nil:
+		if err = t.int8s.validate(); err != nil {
+			return fmt.Errorf("%w: validate tensor: %w", ErrInvalidArgument, err)
+		}
+
+		return nil
+	case t.uint8s != nil:
+		if err = t.uint8s.validate(); err != nil {
 			return fmt.Errorf("%w: validate tensor: %w", ErrInvalidArgument, err)
 		}
 
@@ -185,6 +241,18 @@ func (t *Tensor) DataType() (dataType DataType) {
 		}
 
 		return Float16
+	case t.int8s != nil:
+		if t.int8s.validate() != nil {
+			return Invalid
+		}
+
+		return Int8
+	case t.uint8s != nil:
+		if t.uint8s.validate() != nil {
+			return Invalid
+		}
+
+		return Uint8
 	}
 
 	return t.value.DataType()
@@ -215,6 +283,18 @@ func (t *Tensor) Shape() (shape []int64) {
 		}
 
 		return t.float16s.shapeCopy()
+	case t.int8s != nil:
+		if t.int8s.validate() != nil {
+			return nil
+		}
+
+		return t.int8s.shapeCopy()
+	case t.uint8s != nil:
+		if t.uint8s.validate() != nil {
+			return nil
+		}
+
+		return t.uint8s.shapeCopy()
 	}
 
 	return t.value.Shape()
@@ -245,6 +325,18 @@ func (t *Tensor) Rank() (rank int) {
 		}
 
 		return t.float16s.rank()
+	case t.int8s != nil:
+		if t.int8s.validate() != nil {
+			return 0
+		}
+
+		return t.int8s.rank()
+	case t.uint8s != nil:
+		if t.uint8s.validate() != nil {
+			return 0
+		}
+
+		return t.uint8s.rank()
 	}
 
 	return t.value.Rank()
@@ -275,6 +367,18 @@ func (t *Tensor) Len() (elements int64) {
 		}
 
 		return t.float16s.len()
+	case t.int8s != nil:
+		if t.int8s.validate() != nil {
+			return 0
+		}
+
+		return t.int8s.len()
+	case t.uint8s != nil:
+		if t.uint8s.validate() != nil {
+			return 0
+		}
+
+		return t.uint8s.len()
 	}
 
 	return t.value.Len()
@@ -306,6 +410,18 @@ func (t *Tensor) ByteSize() (bytes int64) {
 		}
 
 		return t.float16s.byteSize()
+	case t.int8s != nil:
+		if t.int8s.validate() != nil {
+			return 0
+		}
+
+		return t.int8s.byteSize()
+	case t.uint8s != nil:
+		if t.uint8s.validate() != nil {
+			return 0
+		}
+
+		return t.uint8s.byteSize()
 	}
 
 	return t.value.ByteSize()
@@ -384,6 +500,32 @@ func (t *Tensor) Float16Values() (bits []uint16, err error) {
 	return t.float16s.valuesCopy(), nil
 }
 
+// Int8Values returns an owned exact copy, rejecting invalid or non-int8 tensors.
+func (t *Tensor) Int8Values() (values []int8, err error) {
+	if err = t.Validate(); err != nil {
+		return nil, err
+	}
+
+	if t.int8s == nil {
+		return nil, fmt.Errorf("%w: read int8 tensor: tensor has data type %d", ErrInvalidArgument, t.DataType())
+	}
+
+	return t.int8s.valuesCopy(), nil
+}
+
+// Uint8Values returns an owned exact copy, rejecting invalid or non-uint8 tensors.
+func (t *Tensor) Uint8Values() (values []uint8, err error) {
+	if err = t.Validate(); err != nil {
+		return nil, err
+	}
+
+	if t.uint8s == nil {
+		return nil, fmt.Errorf("%w: read uint8 tensor: tensor has data type %d", ErrInvalidArgument, t.DataType())
+	}
+
+	return t.uint8s.valuesCopy(), nil
+}
+
 // Clone returns independent copies of the shape and numeric storage.
 func (t *Tensor) Clone() (out *Tensor, err error) {
 	if err = t.Validate(); err != nil {
@@ -406,6 +548,18 @@ func (t *Tensor) Clone() (out *Tensor, err error) {
 		return &cloned, nil
 	case t.float16s != nil:
 		if cloned.float16s, err = t.float16s.clone(); err != nil {
+			return nil, fmt.Errorf("%w: clone tensor: %w", ErrInvalidArgument, err)
+		}
+
+		return &cloned, nil
+	case t.int8s != nil:
+		if cloned.int8s, err = t.int8s.clone(); err != nil {
+			return nil, fmt.Errorf("%w: clone tensor: %w", ErrInvalidArgument, err)
+		}
+
+		return &cloned, nil
+	case t.uint8s != nil:
+		if cloned.uint8s, err = t.uint8s.clone(); err != nil {
 			return nil, fmt.Errorf("%w: clone tensor: %w", ErrInvalidArgument, err)
 		}
 

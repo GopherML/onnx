@@ -152,8 +152,29 @@ func Test_Golden_AllDTypesAndCompareBranches(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	i8, err := toONNXTensor(GoldenTensor{Name: "i8", DType: "int8", Shape: []int64{2}, Int8Data: []int8{-5, 12}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	u8, err := toONNXTensor(GoldenTensor{Name: "u8", DType: "uint8", Shape: []int64{2}, Uint8Data: []uint8{5, 200}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Int8 / Uint8 exact match
+	s, err := compareTensor(GoldenTensor{Name: "i8", DType: "int8", Shape: []int64{2}, Int8Data: []int8{-5, 12}}, i8)
+	if err != nil || !s.Matched || !s.ExactMatch {
+		t.Fatalf("int8 match = (%+v, %v)", s, err)
+	}
+
+	s, err = compareTensor(GoldenTensor{Name: "u8", DType: "uint8", Shape: []int64{2}, Uint8Data: []uint8{5, 200}}, u8)
+	if err != nil || !s.Matched || !s.ExactMatch {
+		t.Fatalf("uint8 match = (%+v, %v)", s, err)
+	}
+
 	// Int64 exact and mismatch
-	s, err := compareTensor(GoldenTensor{Name: "i64", DType: "int64", Shape: []int64{2}, Int64Data: []int64{10, 22}}, i64)
+	s, err = compareTensor(GoldenTensor{Name: "i64", DType: "int64", Shape: []int64{2}, Int64Data: []int64{10, 22}}, i64)
 	if err != nil || s.Matched || s.MaxAbsDiff != 2 {
 		t.Fatalf("int64 mismatch = (%+v, %v)", s, err)
 	}
@@ -187,7 +208,9 @@ func Test_Golden_AllDTypesAndCompareBranches(t *testing.T) {
 		{name: "float16_mismatch", expected: GoldenTensor{DType: "float16", Shape: []int64{3}}, actual: f32, sub: "dtype mismatch"},
 		{name: "float32_mismatch", expected: GoldenTensor{DType: "float32", Shape: []int64{2}}, actual: f16, sub: "dtype mismatch"},
 		{name: "bool_mismatch", expected: GoldenTensor{DType: "bool", Shape: []int64{2}}, actual: i32, sub: "dtype mismatch"},
-		{name: "unsupported_dtype", expected: GoldenTensor{DType: "uint8", Shape: []int64{2}}, actual: i32, sub: "unsupported expected dtype"},
+		{name: "int8_mismatch", expected: GoldenTensor{DType: "int8", Shape: []int64{2}}, actual: u8, sub: "dtype mismatch"},
+		{name: "uint8_mismatch", expected: GoldenTensor{DType: "uint8", Shape: []int64{2}}, actual: i8, sub: "dtype mismatch"},
+		{name: "unsupported_dtype", expected: GoldenTensor{DType: "uint16", Shape: []int64{2}}, actual: i32, sub: "unsupported expected dtype"},
 	}
 
 	for _, tt := range mismatchCases {

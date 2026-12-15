@@ -163,6 +163,8 @@ func hasPlanner(record capability.Record) (supported bool) {
 		return record.SchemaVersion == 14
 	case "Resize":
 		return record.SchemaVersion == 11 || record.SchemaVersion == 13 || record.SchemaVersion == 18 || record.SchemaVersion == 19
+	case "QuantizeLinear", "DequantizeLinear":
+		return record.SchemaVersion == 10 || record.SchemaVersion == 13 || record.SchemaVersion == 19 || record.SchemaVersion == 21
 	}
 
 	return false

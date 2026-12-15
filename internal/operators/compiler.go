@@ -295,6 +295,8 @@ func (c *compiler) infer(node graph.Node, step *Step) (outputs []graph.ValueInfo
 			info, err = c.inferRange(step, inputs)
 		case node.Operator == "Resize":
 			info, err = c.inferResize(node, step, inputs)
+		case node.Operator == "QuantizeLinear" || node.Operator == "DequantizeLinear":
+			info, err = inferQDQ(node, step, inputs)
 		case IsCNNOperator(node.Operator):
 			info, err = inferCNN(node, step, inputs)
 		case IsShapeOperator(node.Operator):
@@ -1148,6 +1150,28 @@ func acceptsInputType(operator string, schemaVersion int64, slot int, names []st
 		return dataType == tensor.Invalid || dataType == tensor.Int64
 	}
 
+	if operator == "QuantizeLinear" {
+		switch slot {
+		case 0:
+			return dataType == tensor.Invalid || dataType == tensor.Float32 || dataType == Float16 || dataType == Int32
+		case 1:
+			return dataType == tensor.Invalid || dataType == tensor.Float32 || dataType == Float16
+		case 2:
+			return dataType == tensor.Invalid || dataType == Uint8 || dataType == Int8
+		}
+	}
+
+	if operator == "DequantizeLinear" {
+		switch slot {
+		case 0:
+			return dataType == tensor.Invalid || dataType == Uint8 || dataType == Int8 || dataType == Int32
+		case 1:
+			return dataType == tensor.Invalid || dataType == tensor.Float32 || dataType == Float16
+		case 2:
+			return dataType == tensor.Invalid || dataType == Uint8 || dataType == Int8 || dataType == Int32
+		}
+	}
+
 	return acceptsType(names, dataType)
 }
 
@@ -1155,6 +1179,10 @@ func acceptsOutputType(operator string, names []string, dataType tensor.DataType
 	switch operator {
 	case "Less", "LessOrEqual", "Greater", "GreaterOrEqual":
 		return dataType == tensor.Invalid || dataType == Bool
+	case "QuantizeLinear":
+		return dataType == tensor.Invalid || dataType == Uint8 || dataType == Int8
+	case "DequantizeLinear":
+		return dataType == tensor.Invalid || dataType == tensor.Float32 || dataType == Float16
 	}
 
 	return acceptsType(names, dataType)
@@ -1177,6 +1205,10 @@ func acceptsType(names []string, dataType tensor.DataType) (accepted bool) {
 		name = "int32"
 	case Float16:
 		name = "float16"
+	case Int8:
+		name = "int8"
+	case Uint8:
+		name = "uint8"
 	default:
 		return false
 	}

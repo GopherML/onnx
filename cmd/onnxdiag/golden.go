@@ -21,6 +21,8 @@ type GoldenTensor struct {
 	Float16Data []uint16  `json:"float16_data,omitempty"`
 	Int64Data   []int64   `json:"int64_data,omitempty"`
 	Int32Data   []int32   `json:"int32_data,omitempty"`
+	Int8Data    []int8    `json:"int8_data,omitempty"`
+	Uint8Data   []uint8   `json:"uint8_data,omitempty"`
 	BoolData    []bool    `json:"bool_data,omitempty"`
 }
 
@@ -136,6 +138,10 @@ func toONNXTensor(entry GoldenTensor) (out *onnx.Tensor, err error) {
 		return onnx.NewInt64(entry.Shape, entry.Int64Data)
 	case "int32":
 		return onnx.NewInt32(entry.Shape, entry.Int32Data)
+	case "int8":
+		return onnx.NewInt8(entry.Shape, entry.Int8Data)
+	case "uint8":
+		return onnx.NewUint8(entry.Shape, entry.Uint8Data)
 	case "bool":
 		return onnx.NewBool(entry.Shape, entry.BoolData)
 	default:
@@ -176,6 +182,28 @@ func compareTensor(expected GoldenTensor, actual *onnx.Tensor) (summary OutputPa
 		}
 
 		return compareIntSlice(summary, expected.Int32Data, got)
+	case "int8":
+		if actual.DataType() != onnx.Int8 {
+			return summary, fmt.Errorf("dtype mismatch: got %v, want int8", actual.DataType())
+		}
+
+		var got []int8
+		if got, err = actual.Int8Values(); err != nil {
+			return summary, err
+		}
+
+		return compareIntSlice(summary, expected.Int8Data, got)
+	case "uint8":
+		if actual.DataType() != onnx.Uint8 {
+			return summary, fmt.Errorf("dtype mismatch: got %v, want uint8", actual.DataType())
+		}
+
+		var got []uint8
+		if got, err = actual.Uint8Values(); err != nil {
+			return summary, err
+		}
+
+		return compareIntSlice(summary, expected.Uint8Data, got)
 	case "float16":
 		if actual.DataType() != onnx.Float16 {
 			return summary, fmt.Errorf("dtype mismatch: got %v, want float16", actual.DataType())
@@ -220,7 +248,7 @@ func compareTensor(expected GoldenTensor, actual *onnx.Tensor) (summary OutputPa
 	}
 }
 
-func compareIntSlice[T int64 | int32](summary OutputParitySummary, want, got []T) (out OutputParitySummary, err error) {
+func compareIntSlice[T int64 | int32 | int8 | uint8](summary OutputParitySummary, want, got []T) (out OutputParitySummary, err error) {
 	if len(got) != len(want) {
 		return summary, fmt.Errorf("element count mismatch: got %d, want %d", len(got), len(want))
 	}
