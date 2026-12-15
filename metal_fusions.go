@@ -60,6 +60,272 @@ type fusedSDPAHeld struct {
 	maskShape []int64
 }
 
+type fusedQDQInfo struct {
+	qStepIndex  int
+	dqStepIndex int
+	scale       float32
+	zeroPoint   float32
+	qMin        float32
+	qMax        float32
+}
+
+func (p *metalPlan) detectFusedQDQ(
+	ctx context.Context,
+	values []operators.Value,
+	steps []operators.Step,
+	constants []*graph.Constant,
+	lifetimes *valueLifetimes,
+	outputNames map[string]int,
+) (err error) {
+	if lifetimes == nil {
+		return nil
+	}
+
+	consumersByVal := make([][]operators.Step, len(values))
+	for _, step := range steps {
+		seen := make(map[int]struct{}, len(step.Inputs))
+		for _, inIdx := range step.Inputs {
+			if inIdx >= 0 && inIdx < len(values) {
+				if _, dup := seen[inIdx]; !dup {
+					seen[inIdx] = struct{}{}
+					consumersByVal[inIdx] = append(consumersByVal[inIdx], step)
+				}
+			}
+		}
+	}
+
+	isInternal1 := func(valIdx int) bool {
+		if valIdx < 0 || valIdx >= len(values) || valIdx >= len(lifetimes.consumers) {
+			return false
+		}
+
+		if _, isOut := outputNames[values[valIdx].Name]; isOut {
+			return false
+		}
+
+		return lifetimes.consumers[valIdx] == 1 && len(consumersByVal[valIdx]) == 1 &&
+			lifetimes.owners[valIdx] == valIdx && !lifetimes.pinned[valIdx]
+	}
+
+	for _, qStep := range steps {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+
+		if qStep.Operator != "QuantizeLinear" || len(qStep.Inputs) < 2 || len(qStep.Inputs) > 3 || len(qStep.Outputs) != 1 {
+			continue
+		}
+
+		var (
+			xIdx      = qStep.Inputs[0]
+			qScaleIdx = qStep.Inputs[1]
+			qOutIdx   = qStep.Outputs[0]
+		)
+
+		if xIdx < 0 || qScaleIdx < 0 || !isInternal1(qOutIdx) {
+			continue
+		}
+
+		xInfo := values[xIdx].Info
+		if xInfo.DataType != Invalid && xInfo.DataType != Float32 && xInfo.DataType != Float16 {
+			continue
+		}
+
+		dqStep := consumersByVal[qOutIdx][0]
+		if dqStep.Operator != "DequantizeLinear" || len(dqStep.Inputs) < 2 || len(dqStep.Inputs) > 3 || len(dqStep.Outputs) != 1 {
+			continue
+		}
+
+		if dqStep.Inputs[0] != qOutIdx || dqStep.Inputs[1] < 0 || dqStep.Outputs[0] < 0 {
+			continue
+		}
+
+		var (
+			dqScaleIdx   = dqStep.Inputs[1]
+			qScaleConst  = constants[qScaleIdx]
+			dqScaleConst = constants[dqScaleIdx]
+		)
+
+		if qScaleConst == nil || dqScaleConst == nil {
+			continue
+		}
+
+		if qScaleConst.DataType() != dqScaleConst.DataType() {
+			continue
+		}
+
+		if xInfo.DataType != Invalid && dqScaleConst.DataType() != xInfo.DataType {
+			continue
+		}
+
+		var (
+			qScale  float32
+			dqScale float32
+			ok      bool
+		)
+
+		if qScale, ok = scalarFloatConstant(qScaleConst); !ok {
+			continue
+		}
+
+		if dqScale, ok = scalarFloatConstant(dqScaleConst); !ok {
+			continue
+		}
+
+		if qScale != dqScale || !(qScale > 0 && qScale <= math.MaxFloat32) {
+			continue
+		}
+
+		var (
+			qZPIdx  = -1
+			dqZPIdx = -1
+		)
+
+		if len(qStep.Inputs) > 2 {
+			qZPIdx = qStep.Inputs[2]
+		}
+
+		if len(dqStep.Inputs) > 2 {
+			dqZPIdx = dqStep.Inputs[2]
+		}
+
+		if (qZPIdx >= 0) != (dqZPIdx >= 0) {
+			continue
+		}
+
+		var (
+			qDType DataType
+			zp     float32
+			qMin   float32
+			qMax   float32
+		)
+
+		if qZPIdx < 0 {
+			switch qStep.QDQOutputDType {
+			case 0, 2:
+				qDType, qMin, qMax = Uint8, 0, 255
+			case 3:
+				qDType, qMin, qMax = Int8, -128, 127
+			default:
+				continue
+			}
+		} else {
+			var (
+				qZPConst  = constants[qZPIdx]
+				dqZPConst = constants[dqZPIdx]
+			)
+
+			if qZPConst == nil || dqZPConst == nil {
+				continue
+			}
+
+			if qZPConst.Rank() > 1 || qZPConst.Len() != 1 || dqZPConst.Rank() > 1 || dqZPConst.Len() != 1 {
+				continue
+			}
+
+			qDType = qZPConst.DataType()
+			if dqZPConst.DataType() != qDType {
+				continue
+			}
+
+			if (qStep.QDQOutputDType == 2 && qDType != Uint8) || (qStep.QDQOutputDType == 3 && qDType != Int8) {
+				continue
+			}
+
+			switch qDType {
+			case Uint8:
+				var (
+					qVals  []uint8
+					dqVals []uint8
+				)
+
+				if qVals, err = qZPConst.Uint8Values(); err != nil {
+					return fmt.Errorf("read QuantizeLinear uint8 zero_point: %w", err)
+				}
+
+				if dqVals, err = dqZPConst.Uint8Values(); err != nil {
+					return fmt.Errorf("read DequantizeLinear uint8 zero_point: %w", err)
+				}
+
+				if len(qVals) != 1 || len(dqVals) != 1 || qVals[0] != dqVals[0] {
+					continue
+				}
+
+				zp, qMin, qMax = float32(qVals[0]), 0, 255
+			case Int8:
+				var (
+					qVals  []int8
+					dqVals []int8
+				)
+
+				if qVals, err = qZPConst.Int8Values(); err != nil {
+					return fmt.Errorf("read QuantizeLinear int8 zero_point: %w", err)
+				}
+
+				if dqVals, err = dqZPConst.Int8Values(); err != nil {
+					return fmt.Errorf("read DequantizeLinear int8 zero_point: %w", err)
+				}
+
+				if len(qVals) != 1 || len(dqVals) != 1 || qVals[0] != dqVals[0] {
+					continue
+				}
+
+				zp, qMin, qMax = float32(qVals[0]), -128, 127
+			default:
+				continue
+			}
+		}
+
+		qInfo := values[qOutIdx].Info
+		if qInfo.DataType != Invalid && qInfo.DataType != qDType {
+			continue
+		}
+
+		dqOutInfo := values[dqStep.Outputs[0]].Info
+		if dqOutInfo.DataType != Invalid && dqOutInfo.DataType != dqScaleConst.DataType() {
+			continue
+		}
+
+		info := fusedQDQInfo{
+			qStepIndex:  qStep.Index,
+			dqStepIndex: dqStep.Index,
+			scale:       qScale,
+			zeroPoint:   zp,
+			qMin:        qMin,
+			qMax:        qMax,
+		}
+		p.fusedQDQSkip[qStep.Index] = info
+		p.fusedQDQFinal[dqStep.Index] = info
+	}
+
+	return nil
+}
+
+func scalarFloatConstant(c *graph.Constant) (val float32, ok bool) {
+	if c == nil || c.Rank() > 1 || c.Len() != 1 {
+		return 0, false
+	}
+
+	switch c.DataType() {
+	case Float32:
+		vals, err := c.Float32Values()
+		if err != nil || len(vals) != 1 {
+			return 0, false
+		}
+
+		return vals[0], true
+	case Float16:
+		bits, err := c.Float16Values()
+		if err != nil || len(bits) != 1 {
+			return 0, false
+		}
+
+		return float16ToFloat32(bits[0]), true
+	default:
+		return 0, false
+	}
+}
+
 func (p *metalPlan) detectPhaseBFusions(
 	ctx context.Context,
 	values []operators.Value,

@@ -6998,7 +6998,7 @@ func TestMetalCompatOpsFallbackAndCorpusParity(t *testing.T) {
 						Output: []string{"resized"},
 						Attribute: []*onnxpb.AttributeProto{
 							{Name: proto.String("mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("linear")},
-							{Name: proto.String("coordinate_transformation_mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("align_corners")},
+							{Name: proto.String("coordinate_transformation_mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("pytorch_half_pixel")},
 						},
 					},
 					{Name: proto.String("gpu_add"), OpType: proto.String("Add"), Input: []string{"resized", "bias"}, Output: []string{"y"}},
@@ -7459,7 +7459,7 @@ func TestMetalSqrtAndResizeNearest2DParity(t *testing.T) {
 		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-5)
 	})
 
-	t.Run("resize_linear_falls_back_to_cpu", func(t *testing.T) {
+	t.Run("resize_linear_pytorch_half_pixel_falls_back_to_cpu", func(t *testing.T) {
 		wire := &onnxpb.ModelProto{
 			IrVersion:   proto.Int64(8),
 			OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(17)}},
@@ -7482,6 +7482,7 @@ func TestMetalSqrtAndResizeNearest2DParity(t *testing.T) {
 						Output: []string{"y"},
 						Attribute: []*onnxpb.AttributeProto{
 							{Name: proto.String("mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("linear")},
+							{Name: proto.String("coordinate_transformation_mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("pytorch_half_pixel")},
 						},
 					},
 				},
@@ -7506,7 +7507,7 @@ func TestMetalSqrtAndResizeNearest2DParity(t *testing.T) {
 
 		stats, err := gpuSess.GPUStats()
 		if err != nil || stats.HostFallbackOps != 1 {
-			t.Fatalf("expected 1 HostFallbackOp for linear Resize, got %+v err=%v", stats, err)
+			t.Fatalf("expected 1 HostFallbackOp for pytorch_half_pixel linear Resize, got %+v err=%v", stats, err)
 		}
 
 		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-5)
@@ -7878,14 +7879,20 @@ func TestMetalQDQConstantFoldingAndParity(t *testing.T) {
 
 	for _, tc := range []struct {
 		name string
-		prec WeightPrecision
+		wp   WeightPrecision
+		ap   ActivationPrecision
 		tol  float64
 	}{
-		{"FP32", WeightFloat32, 1e-4},
-		{"FP16", WeightFloat16, 1e-2},
+		{"FP32", WeightFloat32, ActivationFloat32, 1e-4},
+		{"FP16", WeightFloat16, ActivationFloat32, 1e-2},
+		{"FP16_ActFP16", WeightFloat16, ActivationFloat16, 2e-2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			gpuModel := loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal, WeightPrecision: tc.prec}})
+			gpuModel := loadedModel(t, data, Options{Execution: ExecutionOptions{
+				Device:              DeviceMetal,
+				WeightPrecision:     tc.wp,
+				ActivationPrecision: tc.ap,
+			}})
 			if q, dq := countQDQ(gpuModel); q != 1 || dq != 1 {
 				t.Fatalf("Metal model expected weight DequantizeLinear folded (want 1 Q, 1 DQ), got %d Q, %d DQ", q, dq)
 			}
@@ -7901,8 +7908,8 @@ func TestMetalQDQConstantFoldingAndParity(t *testing.T) {
 				t.Fatal(statsErr)
 			}
 
-			if stats.HostFallbackOps != 2 || stats.DeviceOps < 2 || stats.ScopeSubmits != 1 {
-				t.Fatalf("unexpected Metal QDQ stats (want 2 fallback Q/DQ, >=2 device ops, 1 submit): %+v", stats)
+			if stats.HostFallbackOps != 0 || stats.DeviceOps < 4 || stats.ScopeSubmits != 1 {
+				t.Fatalf("unexpected Metal QDQ stats (want 0 fallback, >=4 device ops, 1 submit): %+v", stats)
 			}
 
 			compareOutputsAgainstCPU(t, cpuOut, gpuOut, tc.tol, tc.tol)
@@ -7991,6 +7998,384 @@ func TestMetalConv1DParity(t *testing.T) {
 
 					if stats.HostFallbackOps != 0 || stats.DeviceOps < 1 || stats.ScopeSubmits != 1 {
 						t.Fatalf("expected GPU-resident 1D Conv, got stats=%+v", stats)
+					}
+
+					compareOutputsAgainstCPU(t, cpuOut, gpuOut, prec.tol, prec.tol)
+				})
+			}
+		})
+	}
+}
+
+func TestMetalFusedQDQParity(t *testing.T) {
+	requireMetal(t)
+
+	for _, tc := range []struct {
+		name        string
+		opset       int64
+		qDType      DataType
+		omitZP      bool
+		zpVal       int32
+		outputDType int64
+		qScale      float32
+		dqScale     float32
+		dqZPVal     int32
+		multiUse    bool
+		wantFused   bool
+	}{
+		{"uint8_scalar_zp", 13, Uint8, false, 128, 0, 0.05, 0.05, 128, false, true},
+		{"uint8_omitted_zp", 13, Uint8, true, 0, 0, 0.04, 0.04, 0, false, true},
+		{"int8_scalar_zp", 13, Int8, false, -5, 0, 0.06, 0.06, -5, false, true},
+		{"int8_omitted_zp_output_dtype", 21, Int8, true, 0, 3, 0.03, 0.03, 0, false, true},
+		{"mismatch_scale_fallback", 13, Uint8, false, 128, 0, 0.05, 0.06, 128, false, false},
+		{"mismatch_zp_fallback", 13, Int8, false, -5, 0, 0.05, 0.05, 3, false, false},
+		{"multi_consumer_fallback", 13, Uint8, false, 128, 0, 0.05, 0.05, 128, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shape := []int64{1, 3, 4, 4}
+			inits := []*onnxpb.TensorProto{
+				makeFloatInitializer("q_scale", []int64{1}, []float32{tc.qScale}),
+				makeFloatInitializer("dq_scale", []int64{1}, []float32{tc.dqScale}),
+			}
+			qInputs := []string{"x", "q_scale"}
+			dqInputs := []string{"x_q", "dq_scale"}
+			if !tc.omitZP {
+				zpProtoType := int32(onnxpb.TensorProto_UINT8)
+				if tc.qDType == Int8 {
+					zpProtoType = int32(onnxpb.TensorProto_INT8)
+				}
+
+				inits = append(inits,
+					&onnxpb.TensorProto{Name: proto.String("q_zp"), DataType: proto.Int32(zpProtoType), Dims: []int64{1}, Int32Data: []int32{tc.zpVal}},
+					&onnxpb.TensorProto{Name: proto.String("dq_zp"), DataType: proto.Int32(zpProtoType), Dims: []int64{1}, Int32Data: []int32{tc.dqZPVal}},
+				)
+				qInputs = append(qInputs, "q_zp")
+				dqInputs = append(dqInputs, "dq_zp")
+			}
+
+			var qAttrs []*onnxpb.AttributeProto
+			if tc.outputDType != 0 {
+				qAttrs = append(qAttrs, &onnxpb.AttributeProto{
+					Name: proto.String("output_dtype"),
+					Type: onnxpb.AttributeProto_INT.Enum(),
+					I:    proto.Int64(tc.outputDType),
+				})
+			}
+
+			nodes := []*onnxpb.NodeProto{
+				{Name: proto.String("q"), OpType: proto.String("QuantizeLinear"), Input: qInputs, Output: []string{"x_q"}, Attribute: qAttrs},
+				{Name: proto.String("dq"), OpType: proto.String("DequantizeLinear"), Input: dqInputs, Output: []string{"x_dq"}},
+			}
+			outName := "x_dq"
+			if tc.multiUse {
+				nodes = append(nodes,
+					&onnxpb.NodeProto{Name: proto.String("dq2"), OpType: proto.String("DequantizeLinear"), Input: dqInputs, Output: []string{"x_dq2"}},
+					&onnxpb.NodeProto{Name: proto.String("add"), OpType: proto.String("Add"), Input: []string{"x_dq", "x_dq2"}, Output: []string{"y"}},
+				)
+				outName = "y"
+			}
+
+			wire := &onnxpb.ModelProto{
+				IrVersion:   proto.Int64(9),
+				OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(tc.opset)}},
+				Graph: &onnxpb.GraphProto{
+					Name:        proto.String("fused_qdq_" + tc.name),
+					Input:       []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", shape)},
+					Output:      []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo(outName, shape)},
+					Initializer: inits,
+					Node:        nodes,
+				},
+			}
+
+			data := modelBytes(t, wire)
+			// Avoid exact half-integer multiples of scale so FP32/FP16 rounding is unambiguous.
+			raw := deterministicFloats(3*4*4, 3031)
+			for i, v := range raw {
+				raw[i] = v + 0.0013
+			}
+
+			inputs := map[string]*Tensor{"x": floatTensor(t, shape, raw)}
+			cpuOut, err := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), inputs, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for _, prec := range []struct {
+				name string
+				wp   WeightPrecision
+				ap   ActivationPrecision
+				tol  float64
+			}{
+				{"FP32", WeightFloat32, ActivationFloat32, 1e-5},
+				{"ActFP16", WeightFloat16, ActivationFloat16, 1e-1},
+			} {
+				t.Run(prec.name, func(t *testing.T) {
+					sess := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{
+						Device:              DeviceMetal,
+						WeightPrecision:     prec.wp,
+						ActivationPrecision: prec.ap,
+					}}))
+					gpuOut, runErr := sess.Run(context.Background(), inputs, RunOptions{})
+					if runErr != nil {
+						t.Fatal(runErr)
+					}
+
+					stats, statsErr := sess.GPUStats()
+					if statsErr != nil {
+						t.Fatal(statsErr)
+					}
+
+					if tc.wantFused {
+						if stats.HostFallbackOps != 0 || stats.DeviceOps != 1 || stats.ScopeSubmits != 1 {
+							t.Fatalf("expected fused QDQ stats (0 fallback, 1 device, 1 submit), got %+v", stats)
+						}
+					} else if stats.HostFallbackOps == 0 {
+						t.Fatalf("expected fallback for %s, got %+v", tc.name, stats)
+					}
+
+					compareOutputsAgainstCPU(t, cpuOut, gpuOut, prec.tol, prec.tol)
+				})
+			}
+		})
+	}
+}
+
+func TestMetalResizeBilinearAndBicubicParity(t *testing.T) {
+	requireMetal(t)
+
+	for _, tc := range []struct {
+		name       string
+		mode       string
+		coordMode  string
+		useSizes   bool
+		constInput bool
+		inShape    []int64
+		outShape   []int64
+	}{
+		{"linear_half_pixel_sizes", "linear", "half_pixel", true, false, []int64{1, 3, 5, 7}, []int64{1, 3, 12, 15}},
+		{"linear_half_pixel_scales", "linear", "half_pixel", false, false, []int64{2, 2, 4, 6}, []int64{2, 2, 8, 12}},
+		{"linear_align_corners", "linear", "align_corners", true, false, []int64{1, 4, 6, 6}, []int64{1, 4, 15, 11}},
+		{"cubic_half_pixel_const", "cubic", "half_pixel", true, true, []int64{1, 2, 6, 6}, []int64{1, 2, 16, 16}},
+		{"cubic_align_corners", "cubic", "align_corners", true, false, []int64{1, 3, 5, 5}, []int64{1, 3, 13, 13}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inLen := int(tc.inShape[0] * tc.inShape[1] * tc.inShape[2] * tc.inShape[3])
+			xVals := deterministicFloats(inLen, 4109)
+
+			var (
+				graphInputs []*onnxpb.ValueInfoProto
+				inits       []*onnxpb.TensorProto
+				resizeIn    = []string{"x", ""}
+				runInputs   map[string]*Tensor
+			)
+
+			if tc.constInput {
+				posVals := deterministicFloats(inLen, 5113)
+				inits = append(inits, makeFloatInitializer("pos_embed", tc.inShape, posVals))
+				resizeIn[0] = "pos_embed"
+				graphInputs = []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", tc.outShape)}
+				runInputs = map[string]*Tensor{"x": floatTensor(t, tc.outShape, deterministicFloats(int(tc.outShape[0]*tc.outShape[1]*tc.outShape[2]*tc.outShape[3]), 6117))}
+			} else {
+				graphInputs = []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", tc.inShape)}
+				runInputs = map[string]*Tensor{"x": floatTensor(t, tc.inShape, xVals)}
+			}
+
+			if tc.useSizes {
+				inits = append(inits, &onnxpb.TensorProto{
+					Name:      proto.String("sizes"),
+					DataType:  proto.Int32(int32(onnxpb.TensorProto_INT64)),
+					Dims:      []int64{4},
+					Int64Data: tc.outShape,
+				})
+				resizeIn = append(resizeIn, "", "sizes")
+			} else {
+				inits = append(inits, makeFloatInitializer("scales", []int64{4}, []float32{
+					1, 1,
+					float32(tc.outShape[2]) / float32(tc.inShape[2]),
+					float32(tc.outShape[3]) / float32(tc.inShape[3]),
+				}))
+				resizeIn = append(resizeIn, "scales")
+			}
+
+			attrs := []*onnxpb.AttributeProto{
+				{Name: proto.String("mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte(tc.mode)},
+				{Name: proto.String("coordinate_transformation_mode"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte(tc.coordMode)},
+			}
+			if tc.mode == "cubic" {
+				attrs = append(attrs, &onnxpb.AttributeProto{
+					Name: proto.String("cubic_coeff_a"),
+					Type: onnxpb.AttributeProto_FLOAT.Enum(),
+					F:    proto.Float32(-0.75),
+				})
+			}
+
+			nodes := []*onnxpb.NodeProto{
+				{
+					Name:      proto.String("resize"),
+					OpType:    proto.String("Resize"),
+					Input:     resizeIn,
+					Output:    []string{"r_out"},
+					Attribute: attrs,
+				},
+			}
+			outName := "r_out"
+			if tc.constInput {
+				nodes = append(nodes, &onnxpb.NodeProto{
+					Name:   proto.String("add"),
+					OpType: proto.String("Add"),
+					Input:  []string{"x", "r_out"},
+					Output: []string{"y"},
+				})
+				outName = "y"
+			}
+
+			wire := &onnxpb.ModelProto{
+				IrVersion:   proto.Int64(8),
+				OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(17)}},
+				Graph: &onnxpb.GraphProto{
+					Name:        proto.String("metal_resize_" + tc.name),
+					Input:       graphInputs,
+					Output:      []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo(outName, tc.outShape)},
+					Initializer: inits,
+					Node:        nodes,
+				},
+			}
+
+			data := modelBytes(t, wire)
+			cpuOut, err := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), runInputs, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for _, prec := range []struct {
+				name string
+				wp   WeightPrecision
+				ap   ActivationPrecision
+				tol  float64
+			}{
+				{"FP32", WeightFloat32, ActivationFloat32, 1e-5},
+				{"ActFP16", WeightFloat16, ActivationFloat16, 1e-2},
+			} {
+				t.Run(prec.name, func(t *testing.T) {
+					sess := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{
+						Device:              DeviceMetal,
+						WeightPrecision:     prec.wp,
+						ActivationPrecision: prec.ap,
+					}}))
+					gpuOut, runErr := sess.Run(context.Background(), runInputs, RunOptions{})
+					if runErr != nil {
+						t.Fatal(runErr)
+					}
+
+					stats, statsErr := sess.GPUStats()
+					if statsErr != nil {
+						t.Fatal(statsErr)
+					}
+
+					if stats.HostFallbackOps != 0 || stats.DeviceOps < 1 || stats.ScopeSubmits != 1 {
+						t.Fatalf("expected GPU-resident Resize (%s), got stats=%+v", tc.name, stats)
+					}
+
+					compareOutputsAgainstCPU(t, cpuOut, gpuOut, prec.tol, prec.tol)
+				})
+			}
+		})
+	}
+}
+
+func TestMetalConvTranspose2DParity(t *testing.T) {
+	requireMetal(t)
+
+	for _, tc := range []struct {
+		name      string
+		xShape    []int64
+		wShape    []int64
+		strides   []int64
+		pads      []int64
+		dilations []int64
+		outPad    []int64
+		group     int64
+		withBias  bool
+	}{
+		{"stride2_pad0_bias", []int64{1, 4, 6, 6}, []int64{4, 8, 2, 2}, []int64{2, 2}, []int64{0, 0, 0, 0}, []int64{1, 1}, []int64{0, 0}, 1, true},
+		{"stride4_pad1_outpad1_nobias", []int64{2, 3, 5, 5}, []int64{3, 4, 4, 4}, []int64{4, 4}, []int64{1, 1, 1, 1}, []int64{1, 1}, []int64{1, 1}, 1, false},
+		{"stride2_group2_dil2_bias", []int64{1, 4, 5, 6}, []int64{4, 3, 3, 3}, []int64{2, 2}, []int64{1, 1, 1, 1}, []int64{2, 2}, []int64{0, 0}, 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			xLen := int(tc.xShape[0] * tc.xShape[1] * tc.xShape[2] * tc.xShape[3])
+			wLen := int(tc.wShape[0] * tc.wShape[1] * tc.wShape[2] * tc.wShape[3])
+			xVals := deterministicFloats(xLen, 7103)
+			wVals := deterministicFloats(wLen, 7207)
+
+			inNames := []string{"x", "w"}
+			inits := []*onnxpb.TensorProto{
+				makeFloatInitializer("w", tc.wShape, wVals),
+			}
+			if tc.withBias {
+				outC := tc.wShape[1] * tc.group
+				inNames = append(inNames, "b")
+				inits = append(inits, makeFloatInitializer("b", []int64{outC}, deterministicFloats(int(outC), 7309)))
+			}
+
+			wire := &onnxpb.ModelProto{
+				IrVersion:   proto.Int64(8),
+				OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(14)}},
+				Graph: &onnxpb.GraphProto{
+					Name:        proto.String("metal_conv_transpose_" + tc.name),
+					Input:       []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", tc.xShape)},
+					Output:      []*onnxpb.ValueInfoProto{makeONNX12ValueInfo("y", int32(onnxpb.TensorProto_FLOAT), nil, false)},
+					Initializer: inits,
+					Node: []*onnxpb.NodeProto{{
+						Name:   proto.String("ct"),
+						OpType: proto.String("ConvTranspose"),
+						Input:  inNames,
+						Output: []string{"y"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("strides"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: tc.strides},
+							{Name: proto.String("pads"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: tc.pads},
+							{Name: proto.String("dilations"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: tc.dilations},
+							{Name: proto.String("output_padding"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: tc.outPad},
+							{Name: proto.String("group"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(tc.group)},
+						},
+					}},
+				},
+			}
+
+			data := modelBytes(t, wire)
+			inputs := map[string]*Tensor{"x": floatTensor(t, tc.xShape, xVals)}
+			cpuOut, err := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), inputs, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			for _, prec := range []struct {
+				name string
+				wp   WeightPrecision
+				ap   ActivationPrecision
+				tol  float64
+			}{
+				{"FP32", WeightFloat32, ActivationFloat32, 1e-4},
+				{"WeightFP16", WeightFloat16, ActivationFloat32, 1e-2},
+				{"ActFP16", WeightFloat16, ActivationFloat16, 2e-2},
+			} {
+				t.Run(prec.name, func(t *testing.T) {
+					sess := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{
+						Device:              DeviceMetal,
+						WeightPrecision:     prec.wp,
+						ActivationPrecision: prec.ap,
+					}}))
+					gpuOut, runErr := sess.Run(context.Background(), inputs, RunOptions{})
+					if runErr != nil {
+						t.Fatal(runErr)
+					}
+
+					stats, statsErr := sess.GPUStats()
+					if statsErr != nil {
+						t.Fatal(statsErr)
+					}
+
+					if stats.HostFallbackOps != 0 || stats.DeviceOps != 1 || stats.ScopeSubmits != 1 {
+						t.Fatalf("expected GPU-resident ConvTranspose (%s), got stats=%+v", prec.name, stats)
 					}
 
 					compareOutputsAgainstCPU(t, cpuOut, gpuOut, prec.tol, prec.tol)

@@ -52,6 +52,7 @@ type metalEvaluation struct {
 	fusedConvActRan    map[int]bool
 	fusedLNOut         map[int]fusedLNResult
 	fusedSDPAHeld      map[int]*fusedSDPAHeld
+	fusedQDQActive     map[int]bool
 	deferredTransposes map[int]deferredTranspose
 	stepPosition       int
 	stats              SessionGPUStats
@@ -125,6 +126,19 @@ func (m *metalEvaluation) tryStep(e *evaluation, step operators.Step) (handled b
 		}
 	}
 
+	if info, ok := m.plan.fusedQDQSkip[step.Index]; ok {
+		if handled, err = m.tryFusedQDQSkip(e, step, info); handled || err != nil {
+			return handled, err
+		}
+	}
+
+	if info, ok := m.plan.fusedQDQFinal[step.Index]; ok {
+		if m.fusedQDQActive != nil && m.fusedQDQActive[step.Index] {
+			delete(m.fusedQDQActive, step.Index)
+			return m.tryFusedQDQFinish(e, step, info)
+		}
+	}
+
 	switch step.Operator {
 	case "Identity":
 		return m.tryIdentity(e, step)
@@ -156,6 +170,8 @@ func (m *metalEvaluation) tryStep(e *evaluation, step operators.Step) (handled b
 		return m.tryGather(e, step)
 	case "Conv":
 		return m.tryConv(e, step)
+	case "ConvTranspose":
+		return m.tryConvTranspose(e, step)
 	case "BatchNormalization":
 		return m.tryBatchNorm(e, step)
 	case "MaxPool", "AveragePool", "GlobalAveragePool":
@@ -1942,6 +1958,217 @@ func (m *metalEvaluation) tryConv(e *evaluation, step operators.Step) (handled b
 	return true, nil
 }
 
+func (m *metalEvaluation) tryFusedQDQSkip(e *evaluation, step operators.Step, info fusedQDQInfo) (handled bool, err error) {
+	var (
+		inIdx   = step.Inputs[0]
+		outIdx  = step.Outputs[0]
+		inType  DataType
+		inShape []int64
+	)
+
+	inType, inShape = m.valueMeta(e, inIdx)
+	if inType != Float32 || !validGPUShape(inShape) {
+		return false, nil
+	}
+
+	var src *gpu.Tensor
+	if src, err = m.ensureDeviceInput(e, inIdx); err != nil {
+		return true, err
+	}
+
+	root := m.roots[inIdx]
+	if root != nil {
+		m.refs[root]++
+	}
+
+	m.values[outIdx] = src
+	m.roots[outIdx] = root
+	m.shapes[outIdx] = slices.Clone(inShape)
+	if m.fusedQDQActive == nil {
+		m.fusedQDQActive = make(map[int]bool, len(m.plan.fusedQDQFinal))
+	}
+
+	m.fusedQDQActive[info.dqStepIndex] = true
+	return true, nil
+}
+
+func (m *metalEvaluation) tryFusedQDQFinish(e *evaluation, step operators.Step, info fusedQDQInfo) (handled bool, err error) {
+	var (
+		inIdx   = step.Inputs[0]
+		outIdx  = step.Outputs[0]
+		inGPU   = m.values[inIdx]
+		inShape = m.shapes[inIdx]
+	)
+
+	if inGPU == nil || !validGPUShape(inShape) {
+		return false, nil
+	}
+
+	if err = m.validateAndReserve(e, inShape); err != nil {
+		return true, err
+	}
+
+	var (
+		target       = m.activationDType()
+		inputTmpRoot *gpu.Tensor
+		dst          *gpu.Tensor
+		dstRoot      *gpu.Tensor
+	)
+
+	if inGPU, inputTmpRoot, err = m.ensureDType(inGPU, target); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(inputTmpRoot)
+	if dst, dstRoot, err = m.acquireBufferForDType(target, inShape); err != nil {
+		return true, fmt.Errorf("allocate Metal QuantizeDequantize destination: %w", err)
+	}
+
+	if err = m.ensureScope(); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, err
+	}
+
+	if err = m.scope.QuantizeDequantize(dst, inGPU, info.scale, info.zeroPoint, info.qMin, info.qMax); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, fmt.Errorf("encode Metal QuantizeDequantize: %w", err)
+	}
+
+	return true, m.publishGPUValue(e, outIdx, dst, dstRoot, inShape)
+}
+
+func (m *metalEvaluation) tryConvTranspose(e *evaluation, step operators.Step) (handled bool, err error) {
+	if len(step.Inputs) < 2 || step.Inputs[0] < 0 || step.Inputs[1] < 0 || len(step.Outputs) == 0 || step.Outputs[0] < 0 {
+		return false, nil
+	}
+
+	var (
+		xIdx    = step.Inputs[0]
+		wIdx    = step.Inputs[1]
+		hasBias = len(step.Inputs) > 2 && step.Inputs[2] >= 0
+		xType   DataType
+		wType   DataType
+		xShape  []int64
+		wShape  []int64
+		bShape  []int64
+	)
+
+	xType, xShape = m.valueMeta(e, xIdx)
+	wType, wShape = m.valueMeta(e, wIdx)
+	if xType != Float32 || wType != Float32 || len(xShape) != 4 || len(wShape) != 4 || !validGPUShape(xShape) || !validGPUShape(wShape) {
+		return false, nil
+	}
+
+	bIdx := -1
+	if hasBias {
+		bIdx = step.Inputs[2]
+		var bType DataType
+		bType, bShape = m.valueMeta(e, bIdx)
+		if bType != Float32 || len(bShape) != 1 || !validGPUShape(bShape) {
+			return false, nil
+		}
+	}
+
+	shapes := [][]int64{xShape, wShape}
+	if hasBias {
+		shapes = append(shapes, bShape)
+	}
+
+	var (
+		outShape []int64
+		pads     [4]int64
+	)
+
+	if outShape, pads, err = step.ConvTranspose.Shape(shapes, e.plan.limits.MaxDimension); err != nil || len(outShape) != 4 || !validGPUShape(outShape) {
+		return false, nil
+	}
+
+	if !convTranspose2DGeometryFitsInt32(xShape, wShape, outShape, step.ConvTranspose, pads) {
+		return false, nil
+	}
+
+	if err = m.validateAndReserve(e, outShape); err != nil {
+		return true, err
+	}
+
+	var (
+		input        *gpu.Tensor
+		inputTmpRoot *gpu.Tensor
+		weights      *gpu.Tensor
+		wTmpRoot     *gpu.Tensor
+		bias         *gpu.Tensor
+		bTmpRoot     *gpu.Tensor
+		dst          *gpu.Tensor
+		dstRoot      *gpu.Tensor
+	)
+
+	if input, err = m.ensureDeviceInput(e, xIdx); err != nil {
+		return true, err
+	}
+
+	if weights, err = m.ensureDeviceInput(e, wIdx); err != nil {
+		return true, err
+	}
+
+	if hasBias {
+		if bias, err = m.ensureDeviceInput(e, bIdx); err != nil {
+			return true, err
+		}
+	}
+
+	target := gpu.Float32
+	if m.plan.options.ActivationPrecision == ActivationFloat16 &&
+		weights.DType() == gpu.Float16 &&
+		(bias == nil || bias.DType() == gpu.Float16) {
+		target = gpu.Float16
+	}
+
+	if input, inputTmpRoot, err = m.ensureDType(input, target); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(inputTmpRoot)
+	if weights, wTmpRoot, err = m.ensureDType(weights, target); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(wTmpRoot)
+	if bias != nil {
+		if bias, bTmpRoot, err = m.ensureDType(bias, target); err != nil {
+			return true, err
+		}
+
+		defer m.releaseBuffer(bTmpRoot)
+	}
+
+	if dst, dstRoot, err = m.acquireBufferForDType(target, outShape); err != nil {
+		return true, fmt.Errorf("allocate Metal ConvTranspose destination: %w", err)
+	}
+
+	if err = m.ensureScope(); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, err
+	}
+
+	gpuCfg := gpu.ConvTranspose2DConfig{
+		StrideH:   int(step.ConvTranspose.Strides[0]),
+		StrideW:   int(step.ConvTranspose.Strides[1]),
+		PadTop:    int(pads[0]),
+		PadBottom: int(pads[2]),
+		PadLeft:   int(pads[1]),
+		PadRight:  int(pads[3]),
+		DilationH: int(step.ConvTranspose.Dilations[0]),
+		DilationW: int(step.ConvTranspose.Dilations[1]),
+		Group:     int(step.ConvTranspose.Groups),
+	}
+	if err = m.scope.ConvTranspose2D(dst, input, weights, bias, gpuCfg); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, fmt.Errorf("encode Metal ConvTranspose: %w", err)
+	}
+
+	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
+}
+
 func (m *metalEvaluation) tryBatchNorm(e *evaluation, step operators.Step) (handled bool, err error) {
 	if convStepIdx, folded := m.plan.foldedBNStep[step.Index]; folded && m.foldedConvRan[convStepIdx] {
 		inIdx := step.Inputs[0]
@@ -2923,7 +3150,29 @@ func (m *metalEvaluation) tryResize(e *evaluation, step operators.Step) (handled
 		return false, nil
 	}
 
-	if step.ResizeMode != "nearest" || step.ResizeCoordMode != "asymmetric" || step.ResizeNearestMode != "floor" {
+	var alignCorners bool
+	switch step.ResizeMode {
+	case "nearest":
+		if step.ResizeCoordMode != "asymmetric" || step.ResizeNearestMode != "floor" {
+			return false, nil
+		}
+	case "linear":
+		if step.ResizeCoordMode != "half_pixel" && step.ResizeCoordMode != "align_corners" {
+			return false, nil
+		}
+
+		alignCorners = step.ResizeCoordMode == "align_corners"
+	case "cubic":
+		if step.ResizeCoordMode != "half_pixel" && step.ResizeCoordMode != "align_corners" {
+			return false, nil
+		}
+
+		if math.IsNaN(float64(step.ResizeCubicCoeffA)) || math.IsInf(float64(step.ResizeCubicCoeffA), 0) {
+			return false, nil
+		}
+
+		alignCorners = step.ResizeCoordMode == "align_corners"
+	default:
 		return false, nil
 	}
 
@@ -2936,6 +3185,13 @@ func (m *metalEvaluation) tryResize(e *evaluation, step operators.Step) (handled
 	inType, inShape = m.valueMeta(e, inIdx)
 	if inType != Float32 || len(inShape) != 4 || !validGPUShape(inShape) {
 		return false, nil
+	}
+
+	if step.Inputs[1] >= 0 {
+		roiTensor := e.storage.values[step.Inputs[1]]
+		if roiTensor == nil || roiTensor.DataType() != Float32 || roiTensor.Rank() != 1 || roiTensor.Len() > 0 {
+			return false, nil
+		}
 	}
 
 	var (
@@ -2983,8 +3239,22 @@ func (m *metalEvaluation) tryResize(e *evaluation, step operators.Step) (handled
 
 	inH, inW := inShape[2], inShape[3]
 	outH, outW := outShape[2], outShape[3]
-	if (outH%inH != 0 && inH%outH != 0) || (outW%inW != 0 && inW%outW != 0) {
-		return false, nil
+	if step.ResizeMode == "nearest" {
+		if (outH%inH != 0 && inH%outH != 0) || (outW%inW != 0 && inW%outW != 0) {
+			return false, nil
+		}
+	} else {
+		outer := inShape[0] * inShape[1]
+		if outer > math.MaxUint32 || inH > math.MaxInt32 || inW > math.MaxInt32 || outH > math.MaxInt32 || outW > math.MaxInt32 {
+			return false, nil
+		}
+
+		if !alignCorners {
+			if (geo.Resized[2] && math.Abs(geo.Scales[2]-float64(outH)/float64(inH)) > 1e-6) ||
+				(geo.Resized[3] && math.Abs(geo.Scales[3]-float64(outW)/float64(inW)) > 1e-6) {
+				return false, nil
+			}
+		}
 	}
 
 	if err = m.validateAndReserve(e, outShape); err != nil {
@@ -3013,11 +3283,26 @@ func (m *metalEvaluation) tryResize(e *evaluation, step operators.Step) (handled
 	}
 
 	if err = m.ensureScope(); err != nil {
+		m.releaseBuffer(dstRoot)
 		return true, err
 	}
 
-	if err = m.scope.ResizeNearest2D(input, dst); err != nil {
-		return true, fmt.Errorf("encode Metal ResizeNearest2D: %w", err)
+	switch step.ResizeMode {
+	case "nearest":
+		if err = m.scope.ResizeNearest2D(input, dst); err != nil {
+			m.releaseBuffer(dstRoot)
+			return true, fmt.Errorf("encode Metal ResizeNearest2D: %w", err)
+		}
+	case "linear":
+		if err = m.scope.ResizeBilinear2D(dst, input, alignCorners); err != nil {
+			m.releaseBuffer(dstRoot)
+			return true, fmt.Errorf("encode Metal ResizeBilinear2D: %w", err)
+		}
+	case "cubic":
+		if err = m.scope.ResizeBicubic2D(dst, input, alignCorners, step.ResizeCubicCoeffA, false); err != nil {
+			m.releaseBuffer(dstRoot)
+			return true, fmt.Errorf("encode Metal ResizeBicubic2D: %w", err)
+		}
 	}
 
 	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
@@ -3245,6 +3530,30 @@ func resolveSingleAxisSlicePlan(
 	}
 
 	return outShape, slicedAxis, axisStart[slicedAxis], axisStep[slicedAxis], false, true
+}
+
+func convTranspose2DGeometryFitsInt32(
+	xShape, wShape, outShape []int64,
+	cfg operators.ConvTransposeConfig,
+	pads [4]int64,
+) (ok bool) {
+	if cfg.Strides[0] < 1 || cfg.Strides[1] < 1 ||
+		cfg.Dilations[0] < 1 || cfg.Dilations[1] < 1 ||
+		cfg.Groups < 1 ||
+		pads[0] < 0 || pads[1] < 0 || pads[2] < 0 || pads[3] < 0 {
+		return false
+	}
+
+	return xShape[2] <= math.MaxInt32 && xShape[3] <= math.MaxInt32 &&
+		outShape[2] <= math.MaxInt32 && outShape[3] <= math.MaxInt32 &&
+		wShape[2] <= math.MaxInt32 && wShape[3] <= math.MaxInt32 &&
+		cfg.Strides[0] <= math.MaxInt32 && cfg.Strides[1] <= math.MaxInt32 &&
+		pads[0] <= math.MaxInt32 && pads[1] <= math.MaxInt32 &&
+		cfg.Dilations[0] <= math.MaxInt32 && cfg.Dilations[1] <= math.MaxInt32 &&
+		cfg.Groups <= math.MaxInt32 &&
+		outShape[2]+pads[0] <= math.MaxInt32 && outShape[3]+pads[1] <= math.MaxInt32 &&
+		(wShape[2]-1)*cfg.Dilations[0] <= math.MaxInt32 &&
+		(wShape[3]-1)*cfg.Dilations[1] <= math.MaxInt32
 }
 
 func conv2DGeometryFitsInt32(xShape, wShape, outShape []int64, cfg gpu.Conv2DConfig) (ok bool) {
