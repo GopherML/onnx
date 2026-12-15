@@ -64,7 +64,7 @@ func (m *metalEvaluation) tryStep(e *evaluation, step operators.Step) (handled b
 		return m.tryGemm(e, step)
 	case "Add", "Sub", "Mul", "Div":
 		return m.tryElementwise(e, step)
-	case "Relu", "Sigmoid", "Tanh", "Gelu":
+	case "Relu", "Sigmoid", "Tanh", "Gelu", "Silu":
 		return m.tryActivation(e, step)
 	case "Clip":
 		return m.tryClip(e, step)
@@ -183,6 +183,8 @@ func (m *metalEvaluation) tryActivation(e *evaluation, step operators.Step) (han
 		} else {
 			err = m.scope.GELU(input, dst)
 		}
+	case "Silu":
+		err = m.scope.SiLU(input, dst)
 	}
 
 	if err != nil {

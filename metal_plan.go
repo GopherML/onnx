@@ -650,7 +650,7 @@ func (p *metalPlan) classifyStepInputs(
 			usedGeneral[right] = true
 			needsFloat32[right] = true
 		}
-	case "Relu", "LeakyRelu", "Sigmoid", "Tanh", "Gelu", "Softmax", "Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze",
+	case "Relu", "LeakyRelu", "Sigmoid", "Tanh", "Gelu", "Silu", "Softmax", "Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze",
 		"MaxPool", "AveragePool", "GlobalAveragePool":
 		if input := step.Inputs[0]; input >= 0 {
 			usedGeneral[input] = true
@@ -1019,7 +1019,7 @@ func isGuaranteedCPUOnlyConsumerSlot(step operators.Step, slot int, values []ope
 		return values[step.Inputs[0]].Info.DataType != Float32
 	case "Add", "Sub", "Mul", "Div",
 		"MatMul", "Gemm",
-		"Relu", "Sigmoid", "Tanh", "Gelu", "Clip", "LeakyRelu",
+		"Relu", "Sigmoid", "Tanh", "Gelu", "Silu", "Clip", "LeakyRelu",
 		"Softmax", "Transpose", "Flatten", "Conv",
 		"BatchNormalization", "MaxPool", "AveragePool", "GlobalAveragePool",
 		"Concat", "Split", "ReduceMean":
