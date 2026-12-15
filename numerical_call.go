@@ -207,7 +207,7 @@ func (c *numericalCall) plan(left, right, bias []int64, hasRight, hasBias bool, 
 		if err == nil && hasBias {
 			err = tensor.ValidateBroadcastTo(bias, c.shape)
 		}
-	case "Relu", "Sigmoid", "Tanh", "Gelu", "LeakyRelu", "Erf", "Sqrt",
+	case "Relu", "Sigmoid", "Tanh", "Gelu", "Silu", "LeakyRelu", "Erf", "Sqrt",
 		"Neg", "Reciprocal", "Abs", "Exp", "Log", "Floor", "Sin", "Cos", "HardSigmoid", "HardSwish":
 		c.shape = left
 	case "Min", "Max":
@@ -286,7 +286,7 @@ func (c *numericalCall) scratch(left, right []int64) (bytes int64, err error) {
 		return checkedScratch(c.bytes, 6)
 	case "Sigmoid", "Tanh":
 		return checkedScratch(c.bytes, 3)
-	case "Gelu", "Clip", "LeakyRelu", "Erf", "Sqrt",
+	case "Gelu", "Silu", "Clip", "LeakyRelu", "Erf", "Sqrt",
 		"Neg", "Reciprocal", "Abs", "Exp", "Log", "Floor", "Sin", "Cos", "HardSigmoid", "HardSwish":
 		return c.bytes, nil
 	case "Min", "Max":
@@ -428,6 +428,9 @@ func (c *numericalCall) runValue(ctx context.Context, destination *tensor.Tensor
 	switch c.step.Operator {
 	case "Gelu":
 		out, err = c.runGelu(ctx, out)
+		return out, extOut, err
+	case "Silu":
+		out, err = c.runSilu(ctx, out)
 		return out, extOut, err
 	case "Clip":
 		out, err = c.runClip(ctx, out)
@@ -841,6 +844,36 @@ func (c *numericalCall) runGelu(ctx context.Context, destination *tensor.Tensor)
 		} else {
 			values[index] = float32(0.5 * x * (1.0 + math.Erf(x/math.Sqrt2)))
 		}
+	}
+
+	if out, err = tensor.FromFloat32(c.shape, values); err != nil {
+		return nil, fmt.Errorf("%w: kernel: %w", ErrInvalidModel, err)
+	}
+
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	return out, nil
+}
+
+func (c *numericalCall) runSilu(ctx context.Context, destination *tensor.Tensor) (out *tensor.Tensor, err error) {
+	if c.bytes == 0 {
+		if err = ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		return destination, nil
+	}
+
+	var values []float32
+	if values, err = c.inputs[0].Float32Values(); err != nil {
+		return nil, fmt.Errorf("%w: kernel: %w", ErrInvalidModel, err)
+	}
+
+	for index, value := range values {
+		x := float64(value)
+		values[index] = float32(x / (1.0 + math.Exp(-x)))
 	}
 
 	if out, err = tensor.FromFloat32(c.shape, values); err != nil {

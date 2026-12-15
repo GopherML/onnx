@@ -2663,3 +2663,78 @@ func TestGraphOptimizerPartialShapeFolding(t *testing.T) {
 		}
 	})
 }
+
+func TestGraphOptimizerFuseSilu(t *testing.T) {
+	t.Run("fuses_both_mul_input_orders", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("silu_both_orders"),
+				Input: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("x", []int64{2, 6}),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("y", []int64{2, 6}),
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("sig1"), OpType: proto.String("Sigmoid"), Input: []string{"x"}, Output: []string{"s1"}},
+					{Name: proto.String("mul1"), OpType: proto.String("Mul"), Input: []string{"x", "s1"}, Output: []string{"h"}},
+					{Name: proto.String("sig2"), OpType: proto.String("Sigmoid"), Input: []string{"h"}, Output: []string{"s2"}},
+					{Name: proto.String("mul2"), OpType: proto.String("Mul"), Input: []string{"s2", "h"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		model := loadedModel(t, modelBytes(t, wire), Options{})
+		if len(model.plan.steps) != 2 || model.plan.steps[0].Operator != "Silu" || model.plan.steps[1].Operator != "Silu" {
+			t.Fatalf("expected 2 fused Silu steps, got %+v", model.plan.steps)
+		}
+
+		vals := deterministicFloats(12, 9601)
+		outs, err := modelSession(t, model).Run(context.Background(), map[string]*Tensor{
+			"x": floatTensor(t, []int64{2, 6}, vals),
+		}, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		got, err := outs[0].Tensor.Float32Values()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, v := range vals {
+			h := float64(v) / (1.0 + math.Exp(-float64(v)))
+			want := float32(h / (1.0 + math.Exp(-h)))
+			if math.Abs(float64(got[i]-want)) > 1e-6 {
+				t.Fatalf("idx %d: got %v, want %v", i, got[i], want)
+			}
+		}
+	})
+
+	t.Run("does_not_fuse_when_sigmoid_output_is_graph_output", func(t *testing.T) {
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("silu_shared_output"),
+				Input: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("x", []int64{2, 4}),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("s1", []int64{2, 4}),
+					makeFixedFloatValueInfo("y", []int64{2, 4}),
+				},
+				Node: []*onnxpb.NodeProto{
+					{Name: proto.String("sig1"), OpType: proto.String("Sigmoid"), Input: []string{"x"}, Output: []string{"s1"}},
+					{Name: proto.String("mul1"), OpType: proto.String("Mul"), Input: []string{"x", "s1"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		model := loadedModel(t, modelBytes(t, wire), Options{})
+		if len(model.plan.steps) != 2 || model.plan.steps[0].Operator != "Sigmoid" || model.plan.steps[1].Operator != "Mul" {
+			t.Fatalf("expected unfused Sigmoid+Mul when Sigmoid output is graph output, got %+v", model.plan.steps)
+		}
+	})
+}

@@ -7275,3 +7275,48 @@ func TestMetalInPlaceAddRowVectorBiasParity(t *testing.T) {
 		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-5)
 	})
 }
+
+func TestMetalSiluFusionParity(t *testing.T) {
+	requireMetal(t)
+
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(17)}},
+		Graph: &onnxpb.GraphProto{
+			Name: proto.String("metal_silu_fusion"),
+			Input: []*onnxpb.ValueInfoProto{
+				makeFixedFloatValueInfo("x", []int64{1, 8, 16, 16}),
+			},
+			Output: []*onnxpb.ValueInfoProto{
+				makeFixedFloatValueInfo("y", []int64{1, 8, 16, 16}),
+			},
+			Node: []*onnxpb.NodeProto{
+				{Name: proto.String("sig"), OpType: proto.String("Sigmoid"), Input: []string{"x"}, Output: []string{"s"}},
+				{Name: proto.String("mul"), OpType: proto.String("Mul"), Input: []string{"x", "s"}, Output: []string{"y"}},
+			},
+		},
+	}
+
+	data := modelBytes(t, wire)
+	inputs := map[string]*Tensor{
+		"x": floatTensor(t, []int64{1, 8, 16, 16}, deterministicFloats(8*16*16, 9602)),
+	}
+
+	cpuOut, err := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gpuSess := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}}))
+	gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stats, err := gpuSess.GPUStats()
+	if err != nil || stats.DeviceOps != 1 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
+		t.Fatalf("expected 1 fused SiLU DeviceOp and 1 ScopeSubmit, got %+v err=%v", stats, err)
+	}
+
+	compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-5)
+}

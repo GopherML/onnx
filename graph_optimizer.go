@@ -78,6 +78,10 @@ func (o *graphOptimizer) optimize() (err error) {
 		return err
 	}
 
+	if err = o.fuseSilu(); err != nil {
+		return err
+	}
+
 	if err = o.fuseMatMulAdd(); err != nil {
 		return err
 	}
@@ -1910,6 +1914,101 @@ func (o *graphOptimizer) isLayerNormParam(valueIdx int, widthDim graph.Dimension
 	return sameStaticDim(info.Dimensions[0], widthDim)
 }
 
+func (o *graphOptimizer) fuseSilu() (err error) {
+	consumers := make([]int, len(o.plan.values))
+	sigmoidPosByOutput := make(map[int]int)
+	for pos, step := range o.plan.steps {
+		if err = o.ctx.Err(); err != nil {
+			return err
+		}
+
+		if o.eliminated[pos] {
+			continue
+		}
+
+		for _, index := range step.Inputs {
+			if index >= 0 {
+				consumers[index]++
+			}
+		}
+
+		if step.Operator == "Sigmoid" && len(step.Inputs) == 1 && step.Inputs[0] >= 0 && len(step.Outputs) == 1 && step.Outputs[0] >= 0 {
+			sigmoidPosByOutput[step.Outputs[0]] = pos
+		}
+	}
+
+	if len(sigmoidPosByOutput) == 0 {
+		return nil
+	}
+
+	for mulPos := range o.plan.steps {
+		if err = o.ctx.Err(); err != nil {
+			return err
+		}
+
+		if o.eliminated[mulPos] {
+			continue
+		}
+
+		mulStep := o.plan.steps[mulPos]
+		if mulStep.Operator != "Mul" || len(mulStep.Inputs) != 2 || mulStep.Inputs[0] < 0 || mulStep.Inputs[1] < 0 || len(mulStep.Outputs) != 1 || mulStep.Outputs[0] < 0 {
+			continue
+		}
+
+		if mulStep.Inputs[0] == mulStep.Inputs[1] {
+			continue
+		}
+
+		if o.tryFuseSiluSlot(mulPos, mulStep.Inputs[0], mulStep.Inputs[1], consumers, sigmoidPosByOutput) {
+			continue
+		}
+
+		o.tryFuseSiluSlot(mulPos, mulStep.Inputs[1], mulStep.Inputs[0], consumers, sigmoidPosByOutput)
+	}
+
+	return nil
+}
+
+func (o *graphOptimizer) tryFuseSiluSlot(
+	mulPos int,
+	sigIdx int,
+	xIdx int,
+	consumers []int,
+	sigmoidPosByOutput map[int]int,
+) (fused bool) {
+	sigPos, hasSig := sigmoidPosByOutput[sigIdx]
+	if !hasSig || o.eliminated[sigPos] {
+		return false
+	}
+
+	if o.isOutput[sigIdx] || consumers[sigIdx] != 1 || o.aliases[sigIdx] != sigIdx || o.plan.values[sigIdx].Input {
+		return false
+	}
+
+	sigStep := o.plan.steps[sigPos]
+	if sigStep.Inputs[0] != xIdx {
+		return false
+	}
+
+	if o.plan.values[xIdx].Info.DataType != Float32 {
+		return false
+	}
+
+	mulStep := o.plan.steps[mulPos]
+	o.eliminated[sigPos] = true
+	o.plan.steps[mulPos] = operators.Step{
+		Index:         mulStep.Index,
+		Name:          mulStep.Name,
+		Domain:        mulStep.Domain,
+		Operator:      "Silu",
+		Opset:         mulStep.Opset,
+		SchemaVersion: mulStep.SchemaVersion,
+		Inputs:        []int{xIdx},
+		Outputs:       mulStep.Outputs,
+	}
+	return true
+}
+
 func (o *graphOptimizer) fuseMatMulAdd() (err error) {
 	consumers := make([]int, len(o.plan.values))
 	matmulPosByOutput := make(map[int]int)
@@ -2436,7 +2535,7 @@ func (o *graphOptimizer) compact() (err error) {
 func isFoldableOperator(operator string) (ok bool) {
 	switch operator {
 	case "Add", "Sub", "Mul", "Div", "Pow", "Min", "Max", "Range",
-		"Relu", "Sigmoid", "Tanh", "Softmax", "Gelu",
+		"Relu", "Sigmoid", "Tanh", "Softmax", "Gelu", "Silu",
 		"Clip", "LeakyRelu", "Erf", "Sqrt",
 		"Neg", "Reciprocal", "Abs", "Exp", "Log", "Floor", "Sin", "Cos", "HardSigmoid", "HardSwish",
 		"ReduceMean", "ReduceSum", "ReduceMax", "ReduceMin",
