@@ -17,10 +17,10 @@ GopherML's Go-native ONNX inference runtime and graph compiler, powered by [`Gop
 
 ## Highlights
 
-- **Pure-Go, zero-Python ONNX runtime**: Load `.onnx` models, supply named `float32`, `int64`, or `bool` tensors, and read named outputs on CPU without Python, `cgo`, or native C++ runtime libraries.
-- **Load-time graph compiler & optimizer**: Performs budget-bounded constant folding, redundant node elimination (`Identity`, no-op `Transpose`/`Reshape`), pattern fusions (`LayerNormalization`, `Gelu`, `MatMul + Add` to `Gemm`, `Pad + Conv`, `Conv + BatchNormalization`, and `Transpose + MatMul`), and lifetime-aware Metal activation buffer pooling.
-- **Powered by `GopherML/neuralnetwork v0.21.0`**: Combines vectorized CPU execution (ARM64 NEON / x86-64 SIMD) with opt-in resident Apple Silicon Metal GPU execution (`DeviceMetal`) supporting `WeightFloat32`, `WeightFloat16`, and `WeightBFloat16` weights plus opt-in `ActivationFloat16` CNN activations.
-- **Audited conformance & safety**: Supports ONNX IR 6–10 standard-domain opsets **11–20** (**37** operators at opsets 11–16, **38** at 17–19, and **39** at 20 in [CAPABILITIES.md](CAPABILITIES.md)) with finite resource budgets (`Options.Limits`), explicit `ExternalDataResolver` authorization, and `context.Context` cancellation.
+- **Pure-Go, zero-Python ONNX runtime**: Load `.onnx` models, supply named `float32`, `float16`, `int64`, `int32`, or `bool` tensors, and read named outputs on CPU without Python, `cgo`, or native C++ runtime libraries.
+- **Load-time graph compiler & optimizer**: Performs budget-bounded constant folding (including partial fixed-axis `Shape` folding), redundant node elimination (`Identity`, no-op `Transpose`/`Reshape`), pattern fusions (`LayerNormalization`, `Gelu`, `MatMul + Add` to `Gemm`, `Pad + Conv`, `Conv + BatchNormalization`, and `Transpose + MatMul`), per-session `Shape` vector caching, and lifetime-aware Metal activation buffer pooling.
+- **Powered by `GopherML/neuralnetwork v0.22.0`**: Combines vectorized CPU execution (ARM64 NEON / x86-64 SIMD) with opt-in resident Apple Silicon Metal GPU execution (`DeviceMetal`) supporting single-`Scope` transformer residency, in-place `AddRowVector` bias epilogues, `WeightFloat32`/`WeightFloat16`/`WeightBFloat16` weights, and opt-in `ActivationFloat16` CNN activations.
+- **Audited conformance & safety**: Supports **67 operators** across ONNX IR 6–10 and standard-domain opsets **11–21** (146 audited records in [CAPABILITIES.md](CAPABILITIES.md)) including dynamic non-leading input dimensions (`[batch, seq_len]`, `[batch, C, H, W]`), finite resource budgets (`Options.Limits`), explicit `ExternalDataResolver` authorization, and `context.Context` cancellation.
 - **Safe concurrent inference**: `Model` shares immutable compiled plans and resident weights across goroutines, while each `Session` isolates per-run state, rejects overlapping `Run`/`Close` with `ErrBusy`, and returns independent owned output copies.
 
 **Scope & execution boundaries:** `onnx` is an embedded Go inference runtime and static graph compiler—not a training engine, dynamic autograd runtime, or model server. Execution accepts bounded models matching the audited capability manifest ([CAPABILITIES.md](CAPABILITIES.md)), requires explicit `Options.ExternalData` authorization for external weights, and fails explicitly at load time with `ErrUnavailable` if `DeviceMetal` is requested on non-Metal builds or hosts without Metal.
@@ -127,7 +127,7 @@ CGO_ENABLED=0 go run ./examples/inference -graph mlp -batch 1
 
 ### Capability & Reference Guides
 
-- **Operator & profile contract**: [CAPABILITIES.md](CAPABILITIES.md) (generated table of 93 audited capability records across IR 6–10 and opsets 11–20) and canonical embedded manifest [capabilities.json](capabilities.json).
+- **Operator & profile contract**: [CAPABILITIES.md](CAPABILITIES.md) (generated table of 146 audited capability records across 67 operators, IR 6–10, and opsets 11–21) and canonical embedded manifest [capabilities.json](capabilities.json).
 - **Metal GPU & ORT benchmark report**: [GPU_ONNX_REPORT.md](GPU_ONNX_REPORT.md) (complete operator mapping, single-scope residency diagnostics, precision error distributions, and live ORT 1.22.2 parity/benchmark logs).
 - **Coding agents & conventions**: [AGENTS.md](AGENTS.md), [STYLEGUIDE.md](STYLEGUIDE.md), and the [PR template](.github/PULL_REQUEST_TEMPLATE.md).
 - **Third-party notices**: [third_party/README.md](third_party/README.md) (upstream artifacts and dependency licenses).
@@ -136,16 +136,25 @@ CGO_ENABLED=0 go run ./examples/inference -graph mlp -batch 1
 
 | Backend | Build Mode | Target | Precision / Capabilities |
 | :--- | :--- | :--- | :--- |
-| **Portable purego** | `CGO_ENABLED=0 -tags=purego` | Any Go OS/Arch | Portable `float32`/`int64`/`bool` CPU reference kernels across all supported opsets (11–20); zero `cgo` or assembly |
-| **CPU NEON (ARM64)** | `CGO_ENABLED=0` (default) | Apple Silicon & ARM64 (`GOARM64`) | Vectorized `float32`/`int64`/`bool` CPU execution via `GopherML/neuralnetwork` with zero `cgo` (`amd64` uses `tphakala/simd` + Go fallbacks; portable fallback elsewhere) |
-| **Metal GPU (Apple Silicon)** | `CGO_ENABLED=1 -tags=metal` | `darwin/arm64` (Apple Silicon) | Opt-in `DeviceMetal` single-scope resident execution with `metalCache` pooling; `WeightFloat32`/`WeightFloat16`/`WeightBFloat16` weights, `ActivationFloat16` CNN activations, and seamless CPU fallback for host-only ops |
+| **Portable purego** | `CGO_ENABLED=0 -tags=purego` | Any Go OS/Arch | Portable `float32`/`float16`/`int64`/`int32`/`bool` CPU reference kernels across all 67 operators and opsets 11–21; zero `cgo` or assembly |
+| **CPU NEON (ARM64)** | `CGO_ENABLED=0` (default) | Apple Silicon & ARM64 (`GOARM64`) | Vectorized `float32`/`float16`/`int64`/`int32`/`bool` CPU execution via `GopherML/neuralnetwork v0.22.0` with zero `cgo` (`amd64` uses `tphakala/simd` + Go fallbacks; portable fallback elsewhere) |
+| **Metal GPU (Apple Silicon)** | `CGO_ENABLED=1 -tags=metal` | `darwin/arm64` (Apple Silicon) | Opt-in `DeviceMetal` single-`Scope` resident execution with `metalCache` pooling, 2D-flattened `MatMul`, in-place `AddRowVector` bias, `WeightFloat32`/`WeightFloat16`/`WeightBFloat16` weights, `ActivationFloat16` CNN activations, and seamless CPU fallback for host-only ops |
 
 ## Apple Silicon Benchmarks
 
-Verified measurements captured on **Apple M3** (`darwin/arm64`) from the CPU comparison and [GPU_ONNX_REPORT.md](GPU_ONNX_REPORT.md):
+Verified measurements captured on **Apple M3** (`darwin/arm64`) with `GopherML/neuralnetwork v0.22.0` against live ONNX Runtime (`CPUExecutionProvider`):
+
+### Full Real-World Models (End-to-End Parity Verified vs. ONNX Runtime)
+
+| Model | Workload / Input Shape | Nodes | Go CPU NEON | Go Metal FP32 | ORT CPU | Metal vs. CPU / ORT CPU | Parity vs. ORT |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- | ---: |
+| **`all-MiniLM-L6-v2`** | BERT/MiniLM encoder (`[1, 8]`) | 780 | 4.54 ms | **3.02 ms** (`min 2.86 ms`) | 0.97 ms | **1.5× CPU** (`ScopeSubmits=1`) | `max_abs = 3.10e-6` |
+| **`vit-base-patch16-224`** | Vision Transformer (`[1, 3, 224, 224]`) | 1,242 | 419.56 ms | **29.50 ms** (`min 29.44 ms`) | 90.67 ms | **14.2× CPU · 3.1× ORT CPU** (`ScopeSubmits=1`) | `max_abs = 5.42e-6` |
+| **`yolov8n`** | Object Detector (`[1, 3, 640, 640]`) | 233 | 226.39 ms | **22.82 ms** (`min 21.99 ms`) | 32.14 ms | **9.9× CPU · 1.4× ORT CPU** | `mean_abs = 1.55e-6` |
+| **`convnext-tiny-224`** | Modern ConvNet (`[1, 3, 224, 224]`) | 573 | 298.05 ms | **29.88 ms** (`min 29.38 ms`) | 34.08 ms | **10.0× CPU · 1.14× ORT CPU** | `max_abs = 5.23e-6` |
 
 - **MNIST CNN (CPU NEON vs. ORT 1.19.2, graph optimizations disabled):** **50.917 µs** (Go `CGO_ENABLED=0`, `GOMAXPROCS=1`) vs. **44.667 µs** (ORT `CPUExecutionProvider`, 1T) — **1.14× ORT latency**, down from an initial `1,187.81 µs` baseline (**23.3×** speedup).
-- **Production-style Metal GPU vs. CPU NEON & live ORT 1.22.2 (`ORT_ENABLE_ALL`, `GPU_ONNX_REPORT.md` `ONNX-20` / `ONNX-19`):**
+- **Production-style Metal GPU vs. CPU NEON & live ORT 1.22.2 (`ORT_ENABLE_ALL`, [GPU_ONNX_REPORT.md](GPU_ONNX_REPORT.md) `ONNX-20` / `ONNX-19`):**
 
 | Workload (Apple M3) | Go CPU 1T | Go CPU MT (8c) | ORT 1.22.2 1T | ORT 1.22.2 MT | Go Metal (Best Mode) | Metal vs. ORT 1T (vs. ORT MT) |
 | :--- | ---: | ---: | ---: | ---: | :--- | :--- |
@@ -158,7 +167,7 @@ Tiny graphs and small `batch=1` MLPs remain faster on CPU NEON (`mlp.onnx`: `3.4
 
 ### Performance vs. ONNX Runtime (MNIST CPU)
 
-The archived [Pass 20 measurements](https://github.com/GopherML/onnx/blob/ffc64b74c79167e64ca2354785bc5e3338640127/PERFORMANCE_PASS20.md) compare the same pinned pretrained MNIST CNN and named inputs on **Apple M3, macOS arm64, Go 1.27.2**, using `neuralnetwork` v0.10.10 (at the time of that archived pass; current `main` uses `GopherML/neuralnetwork v0.21.0`) and **ORT 1.19.2 CPUExecutionProvider**.
+The archived [Pass 20 measurements](https://github.com/GopherML/onnx/blob/ffc64b74c79167e64ca2354785bc5e3338640127/PERFORMANCE_PASS20.md) compare the same pinned pretrained MNIST CNN and named inputs on **Apple M3, macOS arm64, Go 1.27.2**, using `neuralnetwork` v0.10.10 (at the time of that archived pass; current `main` uses `GopherML/neuralnetwork v0.22.0`) and **ORT 1.19.2 CPUExecutionProvider**.
 
 | Runtime | Median inference latency | Range of seven report medians |
 | :--- | ---: | ---: |
@@ -222,7 +231,7 @@ This benchmark skips when the optional model is absent. Its results alone do not
 
 ### Model Loading, Metadata & Output Selection
 
-`Load` accepts an `io.Reader`; `LoadBytes` accepts model bytes; `LoadFile` opens and closes the model path. `NewFloat32`, `NewInt64`, and `NewBool` copy row-major values and shapes, and typed output accessors (`Float32Values`, `Int64Values`, `BoolValues`) also return independent copies.
+`Load` accepts an `io.Reader`; `LoadBytes` accepts model bytes; `LoadFile` opens and closes the model path. `NewFloat32`, `NewFloat16`, `NewInt64`, `NewInt32`, and `NewBool` copy row-major values and shapes, and typed output accessors (`Float32Values`, `Float16Values`, `Int64Values`, `Int32Values`, `BoolValues`) also return independent copies.
 
 Use `model.Metadata().Inputs` and `.Outputs` to inspect names, types, dimensions, and defaulted inputs. Input names are the keys in the map passed to `Session.Run`. An omitted defaulted input uses its initializer; supplying it overrides that default within the declared type and shape.
 
@@ -262,9 +271,9 @@ External weights require `Options.ExternalData`, including with `LoadFile`. Use 
 
 ### Compatible Models & Resource Limits
 
-The supported profile is **IR 6–10**, exactly one empty standard-domain import at **opsets 11–20**, dense **float32/int64/bool** tensors, and serial CPU or opt-in Metal GPU execution. The [capability table](CAPABILITIES.md) lists **37** operators at opsets 11–16, **38** at opsets 17–19, and **39** at opset 20, with exact dtype, rank, attribute, and optional-slot restrictions.
+The supported profile is **IR 6–10**, exactly one empty standard-domain import at **opsets 11–21**, dense **float32/float16/int64/int32/bool** tensors, dynamic leading and non-leading input dimensions, and serial CPU or opt-in Metal GPU execution. The [capability table](CAPABILITIES.md) lists **67 operators** (146 audited capability records) with exact dtype, rank, attribute, and optional-slot restrictions.
 
-Supported graphs include MLPs, branching and residual graphs, multiple named inputs/outputs, dynamic dimensions, scalar/empty tensors, runtime shape subgraphs, NCHW 2D CNNs (`Conv`, `BatchNormalization`, `MaxPool`, `AveragePool`, `GlobalAveragePool`), `LayerNormalization` (opset 17+), `Gelu` (opset 20), and Transformer encoder blocks. Check the capability table before exporting or choosing a model; support for a backend kernel alone does not establish model compatibility. Arbitrary ONNX models are not supported.
+Verified real-world models include transformer encoders (`all-MiniLM-L6-v2`), Vision Transformers (`vit-base-patch16-224`), object detectors (`yolov8n`), modern ConvNets (`convnext-tiny-224`), MLPs, branching/residual CNNs, and models with runtime shape subgraphs, `Resize`, `LayerNormalization`, `Gelu`, `Trilu`, and multi-dtype `Cast`/`Where` masks. Check the capability table before exporting or choosing a model; support for a backend kernel alone does not establish model compatibility. Arbitrary ONNX models (e.g., control-flow subgraphs, sequence/optional types, or quantized INT8 ops) are not supported.
 
 `Options{}` selects finite resource limits. Configure `Options.Limits` when you need explicit load, tensor, live-memory, workspace, or session budgets. These are logical runtime budgets rather than process RSS limits. See the archived [runtime contract](https://github.com/GopherML/onnx/blob/a5ea458f0ec147f7878d838730751a841549fb46/docs/runtime-contract.md) for accounting and numerical policies, including pooling and normalization reference differences.
 
