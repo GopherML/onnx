@@ -165,6 +165,10 @@ func hasPlanner(record capability.Record) (supported bool) {
 		return record.SchemaVersion == 11 || record.SchemaVersion == 13 || record.SchemaVersion == 18 || record.SchemaVersion == 19
 	case "QuantizeLinear", "DequantizeLinear":
 		return record.SchemaVersion == 10 || record.SchemaVersion == 13 || record.SchemaVersion == 19 || record.SchemaVersion == 21
+	case "DynamicQuantizeLinear":
+		return record.SchemaVersion == 11
+	case "MatMulInteger", "ConvInteger":
+		return record.SchemaVersion == 10
 	}
 
 	return false

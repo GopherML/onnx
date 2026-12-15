@@ -226,7 +226,7 @@ func (c *compiler) node(node graph.Node) (err error) {
 }
 
 func (c *compiler) infer(node graph.Node, step *Step) (outputs []graph.ValueInfo, constant *graph.Constant, err error) {
-	if (len(step.Outputs) != 1 && node.Operator != "MaxPool" && node.Operator != "LayerNormalization" && node.Operator != "Split") || step.Outputs[0] < 0 {
+	if (len(step.Outputs) != 1 && node.Operator != "MaxPool" && node.Operator != "LayerNormalization" && node.Operator != "Split" && node.Operator != "DynamicQuantizeLinear") || step.Outputs[0] < 0 {
 		return nil, nil, fmt.Errorf("%w: planner requires one named output", graph.ErrUnsupported)
 	}
 
@@ -297,6 +297,13 @@ func (c *compiler) infer(node graph.Node, step *Step) (outputs []graph.ValueInfo
 			info, err = c.inferResize(node, step, inputs)
 		case node.Operator == "QuantizeLinear" || node.Operator == "DequantizeLinear":
 			info, err = inferQDQ(node, step, inputs)
+		case node.Operator == "DynamicQuantizeLinear":
+			outputs, err = inferDynamicQuantizeLinear(inputs)
+			return outputs, nil, err
+		case node.Operator == "MatMulInteger":
+			info, err = inferMatMulInteger(step, inputs)
+		case node.Operator == "ConvInteger":
+			info, err = inferConvInteger(node, step, inputs)
 		case node.Operator == "ConvTranspose":
 			info, err = inferConvTranspose(node, step, inputs, c.limits.MaxDimension)
 		case IsCNNOperator(node.Operator):
@@ -1174,6 +1181,14 @@ func acceptsInputType(operator string, schemaVersion int64, slot int, names []st
 		}
 	}
 
+	if operator == "DynamicQuantizeLinear" {
+		return dataType == tensor.Invalid || dataType == tensor.Float32
+	}
+
+	if operator == "MatMulInteger" || operator == "ConvInteger" {
+		return dataType == tensor.Invalid || dataType == Uint8 || dataType == Int8
+	}
+
 	return acceptsType(names, dataType)
 }
 
@@ -1181,10 +1196,12 @@ func acceptsOutputType(operator string, names []string, dataType tensor.DataType
 	switch operator {
 	case "Less", "LessOrEqual", "Greater", "GreaterOrEqual":
 		return dataType == tensor.Invalid || dataType == Bool
-	case "QuantizeLinear":
+	case "QuantizeLinear", "DynamicQuantizeLinear":
 		return dataType == tensor.Invalid || dataType == Uint8 || dataType == Int8
 	case "DequantizeLinear":
 		return dataType == tensor.Invalid || dataType == tensor.Float32 || dataType == Float16
+	case "MatMulInteger", "ConvInteger":
+		return dataType == tensor.Invalid || dataType == Int32
 	}
 
 	return acceptsType(names, dataType)

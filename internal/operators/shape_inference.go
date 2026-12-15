@@ -1120,3 +1120,143 @@ func inferConvTranspose(node graph.Node, step *Step, inputs []graph.ValueInfo, m
 
 	return info, nil
 }
+
+func inferDynamicQuantizeLinear(inputs []graph.ValueInfo) (outputs []graph.ValueInfo, err error) {
+	if inputs[0].DataType != tensor.Invalid && inputs[0].DataType != tensor.Float32 {
+		return nil, fmt.Errorf("%w: DynamicQuantizeLinear x dtype %v unsupported", graph.ErrUnsupported, inputs[0].DataType)
+	}
+
+	y := graph.ValueInfo{
+		DataType:   Uint8,
+		ShapeKnown: inputs[0].ShapeKnown,
+		Dimensions: slices.Clone(inputs[0].Dimensions),
+	}
+	yScale := graph.ValueInfo{
+		DataType:   tensor.Float32,
+		ShapeKnown: true,
+	}
+	yZeroPoint := graph.ValueInfo{
+		DataType:   Uint8,
+		ShapeKnown: true,
+	}
+	return []graph.ValueInfo{y, yScale, yZeroPoint}, nil
+}
+
+func inferMatMulInteger(step *Step, inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
+	for slot := 0; slot < 2; slot++ {
+		if inputs[slot].DataType != tensor.Invalid && inputs[slot].DataType != Uint8 && inputs[slot].DataType != Int8 {
+			return info, fmt.Errorf("%w: MatMulInteger input %d dtype %v unsupported", graph.ErrUnsupported, slot, inputs[slot].DataType)
+		}
+	}
+
+	if len(inputs) > 2 && step.Inputs[2] >= 0 {
+		if err = validateMatMulIntegerZeroPoint("a_zero_point", inputs[0], inputs[2], true); err != nil {
+			return info, err
+		}
+	}
+
+	if len(inputs) > 3 && step.Inputs[3] >= 0 {
+		if err = validateMatMulIntegerZeroPoint("b_zero_point", inputs[1], inputs[3], false); err != nil {
+			return info, err
+		}
+	}
+
+	if info, err = inferProduct(*step, inputs[:2]); err != nil {
+		return info, err
+	}
+
+	info.DataType = Int32
+	return info, nil
+}
+
+func validateMatMulIntegerZeroPoint(name string, data, zp graph.ValueInfo, isRow bool) (err error) {
+	if zp.DataType != tensor.Invalid && zp.DataType != Uint8 && zp.DataType != Int8 {
+		return fmt.Errorf("%w: MatMulInteger %s dtype %v unsupported", graph.ErrUnsupported, name, zp.DataType)
+	}
+
+	if zp.DataType != tensor.Invalid && data.DataType != tensor.Invalid && zp.DataType != data.DataType {
+		return fmt.Errorf("%w: MatMulInteger %s dtype %v differs from input dtype %v", graph.ErrInvalidModel, name, zp.DataType, data.DataType)
+	}
+
+	if !zp.ShapeKnown {
+		return nil
+	}
+
+	if len(zp.Dimensions) > 1 {
+		return fmt.Errorf("%w: MatMulInteger %s must be scalar or 1D", graph.ErrInvalidModel, name)
+	}
+
+	if len(zp.Dimensions) == 1 && zp.Dimensions[0].Kind == graph.FixedDimension && zp.Dimensions[0].Value != 1 {
+		zpLen := zp.Dimensions[0].Value
+		if data.ShapeKnown {
+			if len(data.Dimensions) < 2 {
+				return fmt.Errorf("%w: MatMulInteger %s length %d incompatible with 1D input", graph.ErrInvalidModel, name, zpLen)
+			}
+
+			targetIdx := len(data.Dimensions) - 1
+			if isRow {
+				targetIdx = len(data.Dimensions) - 2
+			}
+
+			targetDim := data.Dimensions[targetIdx]
+			if targetDim.Kind == graph.FixedDimension && targetDim.Value != zpLen {
+				return fmt.Errorf("%w: MatMulInteger %s length %d differs from dimension %d", graph.ErrInvalidModel, name, zpLen, targetDim.Value)
+			}
+		}
+	}
+
+	return nil
+}
+
+func inferConvInteger(node graph.Node, step *Step, inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
+	for slot := 0; slot < 2; slot++ {
+		if inputs[slot].DataType != tensor.Invalid && inputs[slot].DataType != Uint8 && inputs[slot].DataType != Int8 {
+			return info, fmt.Errorf("%w: ConvInteger input %d dtype %v unsupported", graph.ErrUnsupported, slot, inputs[slot].DataType)
+		}
+	}
+
+	if len(inputs) > 2 && step.Inputs[2] >= 0 {
+		xzp := inputs[2]
+		if xzp.DataType != tensor.Invalid && xzp.DataType != Uint8 && xzp.DataType != Int8 {
+			return info, fmt.Errorf("%w: ConvInteger x_zero_point dtype %v unsupported", graph.ErrUnsupported, xzp.DataType)
+		}
+
+		if xzp.DataType != tensor.Invalid && inputs[0].DataType != tensor.Invalid && xzp.DataType != inputs[0].DataType {
+			return info, fmt.Errorf("%w: ConvInteger x_zero_point dtype %v differs from x dtype %v", graph.ErrInvalidModel, xzp.DataType, inputs[0].DataType)
+		}
+
+		if xzp.ShapeKnown && (len(xzp.Dimensions) > 1 || (len(xzp.Dimensions) == 1 && xzp.Dimensions[0].Kind == graph.FixedDimension && xzp.Dimensions[0].Value != 1)) {
+			return info, fmt.Errorf("%w: ConvInteger x_zero_point must be scalar", graph.ErrInvalidModel)
+		}
+	}
+
+	if len(inputs) > 3 && step.Inputs[3] >= 0 {
+		wzp := inputs[3]
+		if wzp.DataType != tensor.Invalid && wzp.DataType != Uint8 && wzp.DataType != Int8 {
+			return info, fmt.Errorf("%w: ConvInteger w_zero_point dtype %v unsupported", graph.ErrUnsupported, wzp.DataType)
+		}
+
+		if wzp.DataType != tensor.Invalid && inputs[1].DataType != tensor.Invalid && wzp.DataType != inputs[1].DataType {
+			return info, fmt.Errorf("%w: ConvInteger w_zero_point dtype %v differs from w dtype %v", graph.ErrInvalidModel, wzp.DataType, inputs[1].DataType)
+		}
+
+		if wzp.ShapeKnown {
+			if len(wzp.Dimensions) > 1 {
+				return info, fmt.Errorf("%w: ConvInteger w_zero_point must be scalar or 1D", graph.ErrInvalidModel)
+			}
+
+			if len(wzp.Dimensions) == 1 && wzp.Dimensions[0].Kind == graph.FixedDimension && wzp.Dimensions[0].Value != 1 {
+				if inputs[1].ShapeKnown && len(inputs[1].Dimensions) > 0 && inputs[1].Dimensions[0].Kind == graph.FixedDimension && wzp.Dimensions[0].Value != inputs[1].Dimensions[0].Value {
+					return info, fmt.Errorf("%w: ConvInteger w_zero_point length %d differs from output channels %d", graph.ErrInvalidModel, wzp.Dimensions[0].Value, inputs[1].Dimensions[0].Value)
+				}
+			}
+		}
+	}
+
+	if info, err = inferCNN(node, step, inputs[:2]); err != nil {
+		return info, err
+	}
+
+	info.DataType = Int32
+	return info, nil
+}

@@ -17,7 +17,7 @@ import (
 
 func TestCapabilitiesCanonicalManifest(t *testing.T) {
 	records := Capabilities()
-	if len(records) != 155 {
+	if len(records) != 158 {
 		t.Fatalf("capability count = %d", len(records))
 	}
 
@@ -52,7 +52,7 @@ func TestCapabilitiesCanonicalManifest(t *testing.T) {
 		}
 	}
 
-	if implemented != 155 {
+	if implemented != 158 {
 		t.Fatalf("implemented count = %d", implemented)
 	}
 
