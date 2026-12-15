@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"slices"
+	"sync"
 
 	"github.com/GopherML/neuralnetwork/tensor"
 	"github.com/GopherML/onnx/internal/operators"
@@ -822,29 +824,31 @@ func (c *numericalCall) runGelu(ctx context.Context, destination *tensor.Tensor)
 	}
 
 	useTanh := c.step.Approximate == "tanh"
-	for index, value := range values {
-		x := float64(value)
-		if math.IsNaN(x) {
-			continue
-		}
+	parallelUnaryFloat32(len(values), func(start, end int) {
+		for index := start; index < end; index++ {
+			x := float64(values[index])
+			if math.IsNaN(x) {
+				continue
+			}
 
-		if math.IsInf(x, -1) {
-			values[index] = 0
-			continue
-		}
+			if math.IsInf(x, -1) {
+				values[index] = 0
+				continue
+			}
 
-		if math.IsInf(x, 1) {
-			values[index] = float32(math.Inf(1))
-			continue
-		}
+			if math.IsInf(x, 1) {
+				values[index] = float32(math.Inf(1))
+				continue
+			}
 
-		if useTanh {
-			inner := geluSqrt2OverPi * (x + geluTanhCoeff*x*x*x)
-			values[index] = float32(0.5 * x * (1.0 + math.Tanh(inner)))
-		} else {
-			values[index] = float32(0.5 * x * (1.0 + math.Erf(x/math.Sqrt2)))
+			if useTanh {
+				inner := geluSqrt2OverPi * (x + geluTanhCoeff*x*x*x)
+				values[index] = float32(0.5 * x * (1.0 + math.Tanh(inner)))
+			} else {
+				values[index] = float32(0.5 * x * (1.0 + math.Erf(x/math.Sqrt2)))
+			}
 		}
-	}
+	})
 
 	if out, err = tensor.FromFloat32(c.shape, values); err != nil {
 		return nil, fmt.Errorf("%w: kernel: %w", ErrInvalidModel, err)
@@ -871,10 +875,12 @@ func (c *numericalCall) runSilu(ctx context.Context, destination *tensor.Tensor)
 		return nil, fmt.Errorf("%w: kernel: %w", ErrInvalidModel, err)
 	}
 
-	for index, value := range values {
-		x := float64(value)
-		values[index] = float32(x / (1.0 + math.Exp(-x)))
-	}
+	parallelUnaryFloat32(len(values), func(start, end int) {
+		for index := start; index < end; index++ {
+			x := float64(values[index])
+			values[index] = float32(x / (1.0 + math.Exp(-x)))
+		}
+	})
 
 	if out, err = tensor.FromFloat32(c.shape, values); err != nil {
 		return nil, fmt.Errorf("%w: kernel: %w", ErrInvalidModel, err)
@@ -885,6 +891,41 @@ func (c *numericalCall) runSilu(ctx context.Context, destination *tensor.Tensor)
 	}
 
 	return out, nil
+}
+
+const parallelUnaryMinElems = 16384
+const parallelUnaryChunkElems = 8192
+
+func parallelUnaryFloat32(n int, fn func(start, end int)) {
+	if n < parallelUnaryMinElems {
+		fn(0, n)
+		return
+	}
+
+	workers := min(runtime.GOMAXPROCS(0), n/parallelUnaryChunkElems)
+	if workers <= 1 {
+		fn(0, n)
+		return
+	}
+
+	var (
+		chunk = (n + workers - 1) / workers
+		wg    sync.WaitGroup
+	)
+	for w := 1; w < workers; w++ {
+		start := w * chunk
+		if start >= n {
+			break
+		}
+		end := min(start+chunk, n)
+		wg.Add(1)
+		go func(s, e int) {
+			defer wg.Done()
+			fn(s, e)
+		}(start, end)
+	}
+	fn(0, min(chunk, n))
+	wg.Wait()
 }
 
 func (c *numericalCall) runClip(ctx context.Context, destination *tensor.Tensor) (out *tensor.Tensor, err error) {
