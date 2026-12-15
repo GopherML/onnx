@@ -54,6 +54,8 @@ func newMetalPlan(
 	p.fusedSDPAFinal = make(map[int]int)
 	p.fusedSDPATransposeSkip = make(map[int]int)
 	p.fusedSDPATransposeRewrite = make(map[int][]int64)
+	p.fusedQDQSkip = make(map[int]fusedQDQInfo)
+	p.fusedQDQFinal = make(map[int]fusedQDQInfo)
 	p.scalarFloat32Constants = make(map[int]float32)
 	p.stats = GPUStats{
 		Active:              true,
@@ -102,6 +104,8 @@ type metalPlan struct {
 	fusedSDPAFinal            map[int]int
 	fusedSDPATransposeSkip    map[int]int
 	fusedSDPATransposeRewrite map[int][]int64
+	fusedQDQSkip              map[int]fusedQDQInfo
+	fusedQDQFinal             map[int]fusedQDQInfo
 	scalarFloat32Constants    map[int]float32
 	activationNeedsFloat32    []bool
 	allConsumersCPUOnly       []bool
@@ -117,6 +121,7 @@ func (p *metalPlan) uploadConstants(
 ) (err error) {
 	var (
 		constants         = make([]*graph.Constant, len(values))
+		allConstants      = make([]*graph.Constant, len(values))
 		convStepsByOutput = make(map[int]operators.Step)
 		usedGeneral       = make([]bool, len(values))
 		usedTransposed    = make([]bool, len(values))
@@ -129,8 +134,11 @@ func (p *metalPlan) uploadConstants(
 			return err
 		}
 
-		if !value.Input && value.Producer < 0 && value.Default != nil && value.Default.DataType() == Float32 {
-			constants[index] = value.Default
+		if !value.Input && value.Producer < 0 && value.Default != nil {
+			allConstants[index] = value.Default
+			if value.Default.DataType() == Float32 {
+				constants[index] = value.Default
+			}
 		}
 	}
 
@@ -139,8 +147,12 @@ func (p *metalPlan) uploadConstants(
 			return err
 		}
 
-		if step.Operator == "Constant" && step.Constant != nil && step.Constant.DataType() == Float32 {
-			constants[step.Outputs[0]] = step.Constant
+		if step.Operator == "Constant" && step.Constant != nil {
+			allConstants[step.Outputs[0]] = step.Constant
+			if step.Constant.DataType() == Float32 {
+				constants[step.Outputs[0]] = step.Constant
+			}
+
 			continue
 		}
 
@@ -174,6 +186,10 @@ func (p *metalPlan) uploadConstants(
 		return err
 	}
 
+	if err = p.detectFusedQDQ(ctx, values, steps, allConstants, lifetimes, outputNames); err != nil {
+		return err
+	}
+
 	for _, step := range steps {
 		if err = ctx.Err(); err != nil {
 			return err
@@ -181,6 +197,25 @@ func (p *metalPlan) uploadConstants(
 
 		if step.Operator == "Constant" {
 			continue
+		}
+
+		if step.Operator == "QuantizeLinear" {
+			if _, fused := p.fusedQDQSkip[step.Index]; fused {
+				if input := step.Inputs[0]; input >= 0 {
+					usedGeneral[input] = true
+					if p.options.ActivationPrecision != ActivationFloat16 {
+						needsFloat32[input] = true
+					}
+				}
+
+				continue
+			}
+		}
+
+		if step.Operator == "DequantizeLinear" {
+			if _, fused := p.fusedQDQFinal[step.Index]; fused {
+				continue
+			}
 		}
 
 		if step.Operator == "BatchNormalization" {
@@ -291,7 +326,7 @@ func (p *metalPlan) uploadConstants(
 		p.activationNeedsFloat32 = p.computeActivationFloat32Needs(values, steps, constants)
 	}
 
-	p.allConsumersCPUOnly = computeAllConsumersCPUOnly(values, steps, outputNames)
+	p.allConsumersCPUOnly = computeAllConsumersCPUOnlyWithFusions(values, steps, outputNames, p.fusedQDQSkip)
 	return nil
 }
 
@@ -711,7 +746,7 @@ func (p *metalPlan) classifyStepInputs(
 				needsFloat32[input] = true
 			}
 		}
-	case "Conv":
+	case "Conv", "ConvTranspose":
 		if input := step.Inputs[0]; input >= 0 {
 			usedGeneral[input] = true
 			if !fp16Act {
@@ -943,6 +978,38 @@ func (p *metalPlan) computeActivationFloat32Needs(
 			} else if len(step.Inputs) > 2 && step.Inputs[2] >= 0 && p.weights[step.Inputs[2]] == nil {
 				needs[step.Inputs[2]] = true
 			}
+		case "ConvTranspose":
+			wIdx := step.Inputs[1]
+			wFP16 := wIdx >= 0 && p.weights[wIdx] != nil && p.weights[wIdx].DType() == gpu.Float16
+			bFP16 := len(step.Inputs) <= 2 || step.Inputs[2] < 0 ||
+				(p.weights[step.Inputs[2]] != nil && p.weights[step.Inputs[2]].DType() == gpu.Float16)
+			if !wFP16 || !bFP16 {
+				for _, idx := range step.Inputs {
+					if idx >= 0 {
+						needs[idx] = true
+					}
+				}
+			}
+		case "QuantizeLinear":
+			if _, fused := p.fusedQDQSkip[step.Index]; fused {
+				continue
+			}
+
+			for _, idx := range step.Inputs {
+				if idx >= 0 {
+					needs[idx] = true
+				}
+			}
+		case "DequantizeLinear":
+			if _, fused := p.fusedQDQFinal[step.Index]; fused {
+				continue
+			}
+
+			for _, idx := range step.Inputs {
+				if idx >= 0 {
+					needs[idx] = true
+				}
+			}
 		case "Relu", "LeakyRelu", "Sigmoid", "Tanh", "Gelu", "Silu", "Sqrt",
 			"Softmax", "LayerNormalization", "MaxPool", "AveragePool", "GlobalAveragePool",
 			"Concat", "Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze", "Identity",
@@ -1045,6 +1112,15 @@ func computeAllConsumersCPUOnly(
 	steps []operators.Step,
 	outputNames map[string]int,
 ) (cpuOnly []bool) {
+	return computeAllConsumersCPUOnlyWithFusions(values, steps, outputNames, nil)
+}
+
+func computeAllConsumersCPUOnlyWithFusions(
+	values []operators.Value,
+	steps []operators.Step,
+	outputNames map[string]int,
+	fusedQDQSkip map[int]fusedQDQInfo,
+) (cpuOnly []bool) {
 	cpuOnly = make([]bool, len(values))
 	consumers := make([]int, len(values))
 	nonCPU := make([]bool, len(values))
@@ -1066,7 +1142,7 @@ func computeAllConsumersCPUOnly(
 			}
 
 			consumers[inIdx]++
-			if !isGuaranteedCPUOnlyConsumerSlot(step, slot, values) {
+			if !isGuaranteedCPUOnlyConsumerSlot(step, slot, values, fusedQDQSkip) {
 				nonCPU[inIdx] = true
 			}
 		}
@@ -1079,12 +1155,20 @@ func computeAllConsumersCPUOnly(
 	return cpuOnly
 }
 
-func isGuaranteedCPUOnlyConsumerSlot(step operators.Step, slot int, values []operators.Value) (cpuOnly bool) {
+func isGuaranteedCPUOnlyConsumerSlot(step operators.Step, slot int, values []operators.Value, fusedQDQSkip map[int]fusedQDQInfo) (cpuOnly bool) {
 	switch step.Operator {
 	case "Identity":
 		return false
 	case "Cast":
 		return step.CastTo != Float32
+	case "QuantizeLinear":
+		if fusedQDQSkip != nil && slot == 0 {
+			if _, fused := fusedQDQSkip[step.Index]; fused {
+				return values[step.Inputs[0]].Info.DataType != Float32
+			}
+		}
+
+		return true
 	case "Gather", "Slice", "Reshape", "Squeeze", "Unsqueeze", "Expand":
 		if slot != 0 {
 			return true
@@ -1094,7 +1178,7 @@ func isGuaranteedCPUOnlyConsumerSlot(step operators.Step, slot int, values []ope
 	case "Add", "Sub", "Mul", "Div",
 		"MatMul", "Gemm",
 		"Relu", "Sigmoid", "Tanh", "Gelu", "Silu", "Sqrt", "Clip", "LeakyRelu",
-		"Softmax", "Transpose", "Flatten", "Conv",
+		"Softmax", "Transpose", "Flatten", "Conv", "ConvTranspose",
 		"BatchNormalization", "MaxPool", "AveragePool", "GlobalAveragePool",
 		"Concat", "Split", "ReduceMean", "Pow", "Resize":
 		return values[step.Inputs[slot]].Info.DataType != Float32
