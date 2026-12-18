@@ -1380,3 +1380,111 @@ func Test_InferDynamicQuantOps_CompilePaths(t *testing.T) {
 		}
 	})
 }
+
+func TestArgMaxInference(t *testing.T) {
+	registry := planRegistry(t)
+	tests := []struct {
+		name     string
+		opset    int64
+		inputs   []*onnxpb.ValueInfoProto
+		attrs    []*onnxpb.AttributeProto
+		wantDims []graph.Dimension
+		wantErr  error
+	}{
+		{
+			name:     "default_axis0_keepdims1",
+			opset:    14,
+			inputs:   []*onnxpb.ValueInfoProto{planInfo("x", 1, 3, 4)},
+			wantDims: []graph.Dimension{fixed(1), fixed(4)},
+		},
+		{
+			name:   "negative_axis_keepdims0",
+			opset:  14,
+			inputs: []*onnxpb.ValueInfoProto{planInfo("x", 6, 2, 77)},
+			attrs: []*onnxpb.AttributeProto{
+				{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(-1)},
+				{Name: proto.String("keepdims"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(0)},
+				{Name: proto.String("select_last_index"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)},
+			},
+			wantDims: []graph.Dimension{fixed(2)},
+		},
+		{
+			name:   "1d_keepdims0_scalar",
+			opset:  11,
+			inputs: []*onnxpb.ValueInfoProto{planInfo("x", 1, 5)},
+			attrs: []*onnxpb.AttributeProto{
+				{Name: proto.String("keepdims"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(0)},
+			},
+			wantDims: []graph.Dimension{},
+		},
+		{
+			name:   "opset11_rejects_select_last_index",
+			opset:  11,
+			inputs: []*onnxpb.ValueInfoProto{planInfo("x", 1, 2, 3)},
+			attrs: []*onnxpb.AttributeProto{
+				{Name: proto.String("select_last_index"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(0)},
+			},
+			wantErr: graph.ErrUnsupported,
+		},
+		{
+			name:   "zero_length_reduction_axis",
+			opset:  14,
+			inputs: []*onnxpb.ValueInfoProto{planInfo("x", 1, 2, 0)},
+			attrs: []*onnxpb.AttributeProto{
+				{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)},
+			},
+			wantErr: graph.ErrInvalidModel,
+		},
+		{
+			name:    "scalar_input_rejected",
+			opset:   14,
+			inputs:  []*onnxpb.ValueInfoProto{planInfo("x", 1)},
+			wantErr: graph.ErrInvalidModel,
+		},
+		{
+			name:    "bool_input_rejected",
+			opset:   14,
+			inputs:  []*onnxpb.ValueInfoProto{planInfo("x", 9, 2, 3)},
+			wantErr: graph.ErrUnsupported,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wire := &onnxpb.ModelProto{
+				IrVersion:   proto.Int64(8),
+				OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(tt.opset)}},
+				Graph: &onnxpb.GraphProto{
+					Name:   proto.String("argmax_" + tt.name),
+					Input:  tt.inputs,
+					Output: []*onnxpb.ValueInfoProto{untypedOutputInfo("y", 7)},
+					Node: []*onnxpb.NodeProto{{
+						Name:      proto.String("argmax"),
+						OpType:    proto.String("ArgMax"),
+						Input:     []string{"x"},
+						Output:    []string{"y"},
+						Attribute: tt.attrs,
+					}},
+				},
+			}
+
+			plan, err := Compile(context.Background(), builtGraph(t, wire), registry, Limits{})
+			if tt.wantErr != nil {
+				if !errors.Is(err, tt.wantErr) {
+					t.Fatalf("Compile() err = %v, want %v", err, tt.wantErr)
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("Compile() err = %v", err)
+			}
+
+			out := plan.Values()[plan.Steps()[0].Outputs[0]].Info
+			if out.DataType != tensor.Int64 || !out.ShapeKnown || !slices.Equal(out.Dimensions, tt.wantDims) {
+				t.Fatalf("out = (%v, %v, %+v), want (Int64, true, %+v)", out.DataType, out.ShapeKnown, out.Dimensions, tt.wantDims)
+			}
+		})
+	}
+}

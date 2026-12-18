@@ -596,3 +596,103 @@ func Test_ShapePlanner_CompilePaths(t *testing.T) {
 		})
 	}
 }
+
+func TestTilePlanning(t *testing.T) {
+	registry := planRegistry(t)
+	tests := []struct {
+		name     string
+		opset    int64
+		inputs   []*onnxpb.ValueInfoProto
+		inits    []*onnxpb.TensorProto
+		nodeIn   []string
+		wantDims []graph.Dimension
+		wantErr  error
+	}{
+		{
+			name:     "const_repeats_4d",
+			opset:    14,
+			inputs:   []*onnxpb.ValueInfoProto{planInfo("x", 1, 1, 2, 1, 4)},
+			inits:    []*onnxpb.TensorProto{int64Initializer("r", []int64{4}, []int64{3, 1, 5, 2})},
+			nodeIn:   []string{"x", "r"},
+			wantDims: []graph.Dimension{fixed(3), fixed(2), fixed(5), fixed(8)},
+		},
+		{
+			name:     "zero_repeats",
+			opset:    11,
+			inputs:   []*onnxpb.ValueInfoProto{planInfo("x", 1, 2, 3)},
+			inits:    []*onnxpb.TensorProto{int64Initializer("r", []int64{2}, []int64{2, 0})},
+			nodeIn:   []string{"x", "r"},
+			wantDims: []graph.Dimension{fixed(4), fixed(0)},
+		},
+		{
+			name:     "zero_extent_input",
+			opset:    21,
+			inputs:   []*onnxpb.ValueInfoProto{planInfo("x", 1, 1, 6, 0, 64)},
+			inits:    []*onnxpb.TensorProto{int64Initializer("r", []int64{4}, []int64{2, 1, 3, 1})},
+			nodeIn:   []string{"x", "r"},
+			wantDims: []graph.Dimension{fixed(2), fixed(6), fixed(0), fixed(64)},
+		},
+		{
+			name:     "dynamic_repeats_with_symbolic_dim",
+			opset:    14,
+			inputs:   []*onnxpb.ValueInfoProto{dynamicPlanInfo("x", 1, fixedDim(1), symDim("seq"), fixedDim(64)), planInfo("r", 7, 3)},
+			nodeIn:   []string{"x", "r"},
+			wantDims: []graph.Dimension{{}, {}, {}},
+		},
+		{
+			name:    "negative_repeats",
+			opset:   14,
+			inputs:  []*onnxpb.ValueInfoProto{planInfo("x", 1, 2, 3)},
+			inits:   []*onnxpb.TensorProto{int64Initializer("r", []int64{2}, []int64{1, -2})},
+			nodeIn:  []string{"x", "r"},
+			wantErr: graph.ErrInvalidModel,
+		},
+		{
+			name:    "repeats_length_mismatch",
+			opset:   14,
+			inputs:  []*onnxpb.ValueInfoProto{planInfo("x", 1, 2, 3)},
+			inits:   []*onnxpb.TensorProto{int64Initializer("r", []int64{3}, []int64{1, 1, 1})},
+			nodeIn:  []string{"x", "r"},
+			wantErr: graph.ErrInvalidModel,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wire := &onnxpb.ModelProto{
+				IrVersion:   proto.Int64(8),
+				OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(tt.opset)}},
+				Graph: &onnxpb.GraphProto{
+					Name:        proto.String("tile_" + tt.name),
+					Input:       tt.inputs,
+					Initializer: tt.inits,
+					Output:      []*onnxpb.ValueInfoProto{untypedOutputInfo("y", 1)},
+					Node: []*onnxpb.NodeProto{{
+						Name:   proto.String("tile"),
+						OpType: proto.String("Tile"),
+						Input:  tt.nodeIn,
+						Output: []string{"y"},
+					}},
+				},
+			}
+
+			plan, err := Compile(context.Background(), builtGraph(t, wire), registry, Limits{})
+			if tt.wantErr != nil {
+				if !errors.Is(err, tt.wantErr) {
+					t.Fatalf("Compile() err = %v, want %v", err, tt.wantErr)
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("Compile() err = %v", err)
+			}
+
+			out := plan.Values()[plan.Steps()[0].Outputs[0]].Info
+			if !out.ShapeKnown || !slices.Equal(out.Dimensions, tt.wantDims) {
+				t.Fatalf("out = (%v, %+v), want (true, %+v)", out.ShapeKnown, out.Dimensions, tt.wantDims)
+			}
+		})
+	}
+}

@@ -37,6 +37,7 @@ type Step struct {
 	AxesSet                  bool
 	KeepDims                 bool
 	NoopWithEmptyAxes        bool
+	SelectLastIndex          bool
 	Alpha                    float32
 	Beta                     float32
 	Epsilon                  float32

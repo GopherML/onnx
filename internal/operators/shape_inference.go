@@ -1260,3 +1260,63 @@ func inferConvInteger(node graph.Node, step *Step, inputs []graph.ValueInfo) (in
 	info.DataType = Int32
 	return info, nil
 }
+
+func inferArgMax(node graph.Node, step *Step, inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
+	step.Axis = 0
+	step.KeepDims = true
+	step.SelectLastIndex = false
+	for _, attribute := range node.Attributes {
+		switch attribute.Name {
+		case "axis":
+			step.Axis = attribute.Int
+		case "keepdims":
+			if attribute.Int != 0 && attribute.Int != 1 {
+				return info, fmt.Errorf("%w: ArgMax keepdims must be 0 or 1", graph.ErrInvalidModel)
+			}
+
+			step.KeepDims = attribute.Int == 1
+		case "select_last_index":
+			if attribute.Int != 0 && attribute.Int != 1 {
+				return info, fmt.Errorf("%w: ArgMax select_last_index must be 0 or 1", graph.ErrInvalidModel)
+			}
+
+			step.SelectLastIndex = attribute.Int == 1
+		}
+	}
+
+	info.DataType = tensor.Int64
+	if !inputs[0].ShapeKnown {
+		return info, nil
+	}
+
+	rank := len(inputs[0].Dimensions)
+	if rank < 1 {
+		return info, fmt.Errorf("%w: ArgMax input rank must be at least 1", graph.ErrInvalidModel)
+	}
+
+	var normAxis int
+	if normAxis, err = tensor.NormalizeAxis(step.Axis, rank); err != nil {
+		return info, fmt.Errorf("%w: ArgMax axis: %w", graph.ErrInvalidModel, err)
+	}
+
+	axisDim := inputs[0].Dimensions[normAxis]
+	if axisDim.Kind == graph.FixedDimension && axisDim.Value == 0 {
+		return info, fmt.Errorf("%w: ArgMax cannot reduce zero-length axis %d", graph.ErrInvalidModel, normAxis)
+	}
+
+	info.ShapeKnown = true
+	info.Dimensions = make([]graph.Dimension, 0, rank)
+	for idx, dim := range inputs[0].Dimensions {
+		if idx == normAxis {
+			if step.KeepDims {
+				info.Dimensions = append(info.Dimensions, fixed(1))
+			}
+
+			continue
+		}
+
+		info.Dimensions = append(info.Dimensions, dim)
+	}
+
+	return info, nil
+}
