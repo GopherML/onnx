@@ -108,30 +108,31 @@ func newExecutionPlanWithOptimize(ctx context.Context, compiled *operators.Plan,
 }
 
 type executionPlan struct {
-	mu                 sync.Mutex
-	refs               int
-	sessions           int
-	limits             Limits
-	loadBytes          int64
-	residentBytes      int64
-	metadata           Metadata
-	inputs             []graph.ValueInfo
-	outputs            []graph.ValueInfo
-	values             []operators.Value
-	steps              []operators.Step
-	indices            map[string]int
-	inputIndices       map[string]int
-	outputIndices      []int
-	outputNames        map[string]int
-	lifetimes          *valueLifetimes
-	calls              []*preparedCall
-	preparedWeights    []*tensor.PreparedRightTranspose
-	cpuFusedTranspose  map[int]cpuFusedTransposeInfo
-	cpuFusedMatMul     map[int]int
-	callBytes          int64
-	destinationLimit   int64
-	destinationMinimum int64
-	metal              *metalPlan
+	mu                   sync.Mutex
+	refs                 int
+	sessions             int
+	limits               Limits
+	loadBytes            int64
+	residentBytes        int64
+	metadata             Metadata
+	inputs               []graph.ValueInfo
+	outputs              []graph.ValueInfo
+	values               []operators.Value
+	steps                []operators.Step
+	indices              map[string]int
+	inputIndices         map[string]int
+	outputIndices        []int
+	outputNames          map[string]int
+	lifetimes            *valueLifetimes
+	calls                []*preparedCall
+	preparedWeights      []*tensor.PreparedRightTranspose
+	preparedQuantWeights []*preparedQuantWeight
+	cpuFusedTranspose    map[int]cpuFusedTransposeInfo
+	cpuFusedMatMul       map[int]int
+	callBytes            int64
+	destinationLimit     int64
+	destinationMinimum   int64
+	metal                *metalPlan
 }
 
 func (p *executionPlan) prepareCalls(ctx context.Context, packCPUWeights bool) (err error) {
@@ -195,6 +196,10 @@ func (p *executionPlan) prepareCalls(ctx context.Context, packCPUWeights bool) (
 
 	if packCPUWeights {
 		if constants, err = p.prepareCPUWeights(ctx, constants); err != nil {
+			return err
+		}
+
+		if constants, err = p.prepareCPUQuantWeights(ctx, constants); err != nil {
 			return err
 		}
 	}
@@ -431,6 +436,141 @@ func (p *executionPlan) preparedWeight(position int) (weight *tensor.PreparedRig
 	}
 
 	return p.preparedWeights[position]
+}
+
+type preparedQuantWeightKey struct {
+	operator  string
+	weightIdx int
+	zpIdx     int
+	groups    int64
+}
+
+func (p *executionPlan) prepareCPUQuantWeights(ctx context.Context, constants []*graph.Constant) (out []*graph.Constant, err error) {
+	var byKey map[preparedQuantWeightKey]*preparedQuantWeight
+	for position, step := range p.steps {
+		if err = ctx.Err(); err != nil {
+			return constants, err
+		}
+
+		if step.Operator != "MatMulInteger" && step.Operator != "ConvInteger" {
+			continue
+		}
+
+		if len(step.Inputs) < 2 || step.Inputs[1] < 0 {
+			continue
+		}
+
+		if constants == nil {
+			if constants, err = preparedCallConstants(ctx, p.values, p.steps); err != nil {
+				return nil, err
+			}
+		}
+
+		weightIdx := step.Inputs[1]
+		weightConst := constants[weightIdx]
+		if weightConst == nil {
+			continue
+		}
+
+		wType := weightConst.DataType()
+		if wType != Uint8 && wType != Int8 {
+			continue
+		}
+
+		zpIdx := -1
+		var zpConst *graph.Constant
+		if len(step.Inputs) > 3 && step.Inputs[3] >= 0 {
+			zpIdx = step.Inputs[3]
+			zpConst = constants[zpIdx]
+			if zpConst == nil {
+				continue
+			}
+		}
+
+		var groups int64
+		if step.Operator == "ConvInteger" {
+			groups = step.CNN.Conv.Groups
+		}
+
+		key := preparedQuantWeightKey{
+			operator:  step.Operator,
+			weightIdx: weightIdx,
+			zpIdx:     zpIdx,
+			groups:    groups,
+		}
+
+		var prepared *preparedQuantWeight
+		if byKey != nil {
+			prepared = byKey[key]
+		}
+
+		if prepared == nil {
+			wShape := weightConst.Shape()
+			var (
+				elems int64
+				nDim  int64
+				ok    bool
+			)
+
+			if step.Operator == "MatMulInteger" {
+				elems, nDim, ok = quantMatMulPackedElems(wShape)
+				if !ok || !validateMatMulConstantZP(wType, wShape, nDim, zpConst) {
+					continue
+				}
+			} else {
+				elems, ok = quantConvPackedElems(step, wShape)
+				if !ok || !validateConvConstantZP(wType, wShape, zpConst) {
+					continue
+				}
+			}
+
+			available := p.limits.MaxLoadBytes - p.loadBytes
+			if elems > available/2 {
+				continue
+			}
+
+			u8Vals, i8Vals, readErr := readConstantInt8OrUint8(weightConst)
+			if readErr != nil {
+				continue
+			}
+
+			zpVals, zpErr := readConstantZeroPointsInt16(zpConst)
+			if zpErr != nil {
+				continue
+			}
+
+			if step.Operator == "MatMulInteger" {
+				prepared = newPreparedMatMulQuantWeight(wType, wShape, u8Vals, i8Vals, zpVals)
+			} else {
+				prepared = newPreparedConvQuantWeight(wType, wShape, int(groups), u8Vals, i8Vals, zpVals)
+			}
+
+			if byKey == nil {
+				byKey = make(map[preparedQuantWeightKey]*preparedQuantWeight)
+			}
+
+			byKey[key] = prepared
+			packedBytes := elems * 2
+			p.loadBytes += packedBytes
+			p.callBytes += packedBytes
+		}
+
+		if p.preparedQuantWeights == nil {
+			p.preparedQuantWeights = make([]*preparedQuantWeight, len(p.steps))
+		}
+
+		p.preparedQuantWeights[position] = prepared
+	}
+
+	return constants, nil
+}
+
+func (p *executionPlan) preparedQuantWeight(position int) (weight *preparedQuantWeight) {
+	if position < 0 || position >= len(p.preparedQuantWeights) {
+		return nil
+	}
+
+	return p.preparedQuantWeights[position]
 }
 
 func transposeFloat32Matrix(values []float32, rows, cols int64) (out []float32) {
