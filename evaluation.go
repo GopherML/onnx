@@ -289,6 +289,10 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 		return e.evalArgMax(step)
 	}
 
+	if step.Operator == "If" {
+		return e.evalIf(position, step)
+	}
+
 	var (
 		backend    *tensor.Tensor
 		extBackend extValue
@@ -1296,4 +1300,110 @@ func (e *evaluation) nodeError(step operators.Step, cause error) (out *Error) {
 		diagnostic.Shapes = append(diagnostic.Shapes, shape)
 	}
 	return diagnostic
+}
+
+func (e *evaluation) readIfCondition(condIdx int) (cond bool, err error) {
+	if condIdx < 0 || e.storage.ext == nil || e.storage.ext[condIdx].bools == nil {
+		return false, fmt.Errorf("%w: If condition must be a bool tensor", ErrInvalidArgument)
+	}
+
+	b := e.storage.ext[condIdx].bools
+	if len(b.shape) > 1 || len(b.values) != 1 {
+		return false, fmt.Errorf("%w: If condition must be scalar or 1-element 1D bool tensor, got shape %v", ErrInvalidArgument, b.shape)
+	}
+
+	return b.values[0], nil
+}
+
+func (e *evaluation) evalIf(position int, step operators.Step) (err error) {
+	var cond bool
+	if cond, err = e.readIfCondition(step.Inputs[0]); err != nil {
+		return err
+	}
+
+	if position < 0 || position >= len(e.plan.ifPlans) || e.plan.ifPlans[position] == nil {
+		return fmt.Errorf("%w: If branch plans missing", ErrInvalidModel)
+	}
+
+	branch := e.plan.ifPlans[position]
+	branchPlan := branch.elsePlan
+	captures := step.ElseCaptures
+	if cond {
+		branchPlan = branch.thenPlan
+		captures = step.ThenCaptures
+	}
+
+	var subEval evaluation
+	subEval.ctx = e.ctx
+	subEval.plan = branchPlan
+	subEval.budget = e.budget
+	subEval.storage = newRunStorage(branchPlan.lifetimes, e.budget)
+	subEval.shapeCache = e.shapeCache
+	subEval.symbols = make(map[string]int64)
+
+	if err = subEval.bind(nil); err != nil {
+		return err
+	}
+
+	for _, capture := range captures {
+		if e.storage.ext != nil && !e.storage.ext[capture.ParentIndex].isZero() {
+			subEval.storage.setExt(capture.SubgraphIndex, e.storage.ext[capture.ParentIndex])
+		} else if e.storage.values[capture.ParentIndex] != nil {
+			subEval.storage.values[capture.SubgraphIndex] = e.storage.values[capture.ParentIndex]
+			subEval.storage.markShared(capture.SubgraphIndex)
+		}
+	}
+
+	for subPos, subStep := range branchPlan.steps {
+		if err = e.ctx.Err(); err != nil {
+			return subEval.nodeError(subStep, err)
+		}
+
+		if err = subEval.execute(subPos, subStep); err != nil {
+			return subEval.nodeError(subStep, err)
+		}
+
+		if err = e.ctx.Err(); err != nil {
+			return subEval.nodeError(subStep, err)
+		}
+
+		subEval.storage.after(subPos)
+	}
+
+	subEval.storage.trim()
+
+	for slot, parentOutIdx := range step.Outputs {
+		if parentOutIdx < 0 {
+			continue
+		}
+
+		subOutIdx := branchPlan.outputIndices[slot]
+		if subEval.storage.ext != nil && !subEval.storage.ext[subOutIdx].isZero() {
+			extOut := subEval.storage.ext[subOutIdx]
+			if err = e.checkValueShape(e.plan.values[parentOutIdx], extOut.dataType(), extOut.shape(), ErrInvalidModel); err != nil {
+				return operationError("run", err, e.plan.values[parentOutIdx].Name)
+			}
+
+			e.storage.setExt(parentOutIdx, extOut)
+			continue
+		}
+
+		if subEval.storage.values[subOutIdx] != nil {
+			outVal := subEval.storage.values[subOutIdx]
+			if err = e.checkValue(e.plan.values[parentOutIdx], outVal, ErrInvalidModel); err != nil {
+				return operationError("run", err, e.plan.values[parentOutIdx].Name)
+			}
+
+			e.storage.values[parentOutIdx] = outVal
+			if (subEval.storage.shared != nil && subEval.storage.shared[subOutIdx]) || branchPlan.values[subOutIdx].Producer < 0 {
+				e.storage.markShared(parentOutIdx)
+			}
+
+			continue
+		}
+
+		return fmt.Errorf("%w: If branch output %q missing", ErrInvalidModel, branchPlan.outputs[slot].Name)
+	}
+
+	return nil
 }

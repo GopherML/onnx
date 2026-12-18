@@ -190,6 +190,8 @@ func (m *metalEvaluation) tryStep(e *evaluation, step operators.Step) (handled b
 		return m.tryResize(e, step)
 	case "Slice":
 		return m.trySlice(e, step)
+	case "If":
+		return m.tryIf(e, step)
 	default:
 		return false, nil
 	}
@@ -4136,4 +4138,190 @@ func (m *metalEvaluation) close() (err error) {
 	}
 
 	return err
+}
+
+func (m *metalEvaluation) tryIf(e *evaluation, step operators.Step) (handled bool, err error) {
+	var cond bool
+	if cond, err = e.readIfCondition(step.Inputs[0]); err != nil {
+		return true, err
+	}
+
+	position := m.stepPosition
+	if position < 0 || position >= len(e.plan.ifPlans) || e.plan.ifPlans[position] == nil {
+		return false, nil
+	}
+
+	branch := e.plan.ifPlans[position]
+	branchPlan := branch.elsePlan
+	captures := step.ElseCaptures
+	if cond {
+		branchPlan = branch.thenPlan
+		captures = step.ThenCaptures
+	}
+
+	if branchPlan.metal == nil {
+		return false, nil
+	}
+
+	var subEval evaluation
+	subEval.ctx = e.ctx
+	subEval.plan = branchPlan
+	subEval.budget = e.budget
+	subEval.storage = newRunStorage(branchPlan.lifetimes, e.budget)
+	subEval.shapeCache = e.shapeCache
+	subEval.symbols = make(map[string]int64)
+
+	var subMetal metalEvaluation
+	subMetal.ctx = m.ctx
+	subMetal.plan = branchPlan.metal
+	subMetal.cache = m.cache
+	subMetal.scope = m.scope
+	m.scope = nil
+	subMetal.values = make([]*gpu.Tensor, len(branchPlan.values))
+	subMetal.roots = make([]*gpu.Tensor, len(branchPlan.values))
+	subMetal.shapes = make([][]int64, len(branchPlan.values))
+	subMetal.refs = m.refs
+	subMetal.scopeLeased = m.scopeLeased
+	subMetal.stepPosition = -1
+	subMetal.stats.Active = true
+	subEval.metal = &subMetal
+
+	defer func() {
+		m.scope = subMetal.scope
+		subMetal.scope = nil
+		m.views = append(m.views, subMetal.views...)
+		subMetal.views = nil
+		m.stats.DeviceOps += subMetal.stats.DeviceOps
+		m.stats.HostFallbackOps += subMetal.stats.HostFallbackOps
+		m.stats.ScopeSubmits += subMetal.stats.ScopeSubmits
+		m.stats.HostUploads += subMetal.stats.HostUploads
+		m.stats.HostDownloads += subMetal.stats.HostDownloads
+
+		for idx, res := range subMetal.fusedLNOut {
+			m.releaseBuffer(res.root)
+			delete(subMetal.fusedLNOut, idx)
+		}
+
+		for idx, held := range subMetal.fusedSDPAHeld {
+			m.releaseFusedSDPAHeld(held)
+			delete(subMetal.fusedSDPAHeld, idx)
+		}
+
+		for idx, root := range subMetal.roots {
+			if root != nil {
+				m.releaseBuffer(root)
+				subMetal.roots[idx] = nil
+			}
+
+			subMetal.values[idx] = nil
+		}
+	}()
+
+	if err = subEval.bind(nil); err != nil {
+		return true, err
+	}
+
+	for _, capture := range captures {
+		if m.deferredTransposes != nil {
+			if dt, ok := m.deferredTransposes[capture.ParentIndex]; ok {
+				if _, err = m.materializeDeferredTranspose(e, capture.ParentIndex, dt); err != nil {
+					return true, err
+				}
+			}
+		}
+
+		if m.values[capture.ParentIndex] != nil {
+			subMetal.values[capture.SubgraphIndex] = m.values[capture.ParentIndex]
+			subMetal.roots[capture.SubgraphIndex] = m.roots[capture.ParentIndex]
+			if m.roots[capture.ParentIndex] != nil {
+				m.refs[m.roots[capture.ParentIndex]]++
+			}
+
+			subMetal.shapes[capture.SubgraphIndex] = slices.Clone(m.shapes[capture.ParentIndex])
+		}
+
+		if e.storage.ext != nil && !e.storage.ext[capture.ParentIndex].isZero() {
+			subEval.storage.setExt(capture.SubgraphIndex, e.storage.ext[capture.ParentIndex])
+		} else if e.storage.values[capture.ParentIndex] != nil {
+			subEval.storage.values[capture.SubgraphIndex] = e.storage.values[capture.ParentIndex]
+			subEval.storage.markShared(capture.SubgraphIndex)
+		}
+	}
+
+	for subPos, subStep := range branchPlan.steps {
+		if err = e.ctx.Err(); err != nil {
+			return true, subEval.nodeError(subStep, err)
+		}
+
+		if err = subEval.execute(subPos, subStep); err != nil {
+			return true, subEval.nodeError(subStep, err)
+		}
+
+		if err = e.ctx.Err(); err != nil {
+			return true, subEval.nodeError(subStep, err)
+		}
+
+		subEval.storage.after(subPos)
+		subMetal.after(subPos, branchPlan.lifetimes)
+	}
+
+	subEval.storage.trim()
+
+	for slot, parentOutIdx := range step.Outputs {
+		if parentOutIdx < 0 {
+			continue
+		}
+
+		subOutIdx := branchPlan.outputIndices[slot]
+		if subMetal.deferredTransposes != nil {
+			if dt, ok := subMetal.deferredTransposes[subOutIdx]; ok {
+				if _, err = subMetal.materializeDeferredTranspose(&subEval, subOutIdx, dt); err != nil {
+					return true, err
+				}
+			}
+		}
+
+		if subMetal.values[subOutIdx] != nil {
+			outTensor := subMetal.values[subOutIdx]
+			outRoot := subMetal.roots[subOutIdx]
+			outShape := slices.Clone(subMetal.shapes[subOutIdx])
+			if outRoot != nil {
+				m.refs[outRoot]++
+			}
+
+			if err = m.publishGPUValueRecord(e, parentOutIdx, outTensor, outRoot, outShape); err != nil {
+				return true, err
+			}
+
+			continue
+		}
+
+		if subEval.storage.ext != nil && !subEval.storage.ext[subOutIdx].isZero() {
+			extOut := subEval.storage.ext[subOutIdx]
+			if err = e.checkValueShape(e.plan.values[parentOutIdx], extOut.dataType(), extOut.shape(), ErrInvalidModel); err != nil {
+				return true, operationError("run", err, e.plan.values[parentOutIdx].Name)
+			}
+
+			e.storage.setExt(parentOutIdx, extOut)
+			continue
+		}
+
+		if subEval.storage.values[subOutIdx] != nil {
+			outVal := subEval.storage.values[subOutIdx]
+			if err = e.checkValue(e.plan.values[parentOutIdx], outVal, ErrInvalidModel); err != nil {
+				return true, operationError("run", err, e.plan.values[parentOutIdx].Name)
+			}
+
+			e.storage.values[parentOutIdx] = outVal
+			if (subEval.storage.shared != nil && subEval.storage.shared[subOutIdx]) || branchPlan.values[subOutIdx].Producer < 0 {
+				e.storage.markShared(parentOutIdx)
+			}
+
+			continue
+		}
+
+		return true, fmt.Errorf("%w: If branch output %q missing", ErrInvalidModel, branchPlan.outputs[slot].Name)
+	}
+
+	return true, nil
 }

@@ -108,6 +108,18 @@ func (l *valueLifetimes) countConsumers(ctx context.Context, plan *executionPlan
 				work[l.owners[index]] = position
 			}
 		}
+		for _, capture := range step.ThenCaptures {
+			if capture.ParentIndex >= 0 {
+				l.consumers[capture.ParentIndex]++
+				work[l.owners[capture.ParentIndex]] = position
+			}
+		}
+		for _, capture := range step.ElseCaptures {
+			if capture.ParentIndex >= 0 {
+				l.consumers[capture.ParentIndex]++
+				work[l.owners[capture.ParentIndex]] = position
+			}
+		}
 		for _, index := range step.Outputs {
 			if index >= 0 && work[l.owners[index]] < 0 {
 				work[l.owners[index]] = position

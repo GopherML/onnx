@@ -43,14 +43,19 @@ func newBuilder(ctx context.Context, model *onnxpb.ModelProto, encodedBytes int6
 	b.ctx = ctx
 	b.graph = destination
 	b.graph.indices = make(map[string]int)
+	total := 0
+	b.totalValues = &total
 	return &b, nil
 }
 
 type builder struct {
-	ctx     context.Context
-	limits  Limits
-	decoder *decode.TensorDecoder
-	graph   *Graph
+	ctx         context.Context
+	limits      Limits
+	decoder     *decode.TensorDecoder
+	graph       *Graph
+	isSubgraph  bool
+	outerValues map[string]bool
+	totalValues *int
 }
 
 func (b *builder) build(model *onnxpb.ModelProto) (err error) {
@@ -62,25 +67,29 @@ func (b *builder) build(model *onnxpb.ModelProto) (err error) {
 		return err
 	}
 
-	if err = b.inputs(model.Graph.Input); err != nil {
+	return b.buildGraph(model.Graph)
+}
+
+func (b *builder) buildGraph(wire *onnxpb.GraphProto) (err error) {
+	if err = b.inputs(wire.Input); err != nil {
 		return err
 	}
 
-	if err = b.initializers(model.Graph.Initializer); err != nil {
+	if err = b.initializers(wire.Initializer); err != nil {
 		return err
 	}
 
-	for index, wire := range model.Graph.Node {
-		if err = b.node(index, wire); err != nil {
-			return nodeError(index, wire, b.graph.metadata.Opset, err)
+	for index, node := range wire.Node {
+		if err = b.node(index, node); err != nil {
+			return nodeError(index, node, b.graph.metadata.Opset, err)
 		}
 	}
 
-	if b.graph.outputs, err = b.declarations(model.Graph.Output, true, "output"); err != nil {
+	if b.graph.outputs, err = b.declarations(wire.Output, true, "output"); err != nil {
 		return err
 	}
 
-	if _, err = b.declarations(model.Graph.ValueInfo, false, "value_info"); err != nil {
+	if _, err = b.declarations(wire.ValueInfo, false, "value_info"); err != nil {
 		return err
 	}
 
@@ -171,8 +180,25 @@ func (b *builder) node(index int, wire *onnxpb.NodeProto) (err error) {
 		}
 
 		if _, exists := b.graph.indices[name]; !exists {
-			return fmt.Errorf("%w: input[%d] value %q has no preceding producer (missing reference, forward reference or cycle)", ErrInvalidModel, slot, name)
+			if b.isSubgraph && b.outerValues[name] {
+				if err = b.addValue(Value{Name: name, Producer: -1, Outer: true}); err != nil {
+					return fmt.Errorf("input[%d] value %q: %w", slot, name, err)
+				}
+			} else {
+				return fmt.Errorf("%w: input[%d] value %q has no preceding producer (missing reference, forward reference or cycle)", ErrInvalidModel, slot, name)
+			}
 		}
+	}
+
+	// Build attributes before registering this node's own outputs so subgraphs
+	// cannot reference outputs of the enclosing control-flow node.
+	for _, attribute := range wire.Attribute {
+		var value Attribute
+		if value, err = b.attribute(attribute); err != nil {
+			return fmt.Errorf("attribute %q: %w", attribute.GetName(), err)
+		}
+
+		n.Attributes = append(n.Attributes, value)
 	}
 
 	for slot, name := range wire.Output {
@@ -195,14 +221,6 @@ func (b *builder) node(index int, wire *onnxpb.NodeProto) (err error) {
 		return err
 	}
 
-	for _, attribute := range wire.Attribute {
-		var value Attribute
-		if value, err = b.attribute(attribute); err != nil {
-			return fmt.Errorf("attribute %q: %w", attribute.GetName(), err)
-		}
-
-		n.Attributes = append(n.Attributes, value)
-	}
 	if n.Operator == "Constant" && len(n.Attributes) == 1 {
 		attribute := &n.Attributes[0]
 		expected := map[string]AttributeKind{"value_float": FloatAttribute, "value_floats": FloatsAttribute, "value_int": IntAttribute, "value_ints": IntsAttribute}
@@ -222,8 +240,12 @@ func (b *builder) addValue(value Value) (err error) {
 		return fmt.Errorf("%w: value %q has duplicate producers", ErrInvalidModel, value.Name)
 	}
 
-	if len(b.graph.values) >= b.limits.MaxValues {
-		return fmt.Errorf("%w: value %q exceeds named value count", ErrLimit, value.Name)
+	if !value.Outer {
+		if *b.totalValues >= b.limits.MaxValues {
+			return fmt.Errorf("%w: value %q exceeds named value count", ErrLimit, value.Name)
+		}
+
+		*b.totalValues++
 	}
 
 	b.graph.indices[value.Name] = len(b.graph.values)
@@ -246,11 +268,17 @@ func (b *builder) declarations(wires []*onnxpb.ValueInfoProto, required bool, la
 		seen[info.Name] = true
 		valueIndex, exists := b.graph.indices[info.Name]
 		if !exists {
-			if !required {
-				continue
-			}
+			if required && b.isSubgraph && b.outerValues[info.Name] {
+				if err = b.addValue(Value{Name: info.Name, Producer: -1, Outer: true}); err != nil {
+					return nil, fmt.Errorf("graph %s value %q: %w", label, info.Name, err)
+				}
 
-			return nil, fmt.Errorf("graph %s value %q: %w: no producer", label, info.Name, ErrInvalidModel)
+				valueIndex = b.graph.indices[info.Name]
+			} else if !required {
+				continue
+			} else {
+				return nil, fmt.Errorf("graph %s value %q: %w: no producer", label, info.Name, ErrInvalidModel)
+			}
 		}
 
 		value := &b.graph.values[valueIndex]
@@ -344,6 +372,11 @@ func (b *builder) attribute(wire *onnxpb.AttributeProto) (attribute Attribute, e
 
 			attribute.Tensors = append(attribute.Tensors, constant)
 		}
+	case onnxpb.AttributeProto_GRAPH:
+		attribute.Kind = GraphAttribute
+		if attribute.Graph, err = b.buildSubgraph(wire.G); err != nil {
+			return attribute, err
+		}
 	}
 
 	if err = b.decoder.ReservePayload(b.ctx, bytes); err != nil {
@@ -358,4 +391,55 @@ func (b *builder) attribute(wire *onnxpb.AttributeProto) (attribute Attribute, e
 		attribute.Strings[index] = slices.Clone(value)
 	}
 	return attribute, nil
+}
+
+func (b *builder) buildSubgraph(wire *onnxpb.GraphProto) (out *Graph, err error) {
+	if wire == nil {
+		return nil, fmt.Errorf("%w: subgraph payload required", ErrInvalidModel)
+	}
+
+	outer := make(map[string]bool, len(b.outerValues)+len(b.graph.indices))
+	for name := range b.outerValues {
+		outer[name] = true
+	}
+	for name := range b.graph.indices {
+		outer[name] = true
+	}
+
+	var sub Graph
+	sub.metadata = b.graph.metadata.clone()
+	sub.metadata.Name = wire.GetName()
+	sub.indices = make(map[string]int)
+
+	child := builder{
+		ctx:         b.ctx,
+		limits:      b.limits,
+		decoder:     b.decoder,
+		graph:       &sub,
+		isSubgraph:  true,
+		outerValues: outer,
+		totalValues: b.totalValues,
+	}
+
+	if err = child.buildGraph(wire); err != nil {
+		return nil, err
+	}
+
+	// Propagate transitive outer-scope captures up through enclosing subgraphs
+	// so each compiled subgraph only binds from its immediate parent scope.
+	if b.isSubgraph {
+		for _, value := range sub.values {
+			if !value.Outer {
+				continue
+			}
+
+			if _, exists := b.graph.indices[value.Name]; !exists {
+				if err = b.addValue(Value{Name: value.Name, Producer: -1, Outer: true}); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
+	return &sub, nil
 }

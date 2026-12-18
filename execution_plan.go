@@ -2,10 +2,12 @@ package onnx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
 
+	"github.com/GopherML/neuralnetwork/gpu"
 	"github.com/GopherML/neuralnetwork/tensor"
 	"github.com/GopherML/onnx/internal/graph"
 	"github.com/GopherML/onnx/internal/operators"
@@ -16,6 +18,18 @@ func newExecutionPlan(ctx context.Context, compiled *operators.Plan, limits Limi
 }
 
 func newExecutionPlanWithOptimize(ctx context.Context, compiled *operators.Plan, limits Limits, execution ExecutionOptions, optimize bool) (out *executionPlan, err error) {
+	return newExecutionPlanInternal(ctx, compiled, limits, execution, optimize, nil, nil)
+}
+
+func newExecutionPlanInternal(
+	ctx context.Context,
+	compiled *operators.Plan,
+	limits Limits,
+	execution ExecutionOptions,
+	optimize bool,
+	sharedDevice *gpu.Device,
+	sharedWeights map[sharedWeightKey]*gpu.Tensor,
+) (out *executionPlan, err error) {
 	var p executionPlan
 	p.refs = 1
 	p.limits = limits
@@ -99,12 +113,32 @@ func newExecutionPlanWithOptimize(ctx context.Context, compiled *operators.Plan,
 
 	p.destinationLimit = p.destinationBudget(ctx)
 	if execution.Device == DeviceMetal {
-		if p.metal, err = newMetalPlan(ctx, p.values, p.steps, p.lifetimes, p.outputNames, execution); err != nil {
+		if sharedDevice != nil {
+			p.metal, err = newMetalPlanWithDevice(ctx, sharedDevice, false, sharedWeights, p.values, p.steps, p.lifetimes, p.outputNames, execution)
+		} else {
+			p.metal, err = newMetalPlan(ctx, p.values, p.steps, p.lifetimes, p.outputNames, execution)
+		}
+
+		if err != nil {
 			return nil, err
 		}
 	}
 
+	if err = p.prepareIfBranches(ctx, execution, optimize); err != nil {
+		_ = closeIfPlans(p.ifPlans)
+		if p.metal != nil {
+			_ = p.metal.close()
+		}
+
+		return nil, err
+	}
+
 	return &p, nil
+}
+
+type ifBranchPlan struct {
+	thenPlan *executionPlan
+	elsePlan *executionPlan
 }
 
 type executionPlan struct {
@@ -125,6 +159,7 @@ type executionPlan struct {
 	outputNames          map[string]int
 	lifetimes            *valueLifetimes
 	calls                []*preparedCall
+	ifPlans              []*ifBranchPlan
 	preparedWeights      []*tensor.PreparedRightTranspose
 	preparedQuantWeights []*preparedQuantWeight
 	cpuFusedTranspose    map[int]cpuFusedTransposeInfo
@@ -133,6 +168,85 @@ type executionPlan struct {
 	destinationLimit     int64
 	destinationMinimum   int64
 	metal                *metalPlan
+}
+
+func (p *executionPlan) prepareIfBranches(ctx context.Context, execution ExecutionOptions, optimize bool) (err error) {
+	var (
+		sharedDevice  *gpu.Device
+		sharedWeights map[sharedWeightKey]*gpu.Tensor
+	)
+
+	if p.metal != nil {
+		sharedDevice = p.metal.device
+		sharedWeights = p.metal.sharedWeights
+	}
+
+	for position, step := range p.steps {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+
+		if step.Operator != "If" {
+			continue
+		}
+
+		if p.ifPlans == nil {
+			p.ifPlans = make([]*ifBranchPlan, len(p.steps))
+		}
+
+		var branch ifBranchPlan
+		if branch.thenPlan, err = newExecutionPlanInternal(ctx, step.ThenBranch, p.limits, execution, optimize, sharedDevice, sharedWeights); err != nil {
+			return fmt.Errorf("compile If then_branch: %w", err)
+		}
+
+		if branch.elsePlan, err = newExecutionPlanInternal(ctx, step.ElseBranch, p.limits, execution, optimize, sharedDevice, sharedWeights); err != nil {
+			_ = closeExecutionPlanTree(branch.thenPlan)
+			return fmt.Errorf("compile If else_branch: %w", err)
+		}
+
+		if p.metal != nil {
+			for _, sub := range []*executionPlan{branch.thenPlan, branch.elsePlan} {
+				if sub.metal != nil {
+					p.metal.stats.WeightTensors += sub.metal.stats.WeightTensors
+					p.metal.stats.WeightBytes += sub.metal.stats.WeightBytes
+					p.metal.stats.FP32EquivalentWeightBytes += sub.metal.stats.FP32EquivalentWeightBytes
+					p.metal.stats.ReducedPrecisionTensors += sub.metal.stats.ReducedPrecisionTensors
+				}
+			}
+		}
+
+		p.ifPlans[position] = &branch
+	}
+
+	return nil
+}
+
+func closeIfPlans(ifPlans []*ifBranchPlan) (err error) {
+	for _, branch := range ifPlans {
+		if branch == nil {
+			continue
+		}
+
+		err = errors.Join(err, closeExecutionPlanTree(branch.thenPlan))
+		err = errors.Join(err, closeExecutionPlanTree(branch.elsePlan))
+	}
+
+	return err
+}
+
+func closeExecutionPlanTree(plan *executionPlan) (err error) {
+	if plan == nil {
+		return nil
+	}
+
+	err = errors.Join(err, closeIfPlans(plan.ifPlans))
+	plan.ifPlans = nil
+	if plan.metal != nil {
+		err = errors.Join(err, plan.metal.close())
+		plan.metal = nil
+	}
+
+	return err
 }
 
 func (p *executionPlan) prepareCalls(ctx context.Context, packCPUWeights bool) (err error) {
@@ -717,36 +831,48 @@ func (p *executionPlan) acquire() (err error) {
 }
 
 func (p *executionPlan) release() (err error) {
-	var metal *metalPlan
+	var (
+		metal   *metalPlan
+		ifPlans []*ifBranchPlan
+	)
+
 	p.mu.Lock()
 	p.sessions--
 	p.refs--
 	if p.refs == 0 {
 		metal, p.metal = p.metal, nil
+		ifPlans, p.ifPlans = p.ifPlans, nil
 	}
 
 	p.mu.Unlock()
+	err = errors.Join(err, closeIfPlans(ifPlans))
 	if metal != nil {
-		return metal.close()
+		err = errors.Join(err, metal.close())
 	}
 
-	return nil
+	return err
 }
 
 func (p *executionPlan) releaseModel() (err error) {
-	var metal *metalPlan
+	var (
+		metal   *metalPlan
+		ifPlans []*ifBranchPlan
+	)
+
 	p.mu.Lock()
 	p.refs--
 	if p.refs == 0 {
 		metal, p.metal = p.metal, nil
+		ifPlans, p.ifPlans = p.ifPlans, nil
 	}
 
 	p.mu.Unlock()
+	err = errors.Join(err, closeIfPlans(ifPlans))
 	if metal != nil {
-		return metal.close()
+		err = errors.Join(err, metal.close())
 	}
 
-	return nil
+	return err
 }
 
 func publicInfos(ctx context.Context, infos []graph.ValueInfo) (out []ValueInfo, err error) {

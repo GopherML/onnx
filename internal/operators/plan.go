@@ -155,6 +155,32 @@ func (p *Plan) SnapshotBytes(ctx context.Context) (bytes int64, err error) {
 		}
 
 		bytes += int64(len(step.Permutation)) * 8
+		if int64(len(step.ThenCaptures)) > (math.MaxInt64-bytes)/16 {
+			return 0, fmt.Errorf("%w: snapshot then captures", graph.ErrLimit)
+		}
+
+		bytes += int64(len(step.ThenCaptures)) * 16
+		if int64(len(step.ElseCaptures)) > (math.MaxInt64-bytes)/16 {
+			return 0, fmt.Errorf("%w: snapshot else captures", graph.ErrLimit)
+		}
+
+		bytes += int64(len(step.ElseCaptures)) * 16
+		for _, branch := range []*Plan{step.ThenBranch, step.ElseBranch} {
+			if branch == nil {
+				continue
+			}
+
+			var subBytes int64
+			if subBytes, err = branch.SnapshotBytes(ctx); err != nil {
+				return 0, err
+			}
+
+			if subBytes > math.MaxInt64-bytes {
+				return 0, fmt.Errorf("%w: snapshot subgraph", graph.ErrLimit)
+			}
+
+			bytes += subBytes
+		}
 	}
 
 	if err = ctx.Err(); err != nil {

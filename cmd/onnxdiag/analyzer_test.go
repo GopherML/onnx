@@ -636,7 +636,7 @@ func Test_Analyzer_RecursiveSubgraphInspection(t *testing.T) {
 	}
 
 	wantOps := map[string]string{
-		"If":      ClassUnsupportedOp,
+		"If":      ClassSupported,
 		"Tile":    ClassSupported,
 		"Loop":    ClassUnsupportedOp,
 		"NonZero": ClassUnsupportedOp,

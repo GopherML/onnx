@@ -68,7 +68,7 @@
     "other_ir_or_opsets",
     "sparse_tensors",
     "local_functions",
-    "subgraphs_control_flow",
+    "loop_scan_control_flow",
     "training_information",
     "sequence_map_optional_values",
     "unsupported_dtypes",
@@ -5838,6 +5838,216 @@
       "restrictions": [
         "float32/float16/int64/int32/int8/uint8 rank >= 1 input; int64 output; axis normalized in [-rank, rank-1] (default 0)",
         "keepdims and select_last_index restricted to 0/1 (defaults 1 and 0); rank-0 scalar output when rank(input)==1 and keepdims==0; rejects zero-length reduction axis"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "If",
+      "schema_version": 11,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "Track2-PR2",
+      "data_types": [
+        "float32",
+        "int64",
+        "bool",
+        "int32",
+        "float16",
+        "int8",
+        "uint8"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 2147483647,
+        "optional_slots": []
+      },
+      "attributes": {
+        "else_branch": {
+          "type": "GRAPH",
+          "required": true
+        },
+        "then_branch": {
+          "type": "GRAPH",
+          "required": true
+        }
+      },
+      "restrictions": [
+        "1-element bool scalar or [1] cond input; required then_branch and else_branch subgraphs with zero graph inputs and matching output arity and dtypes",
+        "supports outer-scope value capture, nested If subgraphs, dynamic output shapes across branches, and zero-extent tensors"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "If",
+      "schema_version": 13,
+      "min_opset": 13,
+      "max_opset": 15,
+      "status": "implemented",
+      "task": "Track2-PR2",
+      "data_types": [
+        "float32",
+        "int64",
+        "bool",
+        "int32",
+        "float16",
+        "int8",
+        "uint8"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 2147483647,
+        "optional_slots": []
+      },
+      "attributes": {
+        "else_branch": {
+          "type": "GRAPH",
+          "required": true
+        },
+        "then_branch": {
+          "type": "GRAPH",
+          "required": true
+        }
+      },
+      "restrictions": [
+        "1-element bool scalar or [1] cond input; required then_branch and else_branch subgraphs with zero graph inputs and matching output arity and dtypes",
+        "supports outer-scope value capture, nested If subgraphs, dynamic output shapes across branches, and zero-extent tensors"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "If",
+      "schema_version": 16,
+      "min_opset": 16,
+      "max_opset": 18,
+      "status": "implemented",
+      "task": "Track2-PR2",
+      "data_types": [
+        "float32",
+        "int64",
+        "bool",
+        "int32",
+        "float16",
+        "int8",
+        "uint8"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 2147483647,
+        "optional_slots": []
+      },
+      "attributes": {
+        "else_branch": {
+          "type": "GRAPH",
+          "required": true
+        },
+        "then_branch": {
+          "type": "GRAPH",
+          "required": true
+        }
+      },
+      "restrictions": [
+        "1-element bool scalar or [1] cond input; required then_branch and else_branch subgraphs with zero graph inputs and matching output arity and dtypes",
+        "supports outer-scope value capture, nested If subgraphs, dynamic output shapes across branches, and zero-extent tensors"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "If",
+      "schema_version": 19,
+      "min_opset": 19,
+      "max_opset": 20,
+      "status": "implemented",
+      "task": "Track2-PR2",
+      "data_types": [
+        "float32",
+        "int64",
+        "bool",
+        "int32",
+        "float16",
+        "int8",
+        "uint8"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 2147483647,
+        "optional_slots": []
+      },
+      "attributes": {
+        "else_branch": {
+          "type": "GRAPH",
+          "required": true
+        },
+        "then_branch": {
+          "type": "GRAPH",
+          "required": true
+        }
+      },
+      "restrictions": [
+        "1-element bool scalar or [1] cond input; required then_branch and else_branch subgraphs with zero graph inputs and matching output arity and dtypes",
+        "supports outer-scope value capture, nested If subgraphs, dynamic output shapes across branches, and zero-extent tensors"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "If",
+      "schema_version": 21,
+      "min_opset": 21,
+      "max_opset": 21,
+      "status": "implemented",
+      "task": "Track2-PR2",
+      "data_types": [
+        "float32",
+        "int64",
+        "bool",
+        "int32",
+        "float16",
+        "int8",
+        "uint8"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 2147483647,
+        "optional_slots": []
+      },
+      "attributes": {
+        "else_branch": {
+          "type": "GRAPH",
+          "required": true
+        },
+        "then_branch": {
+          "type": "GRAPH",
+          "required": true
+        }
+      },
+      "restrictions": [
+        "1-element bool scalar or [1] cond input; required then_branch and else_branch subgraphs with zero graph inputs and matching output arity and dtypes",
+        "supports outer-scope value capture, nested If subgraphs, dynamic output shapes across branches, and zero-extent tensors"
       ]
     }
   ]

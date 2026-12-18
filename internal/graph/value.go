@@ -8,6 +8,7 @@ type Value struct {
 	Name         string
 	Producer     int
 	Input        bool
+	Outer        bool
 	Default      *Constant
 	Declarations []ValueInfo
 }

@@ -13,6 +13,7 @@ type Value struct {
 	Name         string
 	Producer     int
 	Input        bool
+	Outer        bool
 	Default      *graph.Constant
 	Info         graph.ValueInfo
 	Declarations []graph.ValueInfo

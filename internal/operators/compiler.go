@@ -36,13 +36,19 @@ func newCompiler(ctx context.Context, source *graph.Graph, registry *Registry, l
 	return &c, nil
 }
 
+type outerBinding struct {
+	info     graph.ValueInfo
+	constant *graph.Constant
+}
+
 type compiler struct {
-	ctx       context.Context
-	limits    Limits
-	registry  *Registry
-	plan      *Plan
-	loadBytes int64
-	constants map[int]*graph.Constant
+	ctx        context.Context
+	limits     Limits
+	registry   *Registry
+	plan       *Plan
+	loadBytes  int64
+	constants  map[int]*graph.Constant
+	outerScope map[string]outerBinding
 }
 
 func (c *compiler) compile(source *graph.Graph) (err error) {
@@ -103,12 +109,35 @@ func (c *compiler) addValue(source graph.Value) (err error) {
 	value.Name = source.Name
 	value.Producer = source.Producer
 	value.Input = source.Input
+	value.Outer = source.Outer
 	value.Default = source.Default
 	value.Declarations = source.Declarations
 	value.Info.Name = source.Name
 	for _, declaration := range source.Declarations {
 		if value.Info, err = c.merge(value.Info, declaration); err != nil {
 			return err
+		}
+	}
+
+	if source.Outer {
+		binding, exists := c.outerScope[source.Name]
+		if !exists {
+			return fmt.Errorf("%w: outer value %q not found in enclosing scope", graph.ErrInvalidModel, source.Name)
+		}
+
+		if binding.constant != nil {
+			// Pure immutable constants from an enclosing scope are shared
+			// directly so subgraphs get full constant folding, weight packing,
+			// and GPU pre-upload without per-run capture overhead.
+			value.Default = binding.constant
+			value.Outer = false
+			source.Default = binding.constant
+		} else {
+			outerInfo := cloneInfo(binding.info)
+			outerInfo.Name = source.Name
+			if value.Info, err = c.merge(outerInfo, value.Info); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -194,7 +223,13 @@ func (c *compiler) node(node graph.Node) (err error) {
 		return err
 	}
 
-	if !acceptsOutputType(node.Operator, record.DataTypes, inferredOutputs[0].DataType) {
+	if node.Operator == "If" {
+		for _, outInfo := range inferredOutputs {
+			if !acceptsOutputType(node.Operator, record.DataTypes, outInfo.DataType) {
+				return fmt.Errorf("%w: output type %v", graph.ErrUnsupported, outInfo.DataType)
+			}
+		}
+	} else if !acceptsOutputType(node.Operator, record.DataTypes, inferredOutputs[0].DataType) {
 		return fmt.Errorf("%w: output type %v", graph.ErrUnsupported, inferredOutputs[0].DataType)
 	}
 
@@ -226,7 +261,7 @@ func (c *compiler) node(node graph.Node) (err error) {
 }
 
 func (c *compiler) infer(node graph.Node, step *Step) (outputs []graph.ValueInfo, constant *graph.Constant, err error) {
-	if (len(step.Outputs) != 1 && node.Operator != "MaxPool" && node.Operator != "LayerNormalization" && node.Operator != "Split" && node.Operator != "DynamicQuantizeLinear") || step.Outputs[0] < 0 {
+	if (len(step.Outputs) != 1 && node.Operator != "MaxPool" && node.Operator != "LayerNormalization" && node.Operator != "Split" && node.Operator != "DynamicQuantizeLinear" && node.Operator != "If") || step.Outputs[0] < 0 {
 		return nil, nil, fmt.Errorf("%w: planner requires one named output", graph.ErrUnsupported)
 	}
 
@@ -266,6 +301,8 @@ func (c *compiler) infer(node graph.Node, step *Step) (outputs []graph.ValueInfo
 		}
 
 		switch {
+		case node.Operator == "If":
+			return c.planIf(node, step, inputs)
 		case node.Operator == "LayerNormalization":
 			if info, err = inferNormalization(node, step, inputs); err != nil {
 				return nil, nil, err
@@ -1157,6 +1194,10 @@ func acceptsInputType(operator string, schemaVersion int64, slot int, names []st
 		return dataType == tensor.Invalid || dataType == tensor.Int64
 	}
 
+	if operator == "If" && slot == 0 {
+		return dataType == tensor.Invalid || dataType == Bool
+	}
+
 	if operator == "Where" && slot == 0 {
 		return dataType == tensor.Invalid || dataType == Bool
 	}
@@ -1254,4 +1295,162 @@ func wrapError(cause error) (out *runtimeerror.Error) {
 		}
 	}
 	return &diagnostic
+}
+
+func (c *compiler) planIf(node graph.Node, step *Step, inputs []graph.ValueInfo) (outputs []graph.ValueInfo, constant *graph.Constant, err error) {
+	condInfo := inputs[0]
+	if condInfo.ShapeKnown {
+		if len(condInfo.Dimensions) > 1 {
+			return nil, nil, fmt.Errorf("%w: If condition must be scalar or 1-element 1D tensor, got rank %d", graph.ErrInvalidModel, len(condInfo.Dimensions))
+		}
+
+		if len(condInfo.Dimensions) == 1 && condInfo.Dimensions[0].Kind == graph.FixedDimension && condInfo.Dimensions[0].Value != 1 {
+			return nil, nil, fmt.Errorf("%w: If condition must have 1 element, got %d", graph.ErrInvalidModel, condInfo.Dimensions[0].Value)
+		}
+	}
+
+	var (
+		thenGraph *graph.Graph
+		elseGraph *graph.Graph
+	)
+
+	for _, attr := range node.Attributes {
+		if attr.Kind != graph.GraphAttribute || attr.Graph == nil {
+			continue
+		}
+
+		switch attr.Name {
+		case "then_branch":
+			thenGraph = attr.Graph
+		case "else_branch":
+			elseGraph = attr.Graph
+		}
+	}
+
+	if thenGraph == nil || elseGraph == nil {
+		return nil, nil, fmt.Errorf("%w: If requires then_branch and else_branch subgraphs", graph.ErrInvalidModel)
+	}
+
+	if len(thenGraph.Inputs()) != 0 || len(elseGraph.Inputs()) != 0 {
+		return nil, nil, fmt.Errorf("%w: If branch subgraphs must not declare graph inputs", graph.ErrInvalidModel)
+	}
+
+	if len(thenGraph.Outputs()) != len(step.Outputs) || len(elseGraph.Outputs()) != len(step.Outputs) {
+		return nil, nil, fmt.Errorf("%w: If branch output count (%d, %d) must match node output count (%d)", graph.ErrInvalidModel, len(thenGraph.Outputs()), len(elseGraph.Outputs()), len(step.Outputs))
+	}
+
+	outer := make(map[string]outerBinding, len(c.plan.values))
+	for idx, value := range c.plan.values {
+		outer[value.Name] = outerBinding{
+			info:     value.Info,
+			constant: c.constants[idx],
+		}
+	}
+
+	var (
+		thenPlan     *Plan
+		elsePlan     *Plan
+		thenCaptures []CaptureBinding
+		elseCaptures []CaptureBinding
+	)
+
+	if thenPlan, thenCaptures, err = c.compileSubgraph(thenGraph, outer); err != nil {
+		return nil, nil, fmt.Errorf("then_branch: %w", err)
+	}
+
+	if elsePlan, elseCaptures, err = c.compileSubgraph(elseGraph, outer); err != nil {
+		return nil, nil, fmt.Errorf("else_branch: %w", err)
+	}
+
+	step.ThenBranch = thenPlan
+	step.ElseBranch = elsePlan
+	step.ThenCaptures = thenCaptures
+	step.ElseCaptures = elseCaptures
+
+	outputs = make([]graph.ValueInfo, len(step.Outputs))
+	for slot := range step.Outputs {
+		thenOutIdx := thenPlan.indices[thenPlan.outputs[slot].Name]
+		elseOutIdx := elsePlan.indices[elsePlan.outputs[slot].Name]
+		var merged graph.ValueInfo
+		if merged, err = mergeBranchOutputInfo(thenPlan.values[thenOutIdx].Info, elsePlan.values[elseOutIdx].Info); err != nil {
+			return nil, nil, fmt.Errorf("output[%d]: %w", slot, err)
+		}
+
+		outputs[slot] = merged
+	}
+
+	return outputs, nil, nil
+}
+
+func (c *compiler) compileSubgraph(source *graph.Graph, outer map[string]outerBinding) (out *Plan, captures []CaptureBinding, err error) {
+	var (
+		subPlan Plan
+		sub     compiler
+	)
+
+	sub.ctx = c.ctx
+	sub.limits = c.limits
+	sub.registry = c.registry
+	sub.plan = &subPlan
+	sub.loadBytes = c.loadBytes
+	sub.constants = make(map[int]*graph.Constant)
+	sub.outerScope = outer
+	subPlan.indices = make(map[string]int)
+
+	if err = sub.compile(source); err != nil {
+		return nil, nil, err
+	}
+
+	delta := sub.loadBytes - c.loadBytes
+	c.loadBytes = sub.loadBytes
+	subPlan.loadBytes = delta
+	subPlan.initializerBytes = 0
+
+	for subIdx, value := range subPlan.values {
+		if !value.Outer {
+			continue
+		}
+
+		parentIdx, exists := c.plan.indices[value.Name]
+		if !exists {
+			return nil, nil, fmt.Errorf("%w: captured outer value %q missing from parent plan", graph.ErrInvalidModel, value.Name)
+		}
+
+		captures = append(captures, CaptureBinding{
+			ParentIndex:   parentIdx,
+			SubgraphIndex: subIdx,
+		})
+	}
+
+	return &subPlan, captures, nil
+}
+
+func mergeBranchOutputInfo(thenInfo, elseInfo graph.ValueInfo) (out graph.ValueInfo, err error) {
+	if thenInfo.DataType != tensor.Invalid && elseInfo.DataType != tensor.Invalid && thenInfo.DataType != elseInfo.DataType {
+		return out, fmt.Errorf("%w: If branch output types differ (%v vs %v)", graph.ErrInvalidModel, thenInfo.DataType, elseInfo.DataType)
+	}
+
+	if thenInfo.DataType != tensor.Invalid {
+		out.DataType = thenInfo.DataType
+	} else {
+		out.DataType = elseInfo.DataType
+	}
+
+	if !thenInfo.ShapeKnown || !elseInfo.ShapeKnown || len(thenInfo.Dimensions) != len(elseInfo.Dimensions) {
+		return out, nil
+	}
+
+	out.ShapeKnown = true
+	out.Dimensions = make([]graph.Dimension, len(thenInfo.Dimensions))
+	for axis := range thenInfo.Dimensions {
+		left := thenInfo.Dimensions[axis]
+		right := elseInfo.Dimensions[axis]
+		if left.Kind == graph.FixedDimension && right.Kind == graph.FixedDimension && left.Value == right.Value {
+			out.Dimensions[axis] = left
+		} else {
+			out.Dimensions[axis] = graph.Dimension{Kind: graph.UnknownDimension}
+		}
+	}
+
+	return out, nil
 }
