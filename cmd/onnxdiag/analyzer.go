@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -130,11 +131,7 @@ func (a *Analyzer) inspectEnvelope(wire *onnxpb.ModelProto, report *Report) {
 
 	usedDomains := make(map[string]bool)
 	if wire.Graph != nil {
-		for _, node := range wire.Graph.Node {
-			if node != nil {
-				usedDomains[node.GetDomain()] = true
-			}
-		}
+		collectGraphEnvelope(wire.Graph, usedDomains, report, 0)
 	}
 
 	var (
@@ -187,24 +184,55 @@ func (a *Analyzer) inspectEnvelope(wire *onnxpb.ModelProto, report *Report) {
 	}
 
 	if wire.Graph != nil {
-		if len(wire.Graph.SparseInitializer) > 0 {
-			report.UnsupportedModelFeatures = append(report.UnsupportedModelFeatures,
-				fmt.Sprintf("sparse_tensors: %d sparse initializer(s)", len(wire.Graph.SparseInitializer)))
-		}
+		// Top-level and subgraph envelope features are collected in collectGraphEnvelope.
+	}
+}
 
-		if len(wire.Graph.QuantizationAnnotation) > 0 {
-			report.UnsupportedModelFeatures = append(report.UnsupportedModelFeatures,
-				fmt.Sprintf("quantization_annotation: %d annotation(s)", len(wire.Graph.QuantizationAnnotation)))
-		}
+const maxSubgraphDepth = 64
 
-		for _, lists := range [][]*onnxpb.ValueInfoProto{wire.Graph.Input, wire.Graph.Output, wire.Graph.ValueInfo} {
-			for _, vi := range lists {
-				if vi != nil && vi.Type != nil && vi.Type.Value != nil {
-					if _, dense := vi.Type.Value.(*onnxpb.TypeProto_TensorType); !dense {
-						report.UnsupportedModelFeatures = append(report.UnsupportedModelFeatures,
-							fmt.Sprintf("non_tensor_value_info: %q", vi.GetName()))
-					}
+func collectGraphEnvelope(g *onnxpb.GraphProto, usedDomains map[string]bool, report *Report, depth int) {
+	if g == nil || depth > maxSubgraphDepth {
+		return
+	}
+
+	if len(g.SparseInitializer) > 0 {
+		report.UnsupportedModelFeatures = append(report.UnsupportedModelFeatures,
+			fmt.Sprintf("sparse_tensors: %d sparse initializer(s)", len(g.SparseInitializer)))
+	}
+
+	if len(g.QuantizationAnnotation) > 0 {
+		report.UnsupportedModelFeatures = append(report.UnsupportedModelFeatures,
+			fmt.Sprintf("quantization_annotation: %d annotation(s)", len(g.QuantizationAnnotation)))
+	}
+
+	for _, lists := range [][]*onnxpb.ValueInfoProto{g.Input, g.Output, g.ValueInfo} {
+		for _, vi := range lists {
+			if vi != nil && vi.Type != nil && vi.Type.Value != nil {
+				if _, dense := vi.Type.Value.(*onnxpb.TypeProto_TensorType); !dense {
+					report.UnsupportedModelFeatures = append(report.UnsupportedModelFeatures,
+						fmt.Sprintf("non_tensor_value_info: %q", vi.GetName()))
 				}
+			}
+		}
+	}
+
+	for _, node := range g.Node {
+		if node == nil {
+			continue
+		}
+
+		usedDomains[node.GetDomain()] = true
+		for _, attr := range node.Attribute {
+			if attr == nil {
+				continue
+			}
+
+			if attr.G != nil {
+				collectGraphEnvelope(attr.G, usedDomains, report, depth+1)
+			}
+
+			for _, sg := range attr.Graphs {
+				collectGraphEnvelope(sg, usedDomains, report, depth+1)
 			}
 		}
 	}
@@ -218,37 +246,69 @@ func (a *Analyzer) inspectInitializers(graph *onnxpb.GraphProto, report *Report)
 	}
 
 	buckets := make(map[int32]*dtypeBucket)
-	for _, tensor := range graph.Initializer {
-		if tensor == nil {
-			continue
+	var collect func(g *onnxpb.GraphProto, top bool, depth int)
+	collect = func(g *onnxpb.GraphProto, top bool, depth int) {
+		if g == nil || depth > maxSubgraphDepth {
+			return
 		}
 
-		name := tensor.GetName()
-		dt := tensor.GetDataType()
-		if name != "" && dt != 0 {
-			valueTypes[name] = dt
+		for _, tensor := range g.Initializer {
+			if tensor == nil {
+				continue
+			}
+
+			if top {
+				name := tensor.GetName()
+				dt := tensor.GetDataType()
+				if name != "" && dt != 0 {
+					valueTypes[name] = dt
+				}
+			}
+
+			dt := tensor.GetDataType()
+			bytes := estimateTensorBytes(tensor)
+			report.InitializerCount++
+			report.InitializerBytes += bytes
+			if bytes > report.MaxInitializerTensorBytes {
+				report.MaxInitializerTensorBytes = bytes
+			}
+
+			if tensor.GetDataLocation() == onnxpb.TensorProto_EXTERNAL {
+				report.ExternalInitializerCount++
+			}
+
+			bucket, ok := buckets[dt]
+			if !ok {
+				bucket = &dtypeBucket{}
+				buckets[dt] = bucket
+			}
+
+			bucket.count++
+			bucket.bytes += bytes
 		}
 
-		bytes := estimateTensorBytes(tensor)
-		report.InitializerCount++
-		report.InitializerBytes += bytes
-		if bytes > report.MaxInitializerTensorBytes {
-			report.MaxInitializerTensorBytes = bytes
-		}
+		for _, node := range g.Node {
+			if node == nil {
+				continue
+			}
 
-		if tensor.GetDataLocation() == onnxpb.TensorProto_EXTERNAL {
-			report.ExternalInitializerCount++
-		}
+			for _, attr := range node.Attribute {
+				if attr == nil {
+					continue
+				}
 
-		bucket, ok := buckets[dt]
-		if !ok {
-			bucket = &dtypeBucket{}
-			buckets[dt] = bucket
-		}
+				if attr.G != nil {
+					collect(attr.G, false, depth+1)
+				}
 
-		bucket.count++
-		bucket.bytes += bytes
+				for _, sg := range attr.Graphs {
+					collect(sg, false, depth+1)
+				}
+			}
+		}
 	}
+
+	collect(graph, true, 0)
 
 	var dtypes []int32
 	for dt := range buckets {
@@ -311,10 +371,72 @@ func (a *Analyzer) seedDeclaredValueInfo(graph *onnxpb.GraphProto, valueTypes ma
 }
 
 func (a *Analyzer) inspectOperators(graph *onnxpb.GraphProto, valueTypes map[string]int32, report *Report) {
-	report.NodeCount = len(graph.Node)
 	aggregates := make(map[opKey]*opAggregate)
 	var keys []opKey
 
+	a.walkOperators(graph, valueTypes, report, aggregates, &keys, 0)
+
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].domain != keys[j].domain {
+			return keys[i].domain < keys[j].domain
+		}
+
+		return keys[i].opType < keys[j].opType
+	})
+
+	for _, key := range keys {
+		agg := aggregates[key]
+		report.Operators = append(report.Operators, OperatorSummary{
+			Domain:         agg.key.domain,
+			OpType:         agg.key.opType,
+			NodeCount:      agg.nodeCount,
+			InputDTypes:    sortedKeys(agg.inDTypes),
+			OutputDTypes:   sortedKeys(agg.outDTypes),
+			Attributes:     sortedKeys(agg.attrs),
+			Classification: agg.classification,
+			NearestSchemas: agg.nearestSchemas,
+			Reasons:        sortedKeys(agg.reasons),
+		})
+	}
+}
+
+func (a *Analyzer) walkOperators(
+	graph *onnxpb.GraphProto,
+	valueTypes map[string]int32,
+	report *Report,
+	aggregates map[opKey]*opAggregate,
+	keys *[]opKey,
+	depth int,
+) {
+	if graph == nil || depth > maxSubgraphDepth {
+		return
+	}
+
+	localTypes := valueTypes
+	if depth > 0 {
+		localTypes = maps.Clone(valueTypes)
+		if localTypes == nil {
+			localTypes = make(map[string]int32)
+		}
+
+		for _, init := range graph.Initializer {
+			if init != nil && init.GetName() != "" && init.GetDataType() != 0 {
+				localTypes[init.GetName()] = init.GetDataType()
+			}
+		}
+
+		for _, lists := range [][]*onnxpb.ValueInfoProto{graph.Input, graph.Output, graph.ValueInfo} {
+			for _, vi := range lists {
+				if vi != nil && vi.GetName() != "" {
+					if dt := valueInfoDType(vi); dt != 0 {
+						localTypes[vi.GetName()] = dt
+					}
+				}
+			}
+		}
+	}
+
+	report.NodeCount += len(graph.Node)
 	for _, node := range graph.Node {
 		if node == nil {
 			continue
@@ -331,7 +453,7 @@ func (a *Analyzer) inspectOperators(graph *onnxpb.GraphProto, valueTypes map[str
 				reasons:   make(map[string]bool),
 			}
 			aggregates[key] = agg
-			keys = append(keys, key)
+			*keys = append(*keys, key)
 		}
 
 		agg.nodeCount++
@@ -342,7 +464,7 @@ func (a *Analyzer) inspectOperators(graph *onnxpb.GraphProto, valueTypes map[str
 				continue
 			}
 
-			dt := valueTypes[name]
+			dt := localTypes[name]
 			inTypes[slot] = dt
 			agg.inDTypes[fmt.Sprintf("in%d:%s", slot, dtypeName(dt))] = true
 		}
@@ -354,10 +476,10 @@ func (a *Analyzer) inspectOperators(graph *onnxpb.GraphProto, valueTypes map[str
 				continue
 			}
 
-			dt := valueTypes[name]
+			dt := localTypes[name]
 			if dt == 0 && slot < len(inferredOuts) && inferredOuts[slot] != 0 {
 				dt = inferredOuts[slot]
-				valueTypes[name] = dt
+				localTypes[name] = dt
 			}
 
 			outTypes[slot] = dt
@@ -381,29 +503,20 @@ func (a *Analyzer) inspectOperators(graph *onnxpb.GraphProto, valueTypes map[str
 		for _, reason := range reasons {
 			agg.reasons[reason] = true
 		}
-	}
 
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].domain != keys[j].domain {
-			return keys[i].domain < keys[j].domain
+		for _, attr := range node.Attribute {
+			if attr == nil {
+				continue
+			}
+
+			if attr.G != nil {
+				a.walkOperators(attr.G, localTypes, report, aggregates, keys, depth+1)
+			}
+
+			for _, sg := range attr.Graphs {
+				a.walkOperators(sg, localTypes, report, aggregates, keys, depth+1)
+			}
 		}
-
-		return keys[i].opType < keys[j].opType
-	})
-
-	for _, key := range keys {
-		agg := aggregates[key]
-		report.Operators = append(report.Operators, OperatorSummary{
-			Domain:         agg.key.domain,
-			OpType:         agg.key.opType,
-			NodeCount:      agg.nodeCount,
-			InputDTypes:    sortedKeys(agg.inDTypes),
-			OutputDTypes:   sortedKeys(agg.outDTypes),
-			Attributes:     sortedKeys(agg.attrs),
-			Classification: agg.classification,
-			NearestSchemas: agg.nearestSchemas,
-			Reasons:        sortedKeys(agg.reasons),
-		})
 	}
 }
 
@@ -1050,6 +1163,10 @@ func checkSpecialAttrValue(opType string, attr *onnxpb.AttributeProto) (reason s
 		if name == "block_size" && attr.GetI() != 0 {
 			return fmt.Sprintf("DequantizeLinear block_size=%d unsupported (require 0)", attr.GetI())
 		}
+	case "ArgMax":
+		if (name == "keepdims" || name == "select_last_index") && attr.GetI() != 0 && attr.GetI() != 1 {
+			return fmt.Sprintf("ArgMax %s=%d unsupported (require 0 or 1)", name, attr.GetI())
+		}
 	}
 
 	return ""
@@ -1119,7 +1236,7 @@ func acceptsOperatorOutputDType(op string, allowed []string, dt int32) (accepted
 	switch op {
 	case "Less", "LessOrEqual", "Greater", "GreaterOrEqual":
 		return dt == int32(onnxpb.TensorProto_BOOL)
-	case "Shape", "Size":
+	case "Shape", "Size", "ArgMax":
 		return dt == int32(onnxpb.TensorProto_INT64)
 	case "QuantizeLinear":
 		return dt == int32(onnxpb.TensorProto_UINT8) || dt == int32(onnxpb.TensorProto_INT8)
@@ -1149,7 +1266,7 @@ func acceptsOperatorInputDType(op string, schemaVersion int64, slot int, allowed
 			return true
 		case op == "Pad" && (slot == 1 || slot == 3):
 			return true
-		case op == "Expand" && slot == 1:
+		case (op == "Expand" || op == "Tile") && slot == 1:
 			return true
 		case (op == "Reshape" || op == "Squeeze" || op == "Unsqueeze" || op == "Gather" || op == "Trilu") && slot == 1:
 			return true
@@ -1162,7 +1279,7 @@ func acceptsOperatorInputDType(op string, schemaVersion int64, slot int, allowed
 		return dt == int32(onnxpb.TensorProto_INT64)
 	}
 
-	if (op == "Reshape" || op == "Squeeze" || op == "Unsqueeze" || op == "Gather" || op == "Trilu") && slot == 1 {
+	if (op == "Reshape" || op == "Squeeze" || op == "Unsqueeze" || op == "Gather" || op == "Trilu" || op == "Tile" || op == "Expand") && slot == 1 {
 		return dt == int32(onnxpb.TensorProto_INT64)
 	}
 
