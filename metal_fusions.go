@@ -954,6 +954,18 @@ func (m *metalEvaluation) tryFusedSDPAStart(e *evaluation, info fusedSDPAInfo) (
 		return false, nil
 	}
 
+	if info.maskIndex >= 0 {
+		maskType, maskShape := m.valueMeta(e, info.maskIndex)
+		if maskType != Invalid && (maskType != Float32 || len(maskShape) == 0 || len(maskShape) > 4 || !validGPUShape(maskShape)) {
+			return false, nil
+		}
+	}
+
+	vType, vShape := m.valueMeta(e, info.vIndex)
+	if vType != Invalid && (vType != Float32 || len(vShape) != 4 || !validGPUShape(vShape)) {
+		return false, nil
+	}
+
 	headDim := qShape[3]
 	if headDim <= 0 || headDim > 256 || qShape[2] > 64 {
 		return false, nil
