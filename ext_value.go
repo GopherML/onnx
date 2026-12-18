@@ -123,6 +123,20 @@ func (v extValue) cloneTensor() (out *Tensor, err error) {
 	return &t, nil
 }
 
+func (v extValue) recycle() {
+	if v.int32s != nil && v.int32s.pooled {
+		v.int32s.pooled = false
+		releaseInt32ScratchSlice(v.int32s.values)
+		v.int32s.values = nil
+	}
+
+	if v.uint8s != nil && v.uint8s.pooled {
+		v.uint8s.pooled = false
+		releaseUint8ScratchSlice(v.uint8s.values)
+		v.uint8s.values = nil
+	}
+}
+
 func (v extValue) toConstant(name string) (out *graph.Constant) {
 	switch {
 	case v.bools != nil:

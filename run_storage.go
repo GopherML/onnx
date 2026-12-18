@@ -111,6 +111,9 @@ func (s *runStorage) after(position int) {
 
 		if !retiredExt.isZero() && retired == nil {
 			s.budget.release(retiredExt.byteSize())
+			if !isShared {
+				retiredExt.recycle()
+			}
 		}
 	}
 }
@@ -122,4 +125,18 @@ func (s *runStorage) trim() {
 
 	s.budget.release(s.free.ByteSize())
 	s.free = nil
+}
+
+func (s *runStorage) recycleExt() {
+	if s.ext == nil {
+		return
+	}
+
+	for index := range s.ext {
+		if !s.ext[index].isZero() && (s.shared == nil || !s.shared[index]) {
+			s.ext[index].recycle()
+		}
+
+		s.ext[index] = extValue{}
+	}
 }
