@@ -52,12 +52,24 @@ func newOwnedScalarTensor[T int32 | uint16 | int8 | uint8](dataType DataType, sh
 	return &s
 }
 
+func newOwnedPooledScalarTensor[T int32 | uint16 | int8 | uint8](dataType DataType, shape []int64, values []T) (out *scalarTensor[T]) {
+	var s scalarTensor[T]
+	s.dataType = dataType
+	s.shape = make([]int64, len(shape))
+	copy(s.shape, shape)
+	s.values = values
+	s.identity = new(byte)
+	s.pooled = true
+	return &s
+}
+
 // scalarTensor owns contiguous row-major scalar storage for extended dtypes (Int32, Float16, Int8, Uint8).
 type scalarTensor[T int32 | uint16 | int8 | uint8] struct {
 	dataType DataType
 	shape    []int64
 	values   []T
 	identity *byte
+	pooled   bool
 }
 
 func (s *scalarTensor[T]) validate() (err error) {
