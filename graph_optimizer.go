@@ -512,6 +512,10 @@ func (o *graphOptimizer) tryFoldStep(pos int) (folded bool, err error) {
 		outConst, err = o.evalResizeStep(step, inputs)
 	case step.Operator == "QuantizeLinear" || step.Operator == "DequantizeLinear":
 		outConst, err = o.evalQDQStep(step, inputs, extInputs)
+	case step.Operator == "Tile":
+		outConst, err = o.evalTileStep(step, inputs, extInputs)
+	case step.Operator == "ArgMax":
+		outConst, err = o.evalArgMaxStep(step, inputs, extInputs)
 	case operators.IsShapeOperator(step.Operator):
 		outConst, err = o.evalShapeStep(step, inputs, extInputs)
 	default:
@@ -1230,6 +1234,67 @@ func (o *graphOptimizer) evalQDQStep(step operators.Step, inputs []*tensor.Tenso
 	}
 
 	return graph.NewConstant(name, outNumeric), nil
+}
+
+func (o *graphOptimizer) evalTileStep(step operators.Step, inputs []*tensor.Tensor, extInputs []extValue) (out *graph.Constant, err error) {
+	var call *tileCall
+	if call, err = newTileCall(step, inputs, extInputs, o.plan.limits); err != nil {
+		return nil, nil
+	}
+
+	if !o.withinFoldBudget(call.bytes, call.workspace) {
+		return nil, nil
+	}
+
+	if !o.matchesStaticOutput(step.Outputs[0], call.dataType, call.shape) {
+		return nil, nil
+	}
+
+	var (
+		outNumeric *tensor.Tensor
+		outExt     extValue
+	)
+
+	if outNumeric, outExt, err = call.run(o.ctx); err != nil {
+		if o.ctx.Err() != nil {
+			return nil, o.ctx.Err()
+		}
+
+		return nil, nil
+	}
+
+	name := o.plan.values[step.Outputs[0]].Name
+	if !outExt.isZero() {
+		return outExt.toConstant(name), nil
+	}
+
+	return graph.NewConstant(name, outNumeric), nil
+}
+
+func (o *graphOptimizer) evalArgMaxStep(step operators.Step, inputs []*tensor.Tensor, extInputs []extValue) (out *graph.Constant, err error) {
+	var call *argMaxCall
+	if call, err = newArgMaxCall(step, inputs, extInputs, o.plan.limits); err != nil {
+		return nil, nil
+	}
+
+	if !o.withinFoldBudget(call.bytes, call.workspace) {
+		return nil, nil
+	}
+
+	if !o.matchesStaticOutput(step.Outputs[0], Int64, call.shape) {
+		return nil, nil
+	}
+
+	var outTensor *tensor.Tensor
+	if outTensor, err = call.run(o.ctx); err != nil {
+		if o.ctx.Err() != nil {
+			return nil, o.ctx.Err()
+		}
+
+		return nil, nil
+	}
+
+	return graph.NewConstant(o.plan.values[step.Outputs[0]].Name, outTensor), nil
 }
 
 func (o *graphOptimizer) evalNumericalStep(step operators.Step, inputs []*tensor.Tensor, extInputs []extValue) (out *graph.Constant, err error) {
@@ -2592,7 +2657,7 @@ func isFoldableOperator(operator string) (ok bool) {
 		"ReduceMean", "ReduceSum", "ReduceMax", "ReduceMin",
 		"Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze",
 		"Gather", "Concat", "MatMul", "Gemm", "Shape", "Size",
-		"Slice", "ConstantOfShape", "Cast", "Pad", "Expand", "Trilu", "Resize",
+		"Slice", "ConstantOfShape", "Cast", "Pad", "Expand", "Trilu", "Tile", "ArgMax", "Resize",
 		"QuantizeLinear", "DequantizeLinear",
 		"Equal", "Less", "LessOrEqual", "Greater", "GreaterOrEqual", "Not", "And", "Or", "Where":
 		return true

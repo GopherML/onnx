@@ -543,3 +543,108 @@ func Test_Analyzer_Helpers(t *testing.T) {
 		}
 	})
 }
+
+func Test_Analyzer_RecursiveSubgraphInspection(t *testing.T) {
+	analyzer, err := NewAnalyzer()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	thenSubgraph := &onnxpb.GraphProto{
+		Name: proto.String("then_branch"),
+		Initializer: []*onnxpb.TensorProto{
+			{Name: proto.String("k_init"), DataType: proto.Int32(int32(onnxpb.TensorProto_INT64)), Dims: []int64{1}, Int64Data: []int64{2}},
+		},
+		Node: []*onnxpb.NodeProto{
+			{OpType: proto.String("Tile"), Input: []string{"x", "k_init"}, Output: []string{"t_out"}},
+		},
+	}
+
+	nestedLoopBody := &onnxpb.GraphProto{
+		Name: proto.String("nested_loop_body"),
+		Node: []*onnxpb.NodeProto{
+			{OpType: proto.String("NonZero"), Input: []string{"x"}, Output: []string{"nz_out"}},
+		},
+	}
+
+	elseSubgraph := &onnxpb.GraphProto{
+		Name: proto.String("else_branch"),
+		Node: []*onnxpb.NodeProto{
+			{
+				OpType: proto.String("Loop"),
+				Input:  []string{"trip", "cond_in", "x"},
+				Output: []string{"l_out"},
+				Attribute: []*onnxpb.AttributeProto{
+					{
+						Name:   proto.String("bodies"),
+						Type:   onnxpb.AttributeProto_GRAPHS.Enum(),
+						Graphs: []*onnxpb.GraphProto{nestedLoopBody},
+					},
+				},
+			},
+		},
+	}
+
+	model := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(14)}},
+		Graph: &onnxpb.GraphProto{
+			Name: proto.String("subgraph_probe"),
+			Input: []*onnxpb.ValueInfoProto{
+				tensorValueInfoFixed("cond", onnxpb.TensorProto_BOOL, []int64{1}),
+				tensorValueInfoFixed("x", onnxpb.TensorProto_FLOAT, []int64{2}),
+			},
+			Output: []*onnxpb.ValueInfoProto{
+				tensorValueInfoFixed("y", onnxpb.TensorProto_FLOAT, []int64{4}),
+			},
+			Node: []*onnxpb.NodeProto{
+				{
+					OpType: proto.String("If"),
+					Input:  []string{"cond"},
+					Output: []string{"y"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("then_branch"), Type: onnxpb.AttributeProto_GRAPH.Enum(), G: thenSubgraph},
+						{Name: proto.String("else_branch"), Type: onnxpb.AttributeProto_GRAPH.Enum(), G: elseSubgraph},
+					},
+				},
+			},
+		},
+	}
+
+	raw, err := proto.Marshal(model)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	modelPath := filepath.Join(t.TempDir(), "subgraph.onnx")
+	if err = os.WriteFile(modelPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := analyzer.AnalyzeFile(context.Background(), modelPath, "")
+	if err != nil {
+		t.Fatalf("AnalyzeFile() err = %v", err)
+	}
+
+	if rep.NodeCount != 4 {
+		t.Fatalf("NodeCount = %d, want 4 (If + Tile + Loop + NonZero)", rep.NodeCount)
+	}
+
+	classByOp := make(map[string]string, len(rep.Operators))
+	for _, op := range rep.Operators {
+		classByOp[op.OpType] = op.Classification
+	}
+
+	wantOps := map[string]string{
+		"If":      ClassUnsupportedOp,
+		"Tile":    ClassSupported,
+		"Loop":    ClassUnsupportedOp,
+		"NonZero": ClassUnsupportedOp,
+	}
+
+	for op, wantClass := range wantOps {
+		if gotClass, ok := classByOp[op]; !ok || gotClass != wantClass {
+			t.Fatalf("op %q classification = (%v, %t), want %q (all: %+v)", op, gotClass, ok, wantClass, classByOp)
+		}
+	}
+}

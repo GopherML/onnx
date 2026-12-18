@@ -13,7 +13,7 @@ import (
 // IsShapeOperator identifies the implemented shape and indexing handlers.
 func IsShapeOperator(operator string) (shape bool) {
 	switch operator {
-	case "Shape", "Size", "Flatten", "Transpose", "Reshape", "Squeeze", "Unsqueeze", "Gather", "Concat", "Slice", "ConstantOfShape", "Cast", "Pad", "Expand", "Trilu":
+	case "Shape", "Size", "Flatten", "Transpose", "Reshape", "Squeeze", "Unsqueeze", "Gather", "Concat", "Slice", "ConstantOfShape", "Cast", "Pad", "Expand", "Trilu", "Tile":
 		return true
 	}
 	return false
@@ -705,4 +705,62 @@ func ResolveQDQAxis(xShape, scaleShape []int64, step Step) (perAxis bool, axis i
 	}
 
 	return true, axis, nil
+}
+
+// ResolveTileShape validates repeats against input and computes the tiled output shape.
+func ResolveTileShape(input, repeats []int64) (shape []int64, err error) {
+	if len(repeats) != len(input) {
+		return nil, fmt.Errorf("%w: Tile repeats length %d differs from input rank %d", graph.ErrInvalidModel, len(repeats), len(input))
+	}
+
+	shape = make([]int64, len(input))
+	for axis, dim := range input {
+		rep := repeats[axis]
+		if rep < 0 {
+			return nil, fmt.Errorf("%w: Tile repeat %d at axis %d must be nonnegative", graph.ErrInvalidModel, rep, axis)
+		}
+
+		if rep == 0 || dim == 0 {
+			shape[axis] = 0
+			continue
+		}
+
+		if dim > math.MaxInt64/rep {
+			return nil, fmt.Errorf("%w: Tile output dimension overflows int64 at axis %d", graph.ErrInvalidModel, axis)
+		}
+
+		shape[axis] = dim * rep
+	}
+
+	return shape, nil
+}
+
+// ResolveArgMaxShape validates axis and computes the ArgMax output shape and normalized axis.
+func ResolveArgMaxShape(input []int64, axis int64, keepDims bool) (shape []int64, normAxis int, err error) {
+	if len(input) < 1 {
+		return nil, 0, fmt.Errorf("%w: ArgMax input rank must be at least 1", graph.ErrInvalidModel)
+	}
+
+	if normAxis, err = tensor.NormalizeAxis(axis, len(input)); err != nil {
+		return nil, 0, fmt.Errorf("%w: ArgMax axis: %w", graph.ErrInvalidModel, err)
+	}
+
+	if input[normAxis] == 0 {
+		return nil, 0, fmt.Errorf("%w: ArgMax cannot reduce zero-length axis %d", graph.ErrInvalidModel, normAxis)
+	}
+
+	shape = make([]int64, 0, len(input))
+	for idx, dim := range input {
+		if idx == normAxis {
+			if keepDims {
+				shape = append(shape, 1)
+			}
+
+			continue
+		}
+
+		shape = append(shape, dim)
+	}
+
+	return shape, normAxis, nil
 }

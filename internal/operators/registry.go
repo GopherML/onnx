@@ -169,6 +169,10 @@ func hasPlanner(record capability.Record) (supported bool) {
 		return record.SchemaVersion == 11
 	case "MatMulInteger", "ConvInteger":
 		return record.SchemaVersion == 10
+	case "Tile":
+		return record.SchemaVersion == 6 || record.SchemaVersion == 13
+	case "ArgMax":
+		return record.SchemaVersion == 11 || record.SchemaVersion == 12 || record.SchemaVersion == 13
 	}
 
 	return false

@@ -304,6 +304,8 @@ func (c *compiler) infer(node graph.Node, step *Step) (outputs []graph.ValueInfo
 			info, err = inferMatMulInteger(step, inputs)
 		case node.Operator == "ConvInteger":
 			info, err = inferConvInteger(node, step, inputs)
+		case node.Operator == "ArgMax":
+			info, err = inferArgMax(node, step, inputs)
 		case node.Operator == "ConvTranspose":
 			info, err = inferConvTranspose(node, step, inputs, c.limits.MaxDimension)
 		case IsCNNOperator(node.Operator):
@@ -1147,6 +1149,10 @@ func acceptsInputType(operator string, schemaVersion int64, slot int, names []st
 		return dataType == tensor.Invalid || dataType == tensor.Int64
 	}
 
+	if operator == "Tile" && slot == 1 {
+		return dataType == tensor.Invalid || dataType == tensor.Int64
+	}
+
 	if (operator == "Reshape" || operator == "Squeeze" || operator == "Unsqueeze" || operator == "Gather") && slot == 1 {
 		return dataType == tensor.Invalid || dataType == tensor.Int64
 	}
@@ -1202,6 +1208,8 @@ func acceptsOutputType(operator string, names []string, dataType tensor.DataType
 		return dataType == tensor.Invalid || dataType == tensor.Float32 || dataType == Float16
 	case "MatMulInteger", "ConvInteger":
 		return dataType == tensor.Invalid || dataType == Int32
+	case "ArgMax":
+		return dataType == tensor.Invalid || dataType == tensor.Int64
 	}
 
 	return acceptsType(names, dataType)

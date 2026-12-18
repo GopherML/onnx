@@ -8384,3 +8384,116 @@ func TestMetalConvTranspose2DParity(t *testing.T) {
 		})
 	}
 }
+
+func TestZeroExtentKVCacheMetalSafety(t *testing.T) {
+	requireMetal(t)
+
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(9),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(15)}},
+		Graph: &onnxpb.GraphProto{
+			Name: proto.String("metal_zero_extent_kv_safety"),
+			Input: []*onnxpb.ValueInfoProto{
+				tensorValueInfoFixedProto("past", onnxpb.TensorProto_FLOAT, []int64{1, 6, 0, 64}),
+				tensorValueInfoFixedProto("cur", onnxpb.TensorProto_FLOAT, []int64{1, 6, 2, 64}),
+			},
+			Output: []*onnxpb.ValueInfoProto{
+				makeONNX12ValueInfo("cat_empty", 1, nil, false),
+				makeONNX12ValueInfo("cat_mixed", 1, nil, false),
+				makeONNX12ValueInfo("tr_empty", 1, nil, false),
+				makeONNX12ValueInfo("shp_empty", 7, nil, false),
+				makeONNX12ValueInfo("shp_empty_slice", 7, nil, false),
+				makeONNX12ValueInfo("sl_from_empty", 1, nil, false),
+				makeONNX12ValueInfo("sl_to_empty", 1, nil, false),
+			},
+			Initializer: []*onnxpb.TensorProto{
+				{Name: proto.String("sl_starts"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{0}},
+				{Name: proto.String("sl_ends_0"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{0}},
+				{Name: proto.String("sl_ends_2"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{2}},
+				{Name: proto.String("sl_axes_2"), DataType: proto.Int32(7), Dims: []int64{1}, Int64Data: []int64{2}},
+			},
+			Node: []*onnxpb.NodeProto{
+				{Name: proto.String("relu_cur"), OpType: proto.String("Relu"), Input: []string{"cur"}, Output: []string{"cur_gpu"}},
+				{
+					Name:      proto.String("cat_empty_node"),
+					OpType:    proto.String("Concat"),
+					Input:     []string{"past", "past"},
+					Output:    []string{"cat_empty"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(2)}},
+				},
+				{
+					Name:      proto.String("cat_mixed_node"),
+					OpType:    proto.String("Concat"),
+					Input:     []string{"past", "cur_gpu"},
+					Output:    []string{"cat_mixed"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(2)}},
+				},
+				{
+					Name:      proto.String("tr_empty_node"),
+					OpType:    proto.String("Transpose"),
+					Input:     []string{"past"},
+					Output:    []string{"tr_empty"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{0, 2, 1, 3}}},
+				},
+				{
+					Name:   proto.String("shp_empty_node"),
+					OpType: proto.String("Shape"),
+					Input:  []string{"past"},
+					Output: []string{"shp_empty"},
+				},
+				{
+					Name:   proto.String("shp_slice_node"),
+					OpType: proto.String("Shape"),
+					Input:  []string{"cur_gpu"},
+					Output: []string{"shp_empty_slice"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("start"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(2)},
+						{Name: proto.String("end"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(2)},
+					},
+				},
+				{
+					Name:   proto.String("sl_from_empty_node"),
+					OpType: proto.String("Slice"),
+					Input:  []string{"past", "sl_starts", "sl_ends_2", "sl_axes_2"},
+					Output: []string{"sl_from_empty"},
+				},
+				{
+					Name:   proto.String("sl_to_empty_node"),
+					OpType: proto.String("Slice"),
+					Input:  []string{"cur_gpu", "sl_starts", "sl_ends_0", "sl_axes_2"},
+					Output: []string{"sl_to_empty"},
+				},
+			},
+		},
+	}
+
+	data := modelBytes(t, wire)
+	inputs := map[string]*Tensor{
+		"past": floatTensor(t, []int64{1, 6, 0, 64}, nil),
+		"cur":  floatTensor(t, []int64{1, 6, 2, 64}, deterministicFloats(1*6*2*64, 4242)),
+	}
+
+	cpuOut, err := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gpuOut, err := modelSession(t, loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}})).Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i := range cpuOut {
+		if cpuOut[i].Tensor.DataType() == Int64 {
+			wantVals, wErr := cpuOut[i].Tensor.Int64Values()
+			if wErr != nil {
+				t.Fatal(wErr)
+			}
+
+			assertInt64s(t, gpuOut[i].Tensor, cpuOut[i].Tensor.Shape(), wantVals)
+			continue
+		}
+
+		compareOutputsAgainstCPU(t, cpuOut[i:i+1], gpuOut[i:i+1], 1e-5, 1e-5)
+	}
+}

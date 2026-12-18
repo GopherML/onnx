@@ -281,6 +281,14 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 		return e.evalConvTranspose(step)
 	}
 
+	if step.Operator == "Tile" {
+		return e.evalTile(step)
+	}
+
+	if step.Operator == "ArgMax" {
+		return e.evalArgMax(step)
+	}
+
 	var (
 		backend    *tensor.Tensor
 		extBackend extValue
@@ -909,6 +917,79 @@ func (e *evaluation) evalConvTranspose(step operators.Step) (err error) {
 	}
 
 	e.storage.values[index] = outNumeric
+	return nil
+}
+
+func (e *evaluation) evalTile(step operators.Step) (err error) {
+	inputs, extInputs := e.nodeSlotArguments(step.Inputs)
+	var call *tileCall
+	if call, err = newTileCall(step, inputs, extInputs, e.plan.limits); err != nil {
+		return err
+	}
+
+	if err = e.storage.reserve(0, call.workspace); err != nil {
+		return err
+	}
+
+	defer e.budget.releaseWorkspace()
+	if err = e.storage.reserve(call.bytes, 0); err != nil {
+		return err
+	}
+
+	var (
+		outNumeric *tensor.Tensor
+		outExt     extValue
+	)
+
+	if outNumeric, outExt, err = call.run(e.ctx); err != nil {
+		return err
+	}
+
+	index := step.Outputs[0]
+	if !outExt.isZero() {
+		if err = e.checkValueShape(e.plan.values[index], outExt.dataType(), outExt.shape(), ErrInvalidModel); err != nil {
+			return operationError("run", err, e.plan.values[index].Name)
+		}
+
+		e.storage.setExt(index, outExt)
+		return nil
+	}
+
+	if err = e.checkValue(e.plan.values[index], outNumeric, ErrInvalidModel); err != nil {
+		return operationError("run", err, e.plan.values[index].Name)
+	}
+
+	e.storage.values[index] = outNumeric
+	return nil
+}
+
+func (e *evaluation) evalArgMax(step operators.Step) (err error) {
+	inputs, extInputs := e.nodeSlotArguments(step.Inputs)
+	var call *argMaxCall
+	if call, err = newArgMaxCall(step, inputs, extInputs, e.plan.limits); err != nil {
+		return err
+	}
+
+	if err = e.storage.reserve(0, call.workspace); err != nil {
+		return err
+	}
+
+	defer e.budget.releaseWorkspace()
+	if err = e.storage.reserve(call.bytes, 0); err != nil {
+		return err
+	}
+
+	var outTensor *tensor.Tensor
+	if outTensor, err = call.run(e.ctx); err != nil {
+		return err
+	}
+
+	index := step.Outputs[0]
+	if err = e.checkValue(e.plan.values[index], outTensor, ErrInvalidModel); err != nil {
+		return operationError("run", err, e.plan.values[index].Name)
+	}
+
+	e.storage.values[index] = outTensor
 	return nil
 }
 

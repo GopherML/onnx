@@ -2379,9 +2379,10 @@ func (m *metalEvaluation) tryConcat(e *evaluation, step operators.Step) (handled
 	}
 
 	var (
-		rank     int
-		axis     int
-		outShape []int64
+		rank         int
+		axis         int
+		outShape     []int64
+		nonEmptyIdxs []int
 	)
 
 	for slot, idx := range step.Inputs {
@@ -2395,7 +2396,7 @@ func (m *metalEvaluation) tryConcat(e *evaluation, step operators.Step) (handled
 		)
 
 		inType, inShape = m.valueMeta(e, idx)
-		if inType != Float32 || !validGPUShape(inShape) || len(inShape) > 6 {
+		if inType != Float32 || len(inShape) == 0 || len(inShape) > 6 {
 			return false, nil
 		}
 
@@ -2406,27 +2407,34 @@ func (m *metalEvaluation) tryConcat(e *evaluation, step operators.Step) (handled
 			}
 
 			outShape = slices.Clone(inShape)
-			continue
-		}
-
-		if len(inShape) != rank {
-			return false, nil
-		}
-
-		for dim := range rank {
-			if dim != axis && inShape[dim] != outShape[dim] {
+		} else {
+			if len(inShape) != rank {
 				return false, nil
 			}
+
+			for dim := range rank {
+				if dim != axis && inShape[dim] != outShape[dim] {
+					return false, nil
+				}
+			}
+
+			if inShape[axis] < 0 || inShape[axis] > math.MaxInt64-outShape[axis] {
+				return false, nil
+			}
+
+			outShape[axis] += inShape[axis]
 		}
 
-		if inShape[axis] > math.MaxInt64-outShape[axis] {
-			return false, nil
-		}
+		if inShape[axis] > 0 {
+			if !validGPUShape(inShape) {
+				return false, nil
+			}
 
-		outShape[axis] += inShape[axis]
+			nonEmptyIdxs = append(nonEmptyIdxs, idx)
+		}
 	}
 
-	if !validGPUShape(outShape) {
+	if !validGPUShape(outShape) || len(nonEmptyIdxs) == 0 {
 		return false, nil
 	}
 
@@ -2434,8 +2442,8 @@ func (m *metalEvaluation) tryConcat(e *evaluation, step operators.Step) (handled
 		return true, err
 	}
 
-	inputs := make([]*gpu.Tensor, len(step.Inputs))
-	for slot, idx := range step.Inputs {
+	inputs := make([]*gpu.Tensor, len(nonEmptyIdxs))
+	for slot, idx := range nonEmptyIdxs {
 		if inputs[slot], err = m.ensureDeviceInput(e, idx); err != nil {
 			return true, err
 		}
@@ -2476,10 +2484,18 @@ func (m *metalEvaluation) tryConcat(e *evaluation, step operators.Step) (handled
 	}
 
 	if err = m.ensureScope(); err != nil {
+		m.releaseBuffer(dstRoot)
 		return true, err
 	}
 
-	if err = m.scope.Concat(inputs, dst, axis); err != nil {
+	if len(inputs) == 1 {
+		err = m.scope.Copy(inputs[0], dst)
+	} else {
+		err = m.scope.Concat(inputs, dst, axis)
+	}
+
+	if err != nil {
+		m.releaseBuffer(dstRoot)
 		return true, fmt.Errorf("encode Metal Concat: %w", err)
 	}
 
@@ -3807,6 +3823,10 @@ func (m *metalEvaluation) ensureDeviceInput(e *evaluation, valueIndex int) (out 
 	uploadShape := shape
 	if len(uploadShape) == 0 {
 		uploadShape = []int64{1}
+	}
+
+	if !validGPUShape(uploadShape) {
+		return nil, fmt.Errorf("%w: cannot upload non-positive Metal shape %v", ErrInvalidModel, shape)
 	}
 
 	target := gpu.Float32

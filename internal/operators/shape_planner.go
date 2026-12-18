@@ -124,6 +124,8 @@ func (p *shapePlanner) infer(node graph.Node) (info graph.ValueInfo, err error) 
 		return p.pad(node, info)
 	case "Expand":
 		return p.expand(info)
+	case "Tile":
+		return p.tile(info)
 	}
 	return info, fmt.Errorf("%w: missing shape inference", graph.ErrUnsupported)
 }
@@ -905,6 +907,76 @@ func (p *shapePlanner) expand(info graph.ValueInfo) (out graph.ValueInfo, err er
 		targetRank := int(p.inputs[1].Dimensions[0].Value)
 		info.ShapeKnown = true
 		info.Dimensions = make([]graph.Dimension, max(len(p.inputs[0].Dimensions), targetRank))
+	}
+
+	return info, nil
+}
+
+func (p *shapePlanner) tile(info graph.ValueInfo) (out graph.ValueInfo, err error) {
+	if p.known {
+		for axis, rep := range p.values {
+			if rep < 0 {
+				return info, fmt.Errorf("%w: Tile repeat %d at axis %d must be nonnegative", graph.ErrInvalidModel, rep, axis)
+			}
+		}
+
+		if p.inputs[0].ShapeKnown && len(p.values) != len(p.inputs[0].Dimensions) {
+			return info, fmt.Errorf("%w: Tile repeats length %d differs from input rank %d", graph.ErrInvalidModel, len(p.values), len(p.inputs[0].Dimensions))
+		}
+
+		info.ShapeKnown = true
+		info.Dimensions = make([]graph.Dimension, len(p.values))
+		for axis, rep := range p.values {
+			if rep == 0 {
+				info.Dimensions[axis] = fixed(0)
+				continue
+			}
+
+			if !p.inputs[0].ShapeKnown {
+				continue
+			}
+
+			inDim := p.inputs[0].Dimensions[axis]
+			if inDim.Kind == graph.FixedDimension {
+				if inDim.Value == 0 {
+					info.Dimensions[axis] = fixed(0)
+					continue
+				}
+
+				if rep > math.MaxInt64/inDim.Value {
+					return info, fmt.Errorf("%w: Tile output dimension overflows int64 at axis %d", graph.ErrInvalidModel, axis)
+				}
+
+				info.Dimensions[axis] = fixed(inDim.Value * rep)
+			} else if rep == 1 {
+				info.Dimensions[axis] = inDim
+			}
+		}
+
+		return info, nil
+	}
+
+	if p.inputs[0].ShapeKnown {
+		if p.inputs[1].ShapeKnown && len(p.inputs[1].Dimensions) == 1 && p.inputs[1].Dimensions[0].Kind == graph.FixedDimension {
+			if p.inputs[1].Dimensions[0].Value != int64(len(p.inputs[0].Dimensions)) {
+				return info, fmt.Errorf("%w: Tile repeats length %d differs from input rank %d", graph.ErrInvalidModel, p.inputs[1].Dimensions[0].Value, len(p.inputs[0].Dimensions))
+			}
+		}
+
+		info.ShapeKnown = true
+		info.Dimensions = make([]graph.Dimension, len(p.inputs[0].Dimensions))
+		for axis, dim := range p.inputs[0].Dimensions {
+			if dim.Kind == graph.FixedDimension && dim.Value == 0 {
+				info.Dimensions[axis] = fixed(0)
+			}
+		}
+
+		return info, nil
+	}
+
+	if p.inputs[1].ShapeKnown && len(p.inputs[1].Dimensions) == 1 && p.inputs[1].Dimensions[0].Kind == graph.FixedDimension {
+		info.ShapeKnown = true
+		info.Dimensions = make([]graph.Dimension, int(p.inputs[1].Dimensions[0].Value))
 	}
 
 	return info, nil

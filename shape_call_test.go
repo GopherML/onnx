@@ -2019,3 +2019,117 @@ func TestShapeAndMovementInt32AndFloat16(t *testing.T) {
 		)
 	})
 }
+
+func TestZeroExtentKVCacheShapeOperatorsCPU(t *testing.T) {
+	wire := makeONNX12Model(
+		15,
+		[]*onnxpb.ValueInfoProto{
+			makeONNX12ValueInfo("past", 1, []int64{1, 6, 0, 64}, true),
+			makeONNX12ValueInfo("cur", 1, []int64{1, 6, 2, 64}, true),
+		},
+		[]*onnxpb.ValueInfoProto{
+			makeONNX12ValueInfo("cat_empty", 1, nil, false),
+			makeONNX12ValueInfo("cat_mixed", 1, nil, false),
+			makeONNX12ValueInfo("tr_empty", 1, nil, false),
+			makeONNX12ValueInfo("shp_empty", 7, nil, false),
+			makeONNX12ValueInfo("sl_from_empty", 1, nil, false),
+			makeONNX12ValueInfo("sl_to_empty", 1, nil, false),
+			makeONNX12ValueInfo("rsh_empty", 1, nil, false),
+			makeONNX12ValueInfo("rsh_inferred_empty", 1, nil, false),
+			makeONNX12ValueInfo("exp_empty", 1, nil, false),
+		},
+		[]*onnxpb.TensorProto{
+			int64Init("sl_starts", []int64{1}, []int64{0}),
+			int64Init("sl_ends_0", []int64{1}, []int64{0}),
+			int64Init("sl_ends_2", []int64{1}, []int64{2}),
+			int64Init("sl_axes_2", []int64{1}, []int64{2}),
+			int64Init("rsh_target", []int64{3}, []int64{6, 0, 64}),
+			int64Init("rsh_inferred_target", []int64{3}, []int64{6, -1, 64}),
+			int64Init("exp_target", []int64{4}, []int64{2, 6, 0, 64}),
+		},
+		[]*onnxpb.NodeProto{
+			{
+				Name:      proto.String("cat_empty_node"),
+				OpType:    proto.String("Concat"),
+				Input:     []string{"past", "past"},
+				Output:    []string{"cat_empty"},
+				Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(2)}},
+			},
+			{
+				Name:      proto.String("cat_mixed_node"),
+				OpType:    proto.String("Concat"),
+				Input:     []string{"past", "cur"},
+				Output:    []string{"cat_mixed"},
+				Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(2)}},
+			},
+			{
+				Name:      proto.String("tr_empty_node"),
+				OpType:    proto.String("Transpose"),
+				Input:     []string{"past"},
+				Output:    []string{"tr_empty"},
+				Attribute: []*onnxpb.AttributeProto{{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{0, 2, 1, 3}}},
+			},
+			{
+				Name:   proto.String("shp_empty_node"),
+				OpType: proto.String("Shape"),
+				Input:  []string{"past"},
+				Output: []string{"shp_empty"},
+			},
+			{
+				Name:   proto.String("sl_from_empty_node"),
+				OpType: proto.String("Slice"),
+				Input:  []string{"past", "sl_starts", "sl_ends_2", "sl_axes_2"},
+				Output: []string{"sl_from_empty"},
+			},
+			{
+				Name:   proto.String("sl_to_empty_node"),
+				OpType: proto.String("Slice"),
+				Input:  []string{"cur", "sl_starts", "sl_ends_0", "sl_axes_2"},
+				Output: []string{"sl_to_empty"},
+			},
+			{
+				Name:      proto.String("rsh_empty_node"),
+				OpType:    proto.String("Reshape"),
+				Input:     []string{"past", "rsh_target"},
+				Output:    []string{"rsh_empty"},
+				Attribute: []*onnxpb.AttributeProto{{Name: proto.String("allowzero"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)}},
+			},
+			{
+				Name:   proto.String("rsh_inferred_empty_node"),
+				OpType: proto.String("Reshape"),
+				Input:  []string{"past", "rsh_inferred_target"},
+				Output: []string{"rsh_inferred_empty"},
+			},
+			{
+				Name:   proto.String("exp_empty_node"),
+				OpType: proto.String("Expand"),
+				Input:  []string{"past", "exp_target"},
+				Output: []string{"exp_empty"},
+			},
+		},
+	)
+
+	curVals := make([]float32, 1*6*2*64)
+	for i := range curVals {
+		curVals[i] = float32(i%17) * 0.25
+	}
+
+	sess := modelSession(t, loadedModel(t, modelBytes(t, wire), Options{}))
+	out, err := sess.Run(context.Background(), map[string]*Tensor{
+		"past": floatTensor(t, []int64{1, 6, 0, 64}, nil),
+		"cur":  floatTensor(t, []int64{1, 6, 2, 64}, curVals),
+	}, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertFloats(t, out[0].Tensor, []int64{1, 6, 0, 64}, []float32{})
+	assertFloats(t, out[1].Tensor, []int64{1, 6, 2, 64}, curVals)
+	assertFloats(t, out[2].Tensor, []int64{1, 0, 6, 64}, []float32{})
+	assertInt64s(t, out[3].Tensor, []int64{4}, []int64{1, 6, 0, 64})
+	assertFloats(t, out[4].Tensor, []int64{1, 6, 0, 64}, []float32{})
+	assertFloats(t, out[5].Tensor, []int64{1, 6, 0, 64}, []float32{})
+	assertFloats(t, out[6].Tensor, []int64{6, 0, 64}, []float32{})
+	assertFloats(t, out[7].Tensor, []int64{6, 0, 64}, []float32{})
+	assertFloats(t, out[8].Tensor, []int64{2, 6, 0, 64}, []float32{})
+}
