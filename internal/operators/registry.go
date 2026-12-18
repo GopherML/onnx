@@ -173,6 +173,8 @@ func hasPlanner(record capability.Record) (supported bool) {
 		return record.SchemaVersion == 6 || record.SchemaVersion == 13
 	case "ArgMax":
 		return record.SchemaVersion == 11 || record.SchemaVersion == 12 || record.SchemaVersion == 13
+	case "If":
+		return record.SchemaVersion == 11 || record.SchemaVersion == 13 || record.SchemaVersion == 16 || record.SchemaVersion == 19 || record.SchemaVersion == 21
 	}
 
 	return false

@@ -17,6 +17,7 @@ type Attribute struct {
 	Ints      []int64
 	Strings   [][]byte
 	Tensors   []*Constant
+	Graph     *Graph
 }
 
 func (a Attribute) clone() (out Attribute) {

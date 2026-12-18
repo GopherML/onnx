@@ -10,6 +10,12 @@ import (
 // fixedStepBytes bounds scalar payload, including both CNN configs and version flags.
 const fixedStepBytes int64 = 424
 
+// CaptureBinding maps a parent-plan value index to a subgraph value index.
+type CaptureBinding struct {
+	ParentIndex   int
+	SubgraphIndex int
+}
+
 // Step identifies a resolved node and value-table slots. Empty optional slots
 // use -1. Gemm coefficients and Softmax axis contain resolved ONNX defaults.
 // Constant shares an immutable tensor attribute without allocating numeric data.
@@ -65,6 +71,10 @@ type Step struct {
 	ResizeCubicCoeffA        float32
 	ResizeExtrapolationValue float32
 	QDQOutputDType           int64
+	ThenBranch               *Plan
+	ElseBranch               *Plan
+	ThenCaptures             []CaptureBinding
+	ElseCaptures             []CaptureBinding
 }
 
 func (s Step) clone() (out Step) {
@@ -75,5 +85,7 @@ func (s Step) clone() (out Step) {
 	out.Axes = slices.Clone(s.Axes)
 	out.Permutation = slices.Clone(s.Permutation)
 	out.Split = slices.Clone(s.Split)
+	out.ThenCaptures = slices.Clone(s.ThenCaptures)
+	out.ElseCaptures = slices.Clone(s.ElseCaptures)
 	return out
 }

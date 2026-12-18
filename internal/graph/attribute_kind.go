@@ -21,4 +21,6 @@ const (
 	StringsAttribute
 	// TensorsAttribute contains immutable dense constants.
 	TensorsAttribute
+	// GraphAttribute contains one immutable subgraph snapshot.
+	GraphAttribute
 )

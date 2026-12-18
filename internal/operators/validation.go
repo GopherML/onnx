@@ -80,6 +80,8 @@ func attributeType(kind graph.AttributeKind) (name string) {
 		return "STRINGS"
 	case graph.TensorsAttribute:
 		return "TENSORS"
+	case graph.GraphAttribute:
+		return "GRAPH"
 	}
 	return "UNDEFINED"
 }

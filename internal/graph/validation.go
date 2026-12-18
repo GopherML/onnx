@@ -65,11 +65,27 @@ func validateEnvelope(model *onnxpb.ModelProto) (err error) {
 	return nil
 }
 
+const maxSubgraphDepth = 32
+
 func validateFeatures(ctx context.Context, wire *onnxpb.GraphProto, limits Limits, opset int64) (err error) {
-	if len(wire.Node) > limits.MaxNodes {
+	var (
+		nodes      int
+		attributes int
+	)
+
+	return validateGraphFeatures(ctx, wire, limits, opset, &nodes, &attributes, 0)
+}
+
+func validateGraphFeatures(ctx context.Context, wire *onnxpb.GraphProto, limits Limits, opset int64, nodes, attributes *int, depth int) (err error) {
+	if depth > maxSubgraphDepth {
+		return fmt.Errorf("graph %q: %w: subgraph nesting depth", wire.GetName(), ErrLimit)
+	}
+
+	if len(wire.Node) > limits.MaxNodes-*nodes {
 		return fmt.Errorf("graph %q: %w: node count", wire.GetName(), ErrLimit)
 	}
 
+	*nodes += len(wire.Node)
 	if len(wire.SparseInitializer) != 0 {
 		return fmt.Errorf("graph %q sparse_initializer: %w", wire.GetName(), ErrUnsupported)
 	}
@@ -91,7 +107,6 @@ func validateFeatures(ctx context.Context, wire *onnxpb.GraphProto, limits Limit
 			}
 		}
 	}
-	var attributes int
 	for index, node := range wire.Node {
 		if err = ctx.Err(); err != nil {
 			return nodeError(index, node, opset, err)
@@ -105,11 +120,11 @@ func validateFeatures(ctx context.Context, wire *onnxpb.GraphProto, limits Limit
 			return nodeError(index, node, opset, fmt.Errorf("%w: custom domain or function overload", ErrUnsupported))
 		}
 
-		if len(node.Attribute) > limits.MaxAttributes-attributes {
+		if len(node.Attribute) > limits.MaxAttributes-*attributes {
 			return nodeError(index, node, opset, fmt.Errorf("%w: aggregate attribute count", ErrLimit))
 		}
 
-		attributes += len(node.Attribute)
+		*attributes += len(node.Attribute)
 		seen := make(map[string]bool)
 		for slot, attribute := range node.Attribute {
 			if err = ctx.Err(); err != nil {
@@ -126,8 +141,14 @@ func validateFeatures(ctx context.Context, wire *onnxpb.GraphProto, limits Limit
 			}
 
 			seen[name] = true
-			if err = validateAttribute(attribute); err != nil {
+			if err = validateAttribute(node.GetOpType(), attribute); err != nil {
 				return nodeError(index, node, opset, fmt.Errorf("attribute %q: %w", name, err))
+			}
+
+			if attribute.GetType() == onnxpb.AttributeProto_GRAPH && attribute.G != nil {
+				if err = validateGraphFeatures(ctx, attribute.G, limits, opset, nodes, attributes, depth+1); err != nil {
+					return nodeError(index, node, opset, fmt.Errorf("attribute %q: %w", name, err))
+				}
 			}
 		}
 	}
@@ -137,28 +158,40 @@ func validateFeatures(ctx context.Context, wire *onnxpb.GraphProto, limits Limit
 // validateValueCount rejects the whole graph before any initializer conversion.
 // Defaulted inputs reuse their named source; empty optional slots are absent.
 func validateValueCount(ctx context.Context, wire *onnxpb.GraphProto, limit int, opset int64) (err error) {
+	var total int
+	return validateGraphValueCount(ctx, wire, limit, opset, &total)
+}
+
+func validateGraphValueCount(ctx context.Context, wire *onnxpb.GraphProto, limit int, opset int64, total *int) (err error) {
 	seen := make(map[string]bool)
 	for _, input := range wire.Input {
-		if err = countValue(ctx, seen, input.GetName(), limit); err != nil {
+		if err = countValue(ctx, seen, input.GetName(), limit, total); err != nil {
 			return err
 		}
 	}
 	for _, initializer := range wire.Initializer {
-		if err = countValue(ctx, seen, initializer.GetName(), limit); err != nil {
+		if err = countValue(ctx, seen, initializer.GetName(), limit, total); err != nil {
 			return err
 		}
 	}
 	for index, node := range wire.Node {
 		for _, name := range node.Output {
-			if err = countValue(ctx, seen, name, limit); err != nil {
+			if err = countValue(ctx, seen, name, limit, total); err != nil {
 				return nodeError(index, node, opset, err)
+			}
+		}
+		for _, attribute := range node.Attribute {
+			if attribute != nil && attribute.GetType() == onnxpb.AttributeProto_GRAPH && attribute.G != nil {
+				if err = validateGraphValueCount(ctx, attribute.G, limit, opset, total); err != nil {
+					return nodeError(index, node, opset, fmt.Errorf("attribute %q: %w", attribute.GetName(), err))
+				}
 			}
 		}
 	}
 	return nil
 }
 
-func countValue(ctx context.Context, seen map[string]bool, name string, limit int) (err error) {
+func countValue(ctx context.Context, seen map[string]bool, name string, limit int, total *int) (err error) {
 	if err = ctx.Err(); err != nil {
 		return fmt.Errorf("value %q: %w", name, err)
 	}
@@ -167,21 +200,36 @@ func countValue(ctx context.Context, seen map[string]bool, name string, limit in
 		return nil
 	}
 
-	if len(seen) >= limit {
+	if *total >= limit {
 		return fmt.Errorf("%w: value %q exceeds named value count", ErrLimit, name)
 	}
 
 	seen[name] = true
+	*total++
 	return nil
 }
 
-func validateAttribute(wire *onnxpb.AttributeProto) (err error) {
-	if wire.RefAttrName != nil || wire.G != nil || len(wire.Graphs) != 0 || wire.SparseTensor != nil || len(wire.SparseTensors) != 0 || wire.Tp != nil || len(wire.TypeProtos) != 0 {
+func validateAttribute(operator string, wire *onnxpb.AttributeProto) (err error) {
+	if wire.RefAttrName != nil || len(wire.Graphs) != 0 || wire.SparseTensor != nil || len(wire.SparseTensors) != 0 || wire.Tp != nil || len(wire.TypeProtos) != 0 {
 		return fmt.Errorf("%w: function reference, subgraph, sparse or type-valued attribute", ErrUnsupported)
 	}
 
+	if wire.G != nil || wire.GetType() == onnxpb.AttributeProto_GRAPH {
+		if operator != "If" || (wire.GetName() != "then_branch" && wire.GetName() != "else_branch") {
+			return fmt.Errorf("%w: function reference, subgraph, sparse or type-valued attribute", ErrUnsupported)
+		}
+
+		if wire.GetType() != onnxpb.AttributeProto_GRAPH {
+			return fmt.Errorf("%w: attribute type/payload mismatch", ErrInvalidModel)
+		}
+
+		if wire.G == nil {
+			return fmt.Errorf("%w: graph attribute payload required", ErrInvalidModel)
+		}
+	}
+
 	switch wire.GetType() {
-	case onnxpb.AttributeProto_FLOAT, onnxpb.AttributeProto_INT, onnxpb.AttributeProto_STRING, onnxpb.AttributeProto_FLOATS, onnxpb.AttributeProto_INTS, onnxpb.AttributeProto_STRINGS, onnxpb.AttributeProto_TENSORS:
+	case onnxpb.AttributeProto_FLOAT, onnxpb.AttributeProto_INT, onnxpb.AttributeProto_STRING, onnxpb.AttributeProto_FLOATS, onnxpb.AttributeProto_INTS, onnxpb.AttributeProto_STRINGS, onnxpb.AttributeProto_TENSORS, onnxpb.AttributeProto_GRAPH:
 	case onnxpb.AttributeProto_TENSOR:
 		if wire.T == nil {
 			return fmt.Errorf("%w: tensor attribute payload required", ErrInvalidModel)
@@ -203,6 +251,7 @@ func validateAttribute(wire *onnxpb.AttributeProto) (err error) {
 		{wire.I != nil, onnxpb.AttributeProto_INT},
 		{wire.S != nil, onnxpb.AttributeProto_STRING},
 		{wire.T != nil, onnxpb.AttributeProto_TENSOR},
+		{wire.G != nil, onnxpb.AttributeProto_GRAPH},
 		{len(wire.Floats) != 0, onnxpb.AttributeProto_FLOATS},
 		{len(wire.Ints) != 0, onnxpb.AttributeProto_INTS},
 		{len(wire.Strings) != 0, onnxpb.AttributeProto_STRINGS},
