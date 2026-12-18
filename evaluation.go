@@ -73,7 +73,9 @@ func (e *evaluation) run(inputs map[string]*Tensor, options RunOptions) (outputs
 		}
 	}
 	e.storage.trim()
-	return e.publish(requested)
+	outputs, err = e.publish(requested)
+	e.storage.recycleExt()
+	return outputs, err
 }
 
 func (e *evaluation) requested(names []string) (indices []int, err error) {
@@ -272,7 +274,7 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 	}
 
 	if step.Operator == "DynamicQuantizeLinear" || step.Operator == "MatMulInteger" || step.Operator == "ConvInteger" {
-		return e.evalDynamicQuant(step)
+		return e.evalDynamicQuant(position, step)
 	}
 
 	if step.Operator == "ConvTranspose" {
@@ -773,10 +775,10 @@ func (e *evaluation) evalResize(step operators.Step) (err error) {
 	return nil
 }
 
-func (e *evaluation) evalDynamicQuant(step operators.Step) (err error) {
+func (e *evaluation) evalDynamicQuant(position int, step operators.Step) (err error) {
 	inputs, extInputs := e.nodeSlotArguments(step.Inputs)
 	var call *dynamicQuantCall
-	if call, err = newDynamicQuantCall(step, inputs, extInputs, e.plan.limits); err != nil {
+	if call, err = newDynamicQuantCallWithPrepared(step, inputs, extInputs, e.plan.preparedQuantWeight(position), e.plan.limits); err != nil {
 		return err
 	}
 
