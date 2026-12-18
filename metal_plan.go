@@ -78,6 +78,11 @@ func newMetalPlanWithDevice(
 	p.fusedSDPATransposeRewrite = make(map[int][]int64)
 	p.fusedQDQSkip = make(map[int]fusedQDQInfo)
 	p.fusedQDQFinal = make(map[int]fusedQDQInfo)
+	p.dynQuantSteps = make(map[int]bool)
+	p.dynQuantMatMulWeights = make(map[int]dynamicQuantGPUWeight)
+	p.dynQuantConvWeights = make(map[int]dynamicQuantGPUWeight)
+	p.fusedGatherDQSkip = make(map[int]fusedGatherDQInfo)
+	p.fusedGatherDQFinal = make(map[int]fusedGatherDQInfo)
 	p.scalarFloat32Constants = make(map[int]float32)
 	p.stats = GPUStats{
 		Active:              true,
@@ -136,6 +141,11 @@ type metalPlan struct {
 	fusedSDPATransposeRewrite map[int][]int64
 	fusedQDQSkip              map[int]fusedQDQInfo
 	fusedQDQFinal             map[int]fusedQDQInfo
+	dynQuantSteps             map[int]bool
+	dynQuantMatMulWeights     map[int]dynamicQuantGPUWeight
+	dynQuantConvWeights       map[int]dynamicQuantGPUWeight
+	fusedGatherDQSkip         map[int]fusedGatherDQInfo
+	fusedGatherDQFinal        map[int]fusedGatherDQInfo
 	scalarFloat32Constants    map[int]float32
 	activationNeedsFloat32    []bool
 	allConsumersCPUOnly       []bool
@@ -220,6 +230,14 @@ func (p *metalPlan) uploadConstants(
 		return err
 	}
 
+	if err = p.detectDynamicQuantMetal(ctx, values, steps, allConstants, outputNames); err != nil {
+		return err
+	}
+
+	if err = p.detectFusedGatherDQ(ctx, values, steps, allConstants, lifetimes, outputNames); err != nil {
+		return err
+	}
+
 	for _, step := range steps {
 		if err = ctx.Err(); err != nil {
 			return err
@@ -244,6 +262,27 @@ func (p *metalPlan) uploadConstants(
 
 		if step.Operator == "DequantizeLinear" {
 			if _, fused := p.fusedQDQFinal[step.Index]; fused {
+				continue
+			}
+
+			if _, fused := p.fusedGatherDQFinal[step.Index]; fused {
+				continue
+			}
+		}
+
+		if step.Operator == "Gather" {
+			if _, fused := p.fusedGatherDQSkip[step.Index]; fused {
+				continue
+			}
+		}
+
+		if step.Operator == "DynamicQuantizeLinear" {
+			if p.dynQuantSteps[step.Index] {
+				if input := step.Inputs[0]; input >= 0 {
+					usedGeneral[input] = true
+					needsFloat32[input] = true
+				}
+
 				continue
 			}
 		}
@@ -374,7 +413,7 @@ func (p *metalPlan) uploadConstants(
 		p.activationNeedsFloat32 = p.computeActivationFloat32Needs(values, steps, constants)
 	}
 
-	p.allConsumersCPUOnly = computeAllConsumersCPUOnlyWithFusions(values, steps, outputNames, p.fusedQDQSkip)
+	p.allConsumersCPUOnly = computeAllConsumersCPUOnlyWithFusions(values, steps, outputNames, p.fusedQDQSkip, p.dynQuantSteps)
 	return nil
 }
 
@@ -965,6 +1004,30 @@ func (p *metalPlan) close() (err error) {
 		delete(p.fusedLNChFirst, index)
 	}
 
+	for index, weight := range p.dynQuantMatMulWeights {
+		if weight.weight != nil {
+			err = errors.Join(err, weight.weight.Close())
+		}
+
+		delete(p.dynQuantMatMulWeights, index)
+	}
+
+	for index, weight := range p.dynQuantConvWeights {
+		if weight.weight != nil {
+			err = errors.Join(err, weight.weight.Close())
+		}
+
+		delete(p.dynQuantConvWeights, index)
+	}
+
+	for index, info := range p.fusedGatherDQSkip {
+		if info.table != nil {
+			err = errors.Join(err, info.table.Close())
+		}
+
+		delete(p.fusedGatherDQSkip, index)
+	}
+
 	if p.ownedDevice && p.device != nil {
 		err = errors.Join(err, p.device.Close())
 	}
@@ -1067,6 +1130,16 @@ func (p *metalPlan) computeActivationFloat32Needs(
 				continue
 			}
 
+			if _, fused := p.fusedGatherDQFinal[step.Index]; fused {
+				continue
+			}
+
+			for _, idx := range step.Inputs {
+				if idx >= 0 {
+					needs[idx] = true
+				}
+			}
+		case "DynamicQuantizeLinear":
 			for _, idx := range step.Inputs {
 				if idx >= 0 {
 					needs[idx] = true
@@ -1174,7 +1247,7 @@ func computeAllConsumersCPUOnly(
 	steps []operators.Step,
 	outputNames map[string]int,
 ) (cpuOnly []bool) {
-	return computeAllConsumersCPUOnlyWithFusions(values, steps, outputNames, nil)
+	return computeAllConsumersCPUOnlyWithFusions(values, steps, outputNames, nil, nil)
 }
 
 func computeAllConsumersCPUOnlyWithFusions(
@@ -1182,6 +1255,7 @@ func computeAllConsumersCPUOnlyWithFusions(
 	steps []operators.Step,
 	outputNames map[string]int,
 	fusedQDQSkip map[int]fusedQDQInfo,
+	dynQuantSteps map[int]bool,
 ) (cpuOnly []bool) {
 	cpuOnly = make([]bool, len(values))
 	consumers := make([]int, len(values))
@@ -1204,7 +1278,7 @@ func computeAllConsumersCPUOnlyWithFusions(
 			}
 
 			consumers[inIdx]++
-			if !isGuaranteedCPUOnlyConsumerSlot(step, slot, values, fusedQDQSkip) {
+			if !isGuaranteedCPUOnlyConsumerSlot(step, slot, values, fusedQDQSkip, dynQuantSteps) {
 				nonCPU[inIdx] = true
 			}
 		}
@@ -1231,7 +1305,13 @@ func computeAllConsumersCPUOnlyWithFusions(
 	return cpuOnly
 }
 
-func isGuaranteedCPUOnlyConsumerSlot(step operators.Step, slot int, values []operators.Value, fusedQDQSkip map[int]fusedQDQInfo) (cpuOnly bool) {
+func isGuaranteedCPUOnlyConsumerSlot(
+	step operators.Step,
+	slot int,
+	values []operators.Value,
+	fusedQDQSkip map[int]fusedQDQInfo,
+	dynQuantSteps map[int]bool,
+) (cpuOnly bool) {
 	switch step.Operator {
 	case "Identity":
 		return false
@@ -1242,6 +1322,12 @@ func isGuaranteedCPUOnlyConsumerSlot(step operators.Step, slot int, values []ope
 			if _, fused := fusedQDQSkip[step.Index]; fused {
 				return values[step.Inputs[0]].Info.DataType != Float32
 			}
+		}
+
+		return true
+	case "DynamicQuantizeLinear":
+		if dynQuantSteps != nil && slot == 0 && dynQuantSteps[step.Index] {
+			return values[step.Inputs[0]].Info.DataType != Float32
 		}
 
 		return true

@@ -69,6 +69,24 @@ type fusedQDQInfo struct {
 	qMax        float32
 }
 
+type dynamicQuantGPUWeight struct {
+	weight *gpu.Tensor
+	shape  []int64
+}
+
+type fusedGatherDQInfo struct {
+	gatherStepIndex int
+	dqStepIndex     int
+	table           *gpu.Tensor
+	tableShape      []int64
+}
+
+type fusedGatherDQResult struct {
+	tensor *gpu.Tensor
+	root   *gpu.Tensor
+	shape  []int64
+}
+
 func (p *metalPlan) detectFusedQDQ(
 	ctx context.Context,
 	values []operators.Value,
@@ -1177,4 +1195,490 @@ func (m *metalEvaluation) releaseFusedSDPAHeld(held *fusedSDPAHeld) {
 	}
 
 	m.releaseBuffer(held.maskTmp)
+}
+
+type valueConsumerSlot struct {
+	step operators.Step
+	slot int
+}
+
+func (p *metalPlan) detectDynamicQuantMetal(
+	ctx context.Context,
+	values []operators.Value,
+	steps []operators.Step,
+	allConstants []*graph.Constant,
+	outputNames map[string]int,
+) (err error) {
+	consumersByVal := make([][]valueConsumerSlot, len(values))
+	capturedByIf := make([]bool, len(values))
+	for _, step := range steps {
+		if step.Operator == "Constant" {
+			continue
+		}
+
+		for slot, inIdx := range step.Inputs {
+			if inIdx >= 0 && inIdx < len(values) {
+				consumersByVal[inIdx] = append(consumersByVal[inIdx], valueConsumerSlot{step: step, slot: slot})
+			}
+		}
+
+		for _, capture := range step.ThenCaptures {
+			if capture.ParentIndex >= 0 && capture.ParentIndex < len(values) {
+				capturedByIf[capture.ParentIndex] = true
+			}
+		}
+
+		for _, capture := range step.ElseCaptures {
+			if capture.ParentIndex >= 0 && capture.ParentIndex < len(values) {
+				capturedByIf[capture.ParentIndex] = true
+			}
+		}
+	}
+
+	for _, dqlStep := range steps {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+
+		if dqlStep.Operator != "DynamicQuantizeLinear" || len(dqlStep.Inputs) != 1 || len(dqlStep.Outputs) != 3 {
+			continue
+		}
+
+		var (
+			xIdx     = dqlStep.Inputs[0]
+			yIdx     = dqlStep.Outputs[0]
+			scaleIdx = dqlStep.Outputs[1]
+			zpIdx    = dqlStep.Outputs[2]
+		)
+
+		if xIdx < 0 || yIdx < 0 || scaleIdx < 0 || zpIdx < 0 {
+			continue
+		}
+
+		xInfo := values[xIdx].Info
+		if xInfo.DataType != Invalid && xInfo.DataType != Float32 {
+			continue
+		}
+
+		if _, isOut := outputNames[values[yIdx].Name]; isOut || capturedByIf[yIdx] {
+			continue
+		}
+
+		if _, isOut := outputNames[values[zpIdx].Name]; isOut || capturedByIf[zpIdx] {
+			continue
+		}
+
+		yConsumers := consumersByVal[yIdx]
+		zpConsumers := consumersByVal[zpIdx]
+		if len(yConsumers) == 0 || len(zpConsumers) == 0 {
+			continue
+		}
+
+		eligibleSteps := make(map[int]operators.Step, len(yConsumers))
+		allEligible := true
+		for _, c := range yConsumers {
+			if c.slot != 0 || len(c.step.Inputs) < 3 || c.step.Inputs[2] != zpIdx || len(c.step.Outputs) != 1 || c.step.Outputs[0] < 0 {
+				allEligible = false
+				break
+			}
+
+			if !isDynamicQuantConsumerWeightEligible(c.step, allConstants) {
+				allEligible = false
+				break
+			}
+
+			eligibleSteps[c.step.Index] = c.step
+		}
+
+		if !allEligible {
+			continue
+		}
+
+		for _, c := range zpConsumers {
+			if c.slot != 2 {
+				allEligible = false
+				break
+			}
+
+			if _, ok := eligibleSteps[c.step.Index]; !ok {
+				allEligible = false
+				break
+			}
+		}
+
+		if !allEligible {
+			continue
+		}
+
+		uploaded := make([]int, 0, len(eligibleSteps))
+		for _, c := range yConsumers {
+			cStep := c.step
+			if cStep.Operator == "MatMulInteger" {
+				if _, exists := p.dynQuantMatMulWeights[cStep.Index]; exists {
+					continue
+				}
+
+				var w dynamicQuantGPUWeight
+				if w, err = p.uploadDynamicQuantMatMulWeight(values, cStep, allConstants); err != nil {
+					return err
+				}
+
+				p.dynQuantMatMulWeights[cStep.Index] = w
+				uploaded = append(uploaded, cStep.Index)
+			} else if cStep.Operator == "ConvInteger" {
+				if _, exists := p.dynQuantConvWeights[cStep.Index]; exists {
+					continue
+				}
+
+				var w dynamicQuantGPUWeight
+				if w, err = p.uploadDynamicQuantConvWeight(values, cStep, allConstants); err != nil {
+					return err
+				}
+
+				p.dynQuantConvWeights[cStep.Index] = w
+				uploaded = append(uploaded, cStep.Index)
+			}
+		}
+
+		if len(uploaded) > 0 {
+			p.dynQuantSteps[dqlStep.Index] = true
+		}
+	}
+
+	return nil
+}
+
+func isDynamicQuantConsumerWeightEligible(step operators.Step, allConstants []*graph.Constant) (ok bool) {
+	if len(step.Inputs) < 3 || step.Inputs[1] < 0 || step.Inputs[1] >= len(allConstants) {
+		return false
+	}
+
+	wConst := allConstants[step.Inputs[1]]
+	if wConst == nil {
+		return false
+	}
+
+	wType := wConst.DataType()
+	if wType != Uint8 && wType != Int8 {
+		return false
+	}
+
+	wShape := wConst.Shape()
+	if !validGPUShape(wShape) {
+		return false
+	}
+
+	var perAxisDim int64
+	switch step.Operator {
+	case "MatMulInteger":
+		if len(wShape) != 2 {
+			return false
+		}
+
+		perAxisDim = wShape[1]
+	case "ConvInteger":
+		if len(wShape) != 3 && len(wShape) != 4 {
+			return false
+		}
+
+		perAxisDim = wShape[0]
+	default:
+		return false
+	}
+
+	if len(step.Inputs) > 3 && step.Inputs[3] >= 0 {
+		if step.Inputs[3] >= len(allConstants) {
+			return false
+		}
+
+		zpConst := allConstants[step.Inputs[3]]
+		if zpConst == nil || zpConst.DataType() != wType {
+			return false
+		}
+
+		zpRank := zpConst.Rank()
+		if zpRank > 1 {
+			return false
+		}
+
+		zpLen := zpConst.Len()
+		if zpLen != 1 && zpLen != perAxisDim {
+			return false
+		}
+	}
+
+	return true
+}
+
+func readConstantInt16Values(c *graph.Constant) (vals []int16, err error) {
+	switch c.DataType() {
+	case Uint8:
+		var raw []uint8
+		if raw, err = c.Uint8Values(); err != nil {
+			return nil, err
+		}
+
+		vals = make([]int16, len(raw))
+		for i, v := range raw {
+			vals[i] = int16(v)
+		}
+
+		return vals, nil
+	case Int8:
+		var raw []int8
+		if raw, err = c.Int8Values(); err != nil {
+			return nil, err
+		}
+
+		vals = make([]int16, len(raw))
+		for i, v := range raw {
+			vals[i] = int16(v)
+		}
+
+		return vals, nil
+	default:
+		return nil, fmt.Errorf("%w: expected uint8 or int8 constant, got %v", ErrUnsupported, c.DataType())
+	}
+}
+
+func (p *metalPlan) uploadDynamicQuantMatMulWeight(
+	values []operators.Value,
+	step operators.Step,
+	allConstants []*graph.Constant,
+) (out dynamicQuantGPUWeight, err error) {
+	bIdx := step.Inputs[1]
+	bConst := allConstants[bIdx]
+	bShape := bConst.Shape()
+
+	var (
+		bVals   []int16
+		bZPVals []int16
+	)
+
+	if bVals, err = readConstantInt16Values(bConst); err != nil {
+		return out, fmt.Errorf("read MatMulInteger weight %q: %w", values[bIdx].Name, err)
+	}
+
+	if len(step.Inputs) > 3 && step.Inputs[3] >= 0 {
+		if bZPVals, err = readConstantInt16Values(allConstants[step.Inputs[3]]); err != nil {
+			return out, fmt.Errorf("read MatMulInteger weight zero_point %q: %w", values[step.Inputs[3]].Name, err)
+		}
+	}
+
+	kDim := int(bShape[0])
+	nDim := int(bShape[1])
+	shifted := make([]float32, len(bVals))
+	if len(bZPVals) == 0 {
+		for i, v := range bVals {
+			shifted[i] = float32(v)
+		}
+	} else if len(bZPVals) == 1 {
+		zp := bZPVals[0]
+		for i, v := range bVals {
+			shifted[i] = float32(v - zp)
+		}
+	} else {
+		for k := range kDim {
+			base := k * nDim
+			for n := range nDim {
+				shifted[base+n] = float32(bVals[base+n] - bZPVals[n])
+			}
+		}
+	}
+
+	var gpuWeight *gpu.Tensor
+	if gpuWeight, err = p.uploadTensor(bShape, gpu.Float16, shifted); err != nil {
+		return out, fmt.Errorf("upload Metal MatMulInteger weight %q: %w", values[bIdx].Name, err)
+	}
+
+	p.recordWeight(gpuWeight, uint64(len(shifted))*4)
+	return dynamicQuantGPUWeight{weight: gpuWeight, shape: bShape}, nil
+}
+
+func (p *metalPlan) uploadDynamicQuantConvWeight(
+	values []operators.Value,
+	step operators.Step,
+	allConstants []*graph.Constant,
+) (out dynamicQuantGPUWeight, err error) {
+	wIdx := step.Inputs[1]
+	wConst := allConstants[wIdx]
+	wShape := wConst.Shape()
+
+	var (
+		wVals   []int16
+		wZPVals []int16
+	)
+
+	if wVals, err = readConstantInt16Values(wConst); err != nil {
+		return out, fmt.Errorf("read ConvInteger weight %q: %w", values[wIdx].Name, err)
+	}
+
+	if len(step.Inputs) > 3 && step.Inputs[3] >= 0 {
+		if wZPVals, err = readConstantInt16Values(allConstants[step.Inputs[3]]); err != nil {
+			return out, fmt.Errorf("read ConvInteger weight zero_point %q: %w", values[step.Inputs[3]].Name, err)
+		}
+	}
+
+	outC := int(wShape[0])
+	perChannel := len(wVals) / outC
+	shifted := make([]float32, len(wVals))
+	if len(wZPVals) == 0 {
+		for i, v := range wVals {
+			shifted[i] = float32(v)
+		}
+	} else if len(wZPVals) == 1 {
+		zp := wZPVals[0]
+		for i, v := range wVals {
+			shifted[i] = float32(v - zp)
+		}
+	} else {
+		for m := range outC {
+			zp := wZPVals[m]
+			base := m * perChannel
+			for j := range perChannel {
+				shifted[base+j] = float32(wVals[base+j] - zp)
+			}
+		}
+	}
+
+	var gpuWeight *gpu.Tensor
+	if gpuWeight, err = p.uploadTensor(wShape, gpu.Float16, shifted); err != nil {
+		return out, fmt.Errorf("upload Metal ConvInteger weight %q: %w", values[wIdx].Name, err)
+	}
+
+	p.recordWeight(gpuWeight, uint64(len(shifted))*4)
+	return dynamicQuantGPUWeight{weight: gpuWeight, shape: wShape}, nil
+}
+
+func (p *metalPlan) detectFusedGatherDQ(
+	ctx context.Context,
+	values []operators.Value,
+	steps []operators.Step,
+	allConstants []*graph.Constant,
+	lifetimes *valueLifetimes,
+	outputNames map[string]int,
+) (err error) {
+	if lifetimes == nil {
+		return nil
+	}
+
+	consumersByVal := make([][]operators.Step, len(values))
+	for _, step := range steps {
+		seen := make(map[int]struct{}, len(step.Inputs))
+		for _, inIdx := range step.Inputs {
+			if inIdx >= 0 && inIdx < len(values) {
+				if _, dup := seen[inIdx]; !dup {
+					seen[inIdx] = struct{}{}
+					consumersByVal[inIdx] = append(consumersByVal[inIdx], step)
+				}
+			}
+		}
+	}
+
+	for _, gStep := range steps {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+
+		if gStep.Operator != "Gather" || len(gStep.Inputs) != 2 || len(gStep.Outputs) != 1 {
+			continue
+		}
+
+		var (
+			dataIdx    = gStep.Inputs[0]
+			indicesIdx = gStep.Inputs[1]
+			outIdx     = gStep.Outputs[0]
+		)
+
+		if dataIdx < 0 || indicesIdx < 0 || outIdx < 0 || dataIdx >= len(allConstants) {
+			continue
+		}
+
+		dataConst := allConstants[dataIdx]
+		if dataConst == nil {
+			continue
+		}
+
+		dataType := dataConst.DataType()
+		if dataType != Uint8 && dataType != Int8 {
+			continue
+		}
+
+		dataShape := dataConst.Shape()
+		if len(dataShape) == 0 || !validGPUShape(dataShape) {
+			continue
+		}
+
+		if outIdx >= len(lifetimes.consumers) || lifetimes.consumers[outIdx] != 1 || len(consumersByVal[outIdx]) != 1 ||
+			lifetimes.owners[outIdx] != outIdx || lifetimes.pinned[outIdx] {
+			continue
+		}
+
+		if _, isOut := outputNames[values[outIdx].Name]; isOut {
+			continue
+		}
+
+		dqStep := consumersByVal[outIdx][0]
+		if dqStep.Operator != "DequantizeLinear" || len(dqStep.Inputs) < 2 || len(dqStep.Inputs) > 3 || len(dqStep.Outputs) != 1 {
+			continue
+		}
+
+		if dqStep.Inputs[0] != outIdx || dqStep.Inputs[1] < 0 || dqStep.Outputs[0] < 0 {
+			continue
+		}
+
+		scaleConst := allConstants[dqStep.Inputs[1]]
+		if scaleConst == nil || scaleConst.DataType() != Float32 {
+			continue
+		}
+
+		scale, ok := scalarFloatConstant(scaleConst)
+		if !ok {
+			continue
+		}
+
+		var zp int16
+		if len(dqStep.Inputs) > 2 && dqStep.Inputs[2] >= 0 {
+			zpConst := allConstants[dqStep.Inputs[2]]
+			if zpConst == nil || zpConst.DataType() != dataType || zpConst.Rank() > 1 || zpConst.Len() != 1 {
+				continue
+			}
+
+			var zpVals []int16
+			if zpVals, err = readConstantInt16Values(zpConst); err != nil {
+				return fmt.Errorf("read DequantizeLinear zero_point %q: %w", values[dqStep.Inputs[2]].Name, err)
+			}
+
+			zp = zpVals[0]
+		}
+
+		var qVals []int16
+		if qVals, err = readConstantInt16Values(dataConst); err != nil {
+			return fmt.Errorf("read Gather quantized table %q: %w", values[dataIdx].Name, err)
+		}
+
+		dequant := make([]float32, len(qVals))
+		for i, q := range qVals {
+			dequant[i] = float32(q-zp) * scale
+		}
+
+		tableShape := slices.Clone(dataShape)
+		dtype := p.options.WeightPrecision.gpuDType()
+		var gpuTable *gpu.Tensor
+		if gpuTable, err = p.uploadTensor(tableShape, dtype, dequant); err != nil {
+			return fmt.Errorf("upload Metal dequantized Gather table %q: %w", values[dataIdx].Name, err)
+		}
+
+		p.recordWeight(gpuTable, uint64(len(dequant))*4)
+		info := fusedGatherDQInfo{
+			gatherStepIndex: gStep.Index,
+			dqStepIndex:     dqStep.Index,
+			table:           gpuTable,
+			tableShape:      tableShape,
+		}
+		p.fusedGatherDQSkip[gStep.Index] = info
+		p.fusedGatherDQFinal[dqStep.Index] = info
+	}
+
+	return nil
 }

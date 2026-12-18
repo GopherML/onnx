@@ -1227,6 +1227,16 @@ func (e *evaluation) publish(indices []int) (outputs []NamedTensor, err error) {
 			if source, err = e.metal.materialize(e, valueIndex); err != nil {
 				return nil, operationError("run", err, name)
 			}
+
+			if source == nil && e.storage.ext != nil && !e.storage.ext[valueIndex].isZero() {
+				var value *Tensor
+				if value, err = e.cloneExtOutput(e.storage.ext[valueIndex]); err != nil {
+					return nil, operationError("run", err, name)
+				}
+
+				outputs[index] = NamedTensor{Name: name, Tensor: value}
+				continue
+			}
 		} else {
 			source = e.storage.values[valueIndex]
 		}
