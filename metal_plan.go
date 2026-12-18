@@ -23,11 +23,7 @@ func newMetalPlan(
 		return nil, err
 	}
 
-	var (
-		p      metalPlan
-		device *gpu.Device
-	)
-
+	var device *gpu.Device
 	if device, err = gpu.OpenDefault(); err != nil {
 		if errors.Is(err, gpu.ErrUnavailable) {
 			return nil, fmt.Errorf("%w: open Metal device: %w", ErrUnavailable, err)
@@ -36,7 +32,33 @@ func newMetalPlan(
 		return nil, fmt.Errorf("open Metal device: %w", err)
 	}
 
+	shared := make(map[sharedWeightKey]*gpu.Tensor)
+	return newMetalPlanWithDevice(ctx, device, true, shared, values, steps, lifetimes, outputNames, options)
+}
+
+func newMetalPlanWithDevice(
+	ctx context.Context,
+	device *gpu.Device,
+	ownedDevice bool,
+	sharedWeights map[sharedWeightKey]*gpu.Tensor,
+	values []operators.Value,
+	steps []operators.Step,
+	lifetimes *valueLifetimes,
+	outputNames map[string]int,
+	options ExecutionOptions,
+) (out *metalPlan, err error) {
+	if err = ctx.Err(); err != nil {
+		if ownedDevice && device != nil {
+			_ = device.Close()
+		}
+
+		return nil, err
+	}
+
+	var p metalPlan
 	p.device = device
+	p.ownedDevice = ownedDevice
+	p.sharedWeights = sharedWeights
 	p.options = options
 	p.weights = make(map[int]*gpu.Tensor)
 	p.transposedWeights = make(map[int]*gpu.Tensor)
@@ -71,6 +93,12 @@ func newMetalPlan(
 	return &p, nil
 }
 
+type sharedWeightKey struct {
+	constant   *graph.Constant
+	dtype      gpu.DType
+	transposed bool
+}
+
 type foldedConv struct {
 	weights *gpu.Tensor
 	bias    *gpu.Tensor
@@ -87,6 +115,8 @@ type fusedTransposeInfo struct {
 // weights shared across sessions of one loaded Model.
 type metalPlan struct {
 	device                    *gpu.Device
+	ownedDevice               bool
+	sharedWeights             map[sharedWeightKey]*gpu.Tensor
 	options                   ExecutionOptions
 	weights                   map[int]*gpu.Tensor
 	transposedWeights         map[int]*gpu.Tensor
@@ -294,27 +324,45 @@ func (p *metalPlan) uploadConstants(
 				dtype = p.options.WeightPrecision.gpuDType()
 			}
 
-			var weight *gpu.Tensor
-			if weight, err = p.uploadTensor(uploadShape, dtype, hostValues); err != nil {
-				return fmt.Errorf("upload Metal weight %q: %w", values[index].Name, err)
-			}
+			key := sharedWeightKey{constant: constant, dtype: dtype, transposed: false}
+			if cached, ok := p.sharedWeights[key]; ok {
+				p.weights[index] = cached
+			} else {
+				var weight *gpu.Tensor
+				if weight, err = p.uploadTensor(uploadShape, dtype, hostValues); err != nil {
+					return fmt.Errorf("upload Metal weight %q: %w", values[index].Name, err)
+				}
 
-			p.weights[index] = weight
-			p.recordWeight(weight, uint64(len(hostValues))*4)
+				if p.sharedWeights != nil {
+					p.sharedWeights[key] = weight
+				}
+
+				p.weights[index] = weight
+				p.recordWeight(weight, uint64(len(hostValues))*4)
+			}
 		}
 
 		if usedTransposed[index] {
-			transposed := transposeFloat32Matrix(hostValues, shape[0], shape[1])
-			transposedShape := []int64{shape[1], shape[0]}
 			dtype := p.options.WeightPrecision.gpuDType()
+			key := sharedWeightKey{constant: constant, dtype: dtype, transposed: true}
+			if cached, ok := p.sharedWeights[key]; ok {
+				p.transposedWeights[index] = cached
+			} else {
+				transposed := transposeFloat32Matrix(hostValues, shape[0], shape[1])
+				transposedShape := []int64{shape[1], shape[0]}
 
-			var weightT *gpu.Tensor
-			if weightT, err = p.uploadTensor(transposedShape, dtype, transposed); err != nil {
-				return fmt.Errorf("upload pre-transposed Metal weight %q: %w", values[index].Name, err)
+				var weightT *gpu.Tensor
+				if weightT, err = p.uploadTensor(transposedShape, dtype, transposed); err != nil {
+					return fmt.Errorf("upload pre-transposed Metal weight %q: %w", values[index].Name, err)
+				}
+
+				if p.sharedWeights != nil {
+					p.sharedWeights[key] = weightT
+				}
+
+				p.transposedWeights[index] = weightT
+				p.recordWeight(weightT, uint64(len(transposed))*4)
 			}
-
-			p.transposedWeights[index] = weightT
-			p.recordWeight(weightT, uint64(len(transposed))*4)
 		}
 	}
 
@@ -863,20 +911,34 @@ func (p *metalPlan) close() (err error) {
 		return nil
 	}
 
-	for index, weight := range p.weights {
-		if weight != nil {
-			err = errors.Join(err, weight.Close())
+	if p.sharedWeights == nil {
+		for index, weight := range p.weights {
+			if weight != nil {
+				err = errors.Join(err, weight.Close())
+			}
+
+			delete(p.weights, index)
 		}
 
-		delete(p.weights, index)
-	}
+		for index, weight := range p.transposedWeights {
+			if weight != nil {
+				err = errors.Join(err, weight.Close())
+			}
 
-	for index, weight := range p.transposedWeights {
-		if weight != nil {
-			err = errors.Join(err, weight.Close())
+			delete(p.transposedWeights, index)
 		}
+	} else {
+		clear(p.weights)
+		clear(p.transposedWeights)
+		if p.ownedDevice {
+			for key, weight := range p.sharedWeights {
+				if weight != nil {
+					err = errors.Join(err, weight.Close())
+				}
 
-		delete(p.transposedWeights, index)
+				delete(p.sharedWeights, key)
+			}
+		}
 	}
 
 	for index, folded := range p.foldedConvs {
@@ -903,11 +965,11 @@ func (p *metalPlan) close() (err error) {
 		delete(p.fusedLNChFirst, index)
 	}
 
-	if p.device != nil {
+	if p.ownedDevice && p.device != nil {
 		err = errors.Join(err, p.device.Close())
-		p.device = nil
 	}
 
+	p.device = nil
 	return err
 }
 
@@ -1144,6 +1206,20 @@ func computeAllConsumersCPUOnlyWithFusions(
 			consumers[inIdx]++
 			if !isGuaranteedCPUOnlyConsumerSlot(step, slot, values, fusedQDQSkip) {
 				nonCPU[inIdx] = true
+			}
+		}
+
+		for _, capture := range step.ThenCaptures {
+			if capture.ParentIndex >= 0 && capture.ParentIndex < len(values) {
+				consumers[capture.ParentIndex]++
+				nonCPU[capture.ParentIndex] = true
+			}
+		}
+
+		for _, capture := range step.ElseCaptures {
+			if capture.ParentIndex >= 0 && capture.ParentIndex < len(values) {
+				consumers[capture.ParentIndex]++
+				nonCPU[capture.ParentIndex] = true
 			}
 		}
 	}

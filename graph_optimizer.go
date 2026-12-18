@@ -126,6 +126,16 @@ func (o *graphOptimizer) seed() (err error) {
 				o.origConsumers[index]++
 			}
 		}
+		for _, capture := range step.ThenCaptures {
+			if capture.ParentIndex >= 0 {
+				o.origConsumers[capture.ParentIndex]++
+			}
+		}
+		for _, capture := range step.ElseCaptures {
+			if capture.ParentIndex >= 0 {
+				o.origConsumers[capture.ParentIndex]++
+			}
+		}
 	}
 
 	return nil
@@ -227,6 +237,34 @@ func (o *graphOptimizer) rewriteInputs(pos int) (changed bool) {
 		resolved := o.resolveAlias(index)
 		if resolved != index {
 			inputs[slot] = resolved
+			changed = true
+		}
+	}
+
+	thenCaptures := o.plan.steps[pos].ThenCaptures
+	for slot := range thenCaptures {
+		index := thenCaptures[slot].ParentIndex
+		if index < 0 {
+			continue
+		}
+
+		resolved := o.resolveAlias(index)
+		if resolved != index {
+			thenCaptures[slot].ParentIndex = resolved
+			changed = true
+		}
+	}
+
+	elseCaptures := o.plan.steps[pos].ElseCaptures
+	for slot := range elseCaptures {
+		index := elseCaptures[slot].ParentIndex
+		if index < 0 {
+			continue
+		}
+
+		resolved := o.resolveAlias(index)
+		if resolved != index {
+			elseCaptures[slot].ParentIndex = resolved
 			changed = true
 		}
 	}
@@ -1441,6 +1479,30 @@ func (o *graphOptimizer) buildStepGraphIndex() (consumers, producerPos, singleCo
 			}
 		}
 
+		for _, capture := range step.ThenCaptures {
+			index := capture.ParentIndex
+			if index >= 0 {
+				consumers[index]++
+				if consumers[index] == 1 {
+					singleConsumerPos[index] = pos
+				} else {
+					singleConsumerPos[index] = -1
+				}
+			}
+		}
+
+		for _, capture := range step.ElseCaptures {
+			index := capture.ParentIndex
+			if index >= 0 {
+				consumers[index]++
+				if consumers[index] == 1 {
+					singleConsumerPos[index] = pos
+				} else {
+					singleConsumerPos[index] = -1
+				}
+			}
+		}
+
 		for _, outIdx := range step.Outputs {
 			if outIdx >= 0 {
 				producerPos[outIdx] = pos
@@ -2531,6 +2593,16 @@ func (o *graphOptimizer) pruneDeadSteps() (err error) {
 			for _, index := range step.Inputs {
 				if index >= 0 {
 					consumers[index]++
+				}
+			}
+			for _, capture := range step.ThenCaptures {
+				if capture.ParentIndex >= 0 {
+					consumers[capture.ParentIndex]++
+				}
+			}
+			for _, capture := range step.ElseCaptures {
+				if capture.ParentIndex >= 0 {
+					consumers[capture.ParentIndex]++
 				}
 			}
 		}
