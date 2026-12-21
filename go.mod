@@ -3,7 +3,7 @@ module github.com/GopherML/onnx
 go 1.27.3
 
 require (
-	github.com/GopherML/neuralnetwork v0.26.0
+	github.com/GopherML/neuralnetwork v0.27.0
 	google.golang.org/protobuf v1.36.12
 )
 
