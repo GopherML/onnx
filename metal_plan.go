@@ -810,7 +810,7 @@ func (p *metalPlan) classifyStepInputs(
 				needsFloat32[right] = true
 			}
 		}
-	case "Relu", "LeakyRelu", "Sigmoid", "Tanh", "Gelu", "Silu", "Sqrt", "Softmax", "Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze",
+	case "Relu", "LeakyRelu", "Sigmoid", "Tanh", "Gelu", "Silu", "Sqrt", "Abs", "Exp", "Erf", "Softmax", "Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze",
 		"MaxPool", "AveragePool", "GlobalAveragePool":
 		if input := step.Inputs[0]; input >= 0 {
 			usedGeneral[input] = true
@@ -913,7 +913,7 @@ func (p *metalPlan) classifyStepInputs(
 				needsFloat32[data] = true
 			}
 		}
-	case "Expand", "Split", "ReduceMean", "Pow", "Resize", "Slice":
+	case "Expand", "Split", "ReduceMean", "ReduceSum", "Pow", "Resize", "Slice":
 		if len(step.Inputs) > 0 && step.Inputs[0] >= 0 {
 			usedGeneral[step.Inputs[0]] = true
 			if !fp16Act {
@@ -1145,10 +1145,10 @@ func (p *metalPlan) computeActivationFloat32Needs(
 					needs[idx] = true
 				}
 			}
-		case "Relu", "LeakyRelu", "Sigmoid", "Tanh", "Gelu", "Silu", "Sqrt",
+		case "Relu", "LeakyRelu", "Sigmoid", "Tanh", "Gelu", "Silu", "Sqrt", "Abs", "Exp", "Erf",
 			"Softmax", "LayerNormalization", "MaxPool", "AveragePool", "GlobalAveragePool",
 			"Concat", "Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze", "Identity",
-			"Add", "Sub", "Mul", "Div", "Gather", "Expand", "Split", "ReduceMean", "Pow", "Resize", "Slice",
+			"Add", "Sub", "Mul", "Div", "Gather", "Expand", "Split", "ReduceMean", "ReduceSum", "Pow", "Resize", "Slice",
 			"MatMul":
 			continue
 		case "Gemm":
@@ -1331,7 +1331,7 @@ func isGuaranteedCPUOnlyConsumerSlot(
 		}
 
 		return true
-	case "Gather", "Slice", "Reshape", "Squeeze", "Unsqueeze", "Expand":
+	case "Gather", "Slice", "Reshape", "Squeeze", "Unsqueeze", "Expand", "ReduceSum":
 		if slot != 0 {
 			return true
 		}
@@ -1339,7 +1339,7 @@ func isGuaranteedCPUOnlyConsumerSlot(
 		return values[step.Inputs[0]].Info.DataType != Float32
 	case "Add", "Sub", "Mul", "Div",
 		"MatMul", "Gemm",
-		"Relu", "Sigmoid", "Tanh", "Gelu", "Silu", "Sqrt", "Clip", "LeakyRelu",
+		"Relu", "Sigmoid", "Tanh", "Gelu", "Silu", "Sqrt", "Abs", "Exp", "Erf", "Clip", "LeakyRelu",
 		"Softmax", "Transpose", "Flatten", "Conv", "ConvTranspose",
 		"BatchNormalization", "MaxPool", "AveragePool", "GlobalAveragePool",
 		"Concat", "Split", "ReduceMean", "Pow", "Resize":

@@ -172,7 +172,7 @@ func (m *metalEvaluation) tryStep(e *evaluation, step operators.Step) (handled b
 		return m.tryGemm(e, step)
 	case "Add", "Sub", "Mul", "Div":
 		return m.tryElementwise(e, step)
-	case "Relu", "Sigmoid", "Tanh", "Gelu", "Silu", "Sqrt":
+	case "Relu", "Sigmoid", "Tanh", "Gelu", "Silu", "Sqrt", "Abs", "Exp", "Erf":
 		return m.tryActivation(e, step)
 	case "Clip":
 		return m.tryClip(e, step)
@@ -208,6 +208,8 @@ func (m *metalEvaluation) tryStep(e *evaluation, step operators.Step) (handled b
 		return m.trySplit(e, step)
 	case "ReduceMean":
 		return m.tryReduceMean(e, step)
+	case "ReduceSum":
+		return m.tryReduceSum(e, step)
 	case "Pow":
 		return m.tryPow(e, step)
 	case "Resize":
@@ -267,7 +269,15 @@ func (m *metalEvaluation) tryActivation(e *evaluation, step operators.Step) (han
 	)
 
 	inType, inShape = m.valueMeta(e, inIdx)
-	if inType != Float32 || !validGPUShape(inShape) {
+	if inType != Float32 {
+		return false, nil
+	}
+
+	if len(inShape) == 0 {
+		if m.values[inIdx] == nil {
+			return false, nil
+		}
+	} else if !validGPUShape(inShape) {
 		return false, nil
 	}
 
@@ -276,6 +286,10 @@ func (m *metalEvaluation) tryActivation(e *evaluation, step operators.Step) (han
 	}
 
 	target := m.activationDType()
+	gpuOutShape := inShape
+	if len(gpuOutShape) == 0 {
+		gpuOutShape = []int64{1}
+	}
 
 	var (
 		input        *gpu.Tensor
@@ -293,11 +307,12 @@ func (m *metalEvaluation) tryActivation(e *evaluation, step operators.Step) (han
 	}
 
 	defer m.releaseBuffer(inputTmpRoot)
-	if dst, dstRoot, err = m.acquireBufferForDType(target, inShape); err != nil {
+	if dst, dstRoot, err = m.acquireBufferForDType(target, gpuOutShape); err != nil {
 		return true, fmt.Errorf("allocate Metal %s destination: %w", step.Operator, err)
 	}
 
 	if err = m.ensureScope(); err != nil {
+		m.releaseBuffer(dstRoot)
 		return true, err
 	}
 
@@ -318,9 +333,16 @@ func (m *metalEvaluation) tryActivation(e *evaluation, step operators.Step) (han
 		err = m.scope.SiLU(input, dst)
 	case "Sqrt":
 		err = m.scope.Sqrt(input, dst)
+	case "Abs":
+		err = m.scope.Abs(input, dst)
+	case "Exp":
+		err = m.scope.Exp(input, dst)
+	case "Erf":
+		err = m.scope.Erf(input, dst)
 	}
 
 	if err != nil {
+		m.releaseBuffer(dstRoot)
 		return true, fmt.Errorf("encode Metal %s: %w", step.Operator, err)
 	}
 
@@ -3599,6 +3621,180 @@ func resolveContiguousReduceMeanAxes(e *evaluation, step operators.Step, rank in
 	return firstAxis, lastAxis, count > 0 && lastAxis-firstAxis+1 == count
 }
 
+func (m *metalEvaluation) tryReduceSum(e *evaluation, step operators.Step) (handled bool, err error) {
+	if len(step.Inputs) == 0 || step.Inputs[0] < 0 || len(step.Outputs) == 0 || step.Outputs[0] < 0 {
+		return false, nil
+	}
+
+	var (
+		inIdx   = step.Inputs[0]
+		inType  DataType
+		inShape []int64
+	)
+
+	inType, inShape = m.valueMeta(e, inIdx)
+	if inType != Float32 {
+		return false, nil
+	}
+
+	if len(inShape) == 0 {
+		if m.values[inIdx] == nil {
+			return false, nil
+		}
+	} else if !validGPUShape(inShape) {
+		return false, nil
+	}
+
+	axes, ok := resolveReduceSumAxes(e, step)
+	if !ok {
+		return false, nil
+	}
+
+	var reduced []bool
+	if reduced, err = operators.ResolveReduceAxes(len(inShape), axes, step.NoopWithEmptyAxes); err != nil {
+		return false, nil
+	}
+
+	outShape := make([]int64, 0, len(inShape))
+	var axesToReduce []int
+	for axis, size := range inShape {
+		if reduced[axis] {
+			axesToReduce = append(axesToReduce, axis)
+			if step.KeepDims {
+				outShape = append(outShape, 1)
+			}
+		} else {
+			outShape = append(outShape, size)
+		}
+	}
+
+	if err = m.validateAndReserve(e, outShape); err != nil {
+		return true, err
+	}
+
+	var (
+		input        *gpu.Tensor
+		inputTmpRoot *gpu.Tensor
+	)
+
+	target := m.activationDType()
+	if input, err = m.ensureDeviceInput(e, inIdx); err != nil {
+		return true, err
+	}
+
+	if input, inputTmpRoot, err = m.ensureDType(input, target); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(inputTmpRoot)
+	if len(axesToReduce) == 0 {
+		bufShape := outShape
+		if len(bufShape) == 0 {
+			bufShape = []int64{1}
+		}
+
+		var (
+			dst     *gpu.Tensor
+			dstRoot *gpu.Tensor
+		)
+
+		if dst, dstRoot, err = m.acquireBufferForDType(target, bufShape); err != nil {
+			return true, fmt.Errorf("allocate Metal ReduceSum destination: %w", err)
+		}
+
+		if err = m.ensureScope(); err != nil {
+			m.releaseBuffer(dstRoot)
+			return true, err
+		}
+
+		if err = m.scope.Copy(input, dst); err != nil {
+			m.releaseBuffer(dstRoot)
+			return true, fmt.Errorf("encode Metal ReduceSum copy: %w", err)
+		}
+
+		return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
+	}
+
+	if err = m.ensureScope(); err != nil {
+		return true, err
+	}
+
+	var (
+		cur      = input
+		curRoot  *gpu.Tensor
+		curShape = slices.Clone(inShape)
+	)
+
+	// Reduce in descending axis order so removing squeezed dimensions never
+	// shifts the indices of remaining earlier axes.
+	for i := len(axesToReduce) - 1; i >= 0; i-- {
+		ax := axesToReduce[i]
+		nextShape := reducedStepShape(curShape, ax, step.KeepDims)
+
+		var (
+			next     *gpu.Tensor
+			nextRoot *gpu.Tensor
+		)
+
+		if next, nextRoot, err = m.acquireBufferForDType(target, nextShape); err != nil {
+			m.releaseBuffer(curRoot)
+			return true, fmt.Errorf("allocate Metal ReduceSum destination: %w", err)
+		}
+
+		if err = m.scope.ReduceSum(cur, next, ax); err != nil {
+			m.releaseBuffer(curRoot)
+			m.releaseBuffer(nextRoot)
+			return true, fmt.Errorf("encode Metal ReduceSum: %w", err)
+		}
+
+		m.releaseBuffer(curRoot)
+		cur = next
+		curRoot = nextRoot
+		curShape = nextShape
+	}
+
+	return true, m.publishGPUValue(e, step.Outputs[0], cur, curRoot, outShape)
+}
+
+func resolveReduceSumAxes(e *evaluation, step operators.Step) (axes []int64, ok bool) {
+	if operators.IsAxesInputReduce(step.Operator, step.SchemaVersion) {
+		if len(step.Inputs) <= 1 || step.Inputs[1] < 0 {
+			return nil, true
+		}
+
+		axesTensor := e.storage.values[step.Inputs[1]]
+		if axesTensor == nil || axesTensor.DataType() != Int64 || axesTensor.Rank() != 1 {
+			return nil, false
+		}
+
+		var err error
+		if axes, err = axesTensor.Int64Values(); err != nil {
+			return nil, false
+		}
+
+		return axes, true
+	}
+
+	return step.Axes, true
+}
+
+func reducedStepShape(shape []int64, axis int, keepDims bool) (out []int64) {
+	if keepDims || len(shape) == 1 {
+		out = slices.Clone(shape)
+		out[axis] = 1
+		return out
+	}
+
+	out = make([]int64, 0, len(shape)-1)
+	for i, dim := range shape {
+		if i != axis {
+			out = append(out, dim)
+		}
+	}
+
+	return out
+}
+
 func (m *metalEvaluation) tryPow(e *evaluation, step operators.Step) (handled bool, err error) {
 	if len(step.Inputs) < 2 || step.Inputs[0] < 0 || step.Inputs[1] < 0 || len(step.Outputs) == 0 || step.Outputs[0] < 0 {
 		return false, nil
@@ -3612,12 +3808,30 @@ func (m *metalEvaluation) tryPow(e *evaluation, step operators.Step) (handled bo
 	)
 
 	baseType, inShape = m.valueMeta(e, baseIdx)
-	if baseType != Float32 || len(inShape) == 0 || !validGPUShape(inShape) {
+	if baseType != Float32 {
+		return false, nil
+	}
+
+	if len(inShape) == 0 {
+		if m.values[baseIdx] == nil {
+			return false, nil
+		}
+	} else if !validGPUShape(inShape) {
 		return false, nil
 	}
 
 	exp, isScalar := m.plan.scalarFloat32Constants[expIdx]
-	if !isScalar || (exp != 2.0 && exp != 1.0) {
+	if !isScalar && len(inShape) > 0 {
+		if expT := e.storage.values[expIdx]; expT != nil && expT.DataType() == Float32 && expT.Rank() == 1 && expT.Len() == 1 {
+			var vals []float32
+			if vals, err = expT.Float32Values(); err == nil && len(vals) == 1 {
+				exp = vals[0]
+				isScalar = true
+			}
+		}
+	}
+
+	if !isScalar || (exp != 2.0 && exp != 1.0 && exp != 0.5) {
 		return false, nil
 	}
 
@@ -3633,6 +3847,11 @@ func (m *metalEvaluation) tryPow(e *evaluation, step operators.Step) (handled bo
 	)
 
 	target := m.activationDType()
+	gpuOutShape := inShape
+	if len(gpuOutShape) == 0 {
+		gpuOutShape = []int64{1}
+	}
+
 	if input, err = m.ensureDeviceInput(e, baseIdx); err != nil {
 		return true, err
 	}
@@ -3642,21 +3861,26 @@ func (m *metalEvaluation) tryPow(e *evaluation, step operators.Step) (handled bo
 	}
 
 	defer m.releaseBuffer(inputTmpRoot)
-	if dst, dstRoot, err = m.acquireBufferForDType(target, inShape); err != nil {
+	if dst, dstRoot, err = m.acquireBufferForDType(target, gpuOutShape); err != nil {
 		return true, fmt.Errorf("allocate Metal Pow destination: %w", err)
 	}
 
 	if err = m.ensureScope(); err != nil {
+		m.releaseBuffer(dstRoot)
 		return true, err
 	}
 
-	if exp == 2.0 {
+	switch exp {
+	case 2.0:
 		err = m.scope.Mul(input, input, dst)
-	} else {
+	case 0.5:
+		err = m.scope.Sqrt(input, dst)
+	default:
 		err = m.scope.Copy(input, dst)
 	}
 
 	if err != nil {
+		m.releaseBuffer(dstRoot)
 		return true, fmt.Errorf("encode Metal Pow: %w", err)
 	}
 
@@ -3887,6 +4111,15 @@ func (m *metalEvaluation) trySlice(e *evaluation, step operators.Step) (handled 
 		return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
 	}
 
+	if len(inShape) <= 6 && start >= math.MinInt32 && start <= math.MaxInt32 && stepVal >= math.MinInt32 && stepVal <= math.MaxInt32 {
+		if err = m.scope.SliceAxis(input, dst, ax, int(start), int(stepVal)); err != nil {
+			m.releaseBuffer(dstRoot)
+			return true, fmt.Errorf("encode Metal SliceAxis: %w", err)
+		}
+
+		return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
+	}
+
 	var (
 		axisLen = inShape[ax]
 		inner   = metalShapeElements(inShape[ax+1:])
@@ -4043,11 +4276,18 @@ func resolveSingleAxisSlicePlan(
 		return outShape, 0, 0, 1, true, true
 	}
 
-	if slicedCount != 1 || metalShapeElements(inShape[:slicedAxis]) != 1 {
+	if slicedCount != 1 {
 		return nil, 0, 0, 0, false, false
 	}
 
-	return outShape, slicedAxis, axisStart[slicedAxis], axisStep[slicedAxis], false, true
+	s := axisStart[slicedAxis]
+	st := axisStep[slicedAxis]
+	canSliceAxis := rank <= 6 && s >= math.MinInt32 && s <= math.MaxInt32 && st >= math.MinInt32 && st <= math.MaxInt32
+	if !canSliceAxis && metalShapeElements(inShape[:slicedAxis]) != 1 {
+		return nil, 0, 0, 0, false, false
+	}
+
+	return outShape, slicedAxis, s, st, false, true
 }
 
 func convTranspose2DGeometryFitsInt32(
