@@ -1067,3 +1067,323 @@ func TestMetalPlanAndEvaluationExtraPureGoPaths(t *testing.T) {
 		t.Fatal("expected Slice empty outShape false")
 	}
 }
+
+func TestMetalGauntlet5PureGoCoverage(t *testing.T) {
+	limits, err := (Limits{}).normalized()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	plan := &executionPlan{
+		limits: limits,
+		values: []operators.Value{
+			{Name: "x2x3x4", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "x0", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "x_scalar", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "i64_v", Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true}},
+			{Name: "axes_1d", Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true}},
+			{Name: "axes_2d", Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true}},
+			{Name: "axes_empty", Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true}},
+			{Name: "axes_dup", Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true}},
+			{Name: "axes_oob", Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true}},
+			{Name: "exp_half", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "exp_one", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "exp_two", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "exp_three", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "exp_vec2", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "s_starts", Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true}},
+			{Name: "s_ends", Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true}},
+			{Name: "s_axes", Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true}},
+			{Name: "s_steps", Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true}},
+			{Name: "s_multi_starts", Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true}},
+			{Name: "s_multi_ends", Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true}},
+			{Name: "out_ok", Info: graph.ValueInfo{DataType: Float32}},
+			{Name: "out_bad", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 99}}}},
+			{Name: "empty"},
+		},
+		lifetimes: &valueLifetimes{
+			owners:  make([]int, 23),
+			pinned:  make([]bool, 23),
+			members: make([][]int, 23),
+		},
+	}
+
+	for i := range 23 {
+		plan.lifetimes.owners[i] = i
+		plan.lifetimes.members[i] = []int{i}
+	}
+
+	eval, err := newEvaluation(context.Background(), plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eval.storage.values[0] = mustTensorF32(t, []int64{2, 3, 4}, make([]float32, 24))
+	eval.storage.values[1] = mustTensorF32(t, []int64{0, 2}, nil)
+	eval.storage.values[2] = mustTensorF32(t, nil, []float32{3})
+	eval.storage.values[3] = mustTensorI64(t, []int64{2}, []int64{0, 1})
+	eval.storage.values[4] = mustTensorI64(t, []int64{2}, []int64{0, -1})
+	eval.storage.values[5] = mustTensorI64(t, []int64{1, 1}, []int64{0})
+	eval.storage.values[6] = mustTensorI64(t, []int64{0}, nil)
+	eval.storage.values[7] = mustTensorI64(t, []int64{2}, []int64{1, 1})
+	eval.storage.values[8] = mustTensorI64(t, []int64{1}, []int64{9})
+	eval.storage.values[9] = mustTensorF32(t, []int64{1}, []float32{0.5})
+	eval.storage.values[10] = mustTensorF32(t, []int64{1}, []float32{1.0})
+	eval.storage.values[11] = mustTensorF32(t, []int64{1}, []float32{2.0})
+	eval.storage.values[12] = mustTensorF32(t, []int64{1}, []float32{3.0})
+	eval.storage.values[13] = mustTensorF32(t, []int64{2}, []float32{2.0, 2.0})
+	eval.storage.values[14] = mustTensorI64(t, []int64{1}, []int64{-3})
+	eval.storage.values[15] = mustTensorI64(t, []int64{1}, []int64{-1})
+	eval.storage.values[16] = mustTensorI64(t, []int64{1}, []int64{-2})
+	eval.storage.values[17] = mustTensorI64(t, []int64{1}, []int64{2})
+	eval.storage.values[18] = mustTensorI64(t, []int64{2}, []int64{0, 0})
+	eval.storage.values[19] = mustTensorI64(t, []int64{2}, []int64{1, 2})
+
+	mp := &metalPlan{
+		options:                ExecutionOptions{Device: DeviceMetal},
+		weights:                make(map[int]*gpu.Tensor),
+		transposedWeights:      make(map[int]*gpu.Tensor),
+		foldedConvs:            make(map[int]foldedConv),
+		foldedBNStep:           make(map[int]int),
+		fusedTransposeStep:     make(map[int]fusedTransposeInfo),
+		fusedMatMulStep:        make(map[int]int),
+		fusedConvActStep:       map[int]int{1: 0},
+		scalarFloat32Constants: map[int]float32{2: 0.5, 22: 3.0},
+	}
+
+	m := newMetalEvaluation(context.Background(), mp, newMetalCache(nil), len(plan.values))
+	m.fusedConvActRan = map[int]bool{0: true}
+
+	// 1. float32InputShape & nonEmptyGPUShape.
+	if _, ok := m.float32InputShape(eval, 3); ok {
+		t.Fatal("expected non-float32 float32InputShape false")
+	}
+
+	if _, ok := m.float32InputShape(eval, 1); ok {
+		t.Fatal("expected zero-dim float32InputShape false")
+	}
+
+	if _, ok := m.float32InputShape(eval, 2); ok {
+		t.Fatal("expected host-only scalar float32InputShape false")
+	}
+
+	if sh, ok := m.float32InputShape(eval, 0); !ok || !slices.Equal(sh, []int64{2, 3, 4}) {
+		t.Fatalf("float32InputShape(0) = (%v, %v)", sh, ok)
+	}
+
+	m.values[2] = &gpu.Tensor{}
+	if sh, ok := m.float32InputShape(eval, 2); !ok || len(sh) != 0 {
+		t.Fatalf("float32InputShape(gpu scalar) = (%v, %v)", sh, ok)
+	}
+
+	m.values[2] = nil
+	if !slices.Equal(nonEmptyGPUShape(nil), []int64{1}) || !slices.Equal(nonEmptyGPUShape([]int64{2, 3}), []int64{2, 3}) {
+		t.Fatal("nonEmptyGPUShape mismatch")
+	}
+
+	// 2. resolveReduceSumAxes, reducedStepShape, planReduceSum.
+	if axes, ok := resolveReduceSumAxes(eval, operators.Step{Operator: "ReduceSum", SchemaVersion: 11, Axes: []int64{0, -1}}); !ok || !slices.Equal(axes, []int64{0, -1}) {
+		t.Fatalf("resolveReduceSumAxes(v11) = (%v, %v)", axes, ok)
+	}
+
+	if axes, ok := resolveReduceSumAxes(eval, operators.Step{Operator: "ReduceSum", SchemaVersion: 13, Inputs: []int{0}}); !ok || axes != nil {
+		t.Fatalf("resolveReduceSumAxes(v13 no axes input) = (%v, %v)", axes, ok)
+	}
+
+	if axes, ok := resolveReduceSumAxes(eval, operators.Step{Operator: "ReduceSum", SchemaVersion: 13, Inputs: []int{0, 4}}); !ok || !slices.Equal(axes, []int64{0, -1}) {
+		t.Fatalf("resolveReduceSumAxes(v13 tensor) = (%v, %v)", axes, ok)
+	}
+
+	for _, badAxesIdx := range []int{22, 0, 5} {
+		if _, ok := resolveReduceSumAxes(eval, operators.Step{Operator: "ReduceSum", SchemaVersion: 13, Inputs: []int{0, badAxesIdx}}); ok {
+			t.Fatalf("expected resolveReduceSumAxes(idx=%d) false", badAxesIdx)
+		}
+	}
+
+	if !slices.Equal(reducedStepShape([]int64{2, 3, 4}, 1, true), []int64{2, 1, 4}) ||
+		!slices.Equal(reducedStepShape([]int64{4}, 0, false), []int64{1}) ||
+		!slices.Equal(reducedStepShape([]int64{2, 3, 4}, 1, false), []int64{2, 4}) {
+		t.Fatal("reducedStepShape mismatch")
+	}
+
+	// Multi-axis descending order with KeepDims=false.
+	outSh, rSteps, ok := planReduceSum(eval, operators.Step{Operator: "ReduceSum", SchemaVersion: 13, Inputs: []int{0, 4}, KeepDims: false}, []int64{2, 3, 4})
+	if !ok || !slices.Equal(outSh, []int64{3}) || len(rSteps) != 2 ||
+		rSteps[0].axis != 2 || !slices.Equal(rSteps[0].nextShape, []int64{2, 3}) ||
+		rSteps[1].axis != 0 || !slices.Equal(rSteps[1].nextShape, []int64{3}) {
+		t.Fatalf("planReduceSum multi-axis = (%v, %+v, %v)", outSh, rSteps, ok)
+	}
+
+	// KeepDims=true and opset < 13.
+	outSh, rSteps, ok = planReduceSum(eval, operators.Step{Operator: "ReduceSum", SchemaVersion: 11, Axes: []int64{-1}, KeepDims: true}, []int64{2, 3, 4})
+	if !ok || !slices.Equal(outSh, []int64{2, 3, 1}) || len(rSteps) != 1 ||
+		rSteps[0].axis != 2 || !slices.Equal(rSteps[0].nextShape, []int64{2, 3, 1}) {
+		t.Fatalf("planReduceSum keepdims = (%v, %+v, %v)", outSh, rSteps, ok)
+	}
+
+	// Empty axes with noop_with_empty_axes=true vs false.
+	outSh, rSteps, ok = planReduceSum(eval, operators.Step{Operator: "ReduceSum", SchemaVersion: 13, Inputs: []int{0, 6}, NoopWithEmptyAxes: true}, []int64{2, 3, 4})
+	if !ok || !slices.Equal(outSh, []int64{2, 3, 4}) || len(rSteps) != 1 || rSteps[0].axis != -1 || !slices.Equal(rSteps[0].nextShape, []int64{2, 3, 4}) {
+		t.Fatalf("planReduceSum noop empty = (%v, %+v, %v)", outSh, rSteps, ok)
+	}
+
+	outSh, rSteps, ok = planReduceSum(eval, operators.Step{Operator: "ReduceSum", SchemaVersion: 13, Inputs: []int{0, 6}, NoopWithEmptyAxes: false, KeepDims: false}, []int64{2, 3})
+	if !ok || len(outSh) != 0 || len(rSteps) != 2 ||
+		rSteps[0].axis != 1 || !slices.Equal(rSteps[0].nextShape, []int64{2}) ||
+		rSteps[1].axis != 0 || !slices.Equal(rSteps[1].nextShape, []int64{1}) {
+		t.Fatalf("planReduceSum empty reduce-all = (%v, %+v, %v)", outSh, rSteps, ok)
+	}
+
+	// Rank-0 scalar with empty axes -> noop; with non-empty axes -> false.
+	if outSh, rSteps, ok = planReduceSum(eval, operators.Step{Operator: "ReduceSum", SchemaVersion: 13, Inputs: []int{2, 6}}, nil); !ok || len(outSh) != 0 || len(rSteps) != 1 || rSteps[0].axis != -1 || !slices.Equal(rSteps[0].nextShape, []int64{1}) {
+		t.Fatalf("planReduceSum scalar empty = (%v, %+v, %v)", outSh, rSteps, ok)
+	}
+
+	if _, _, ok = planReduceSum(eval, operators.Step{Operator: "ReduceSum", SchemaVersion: 13, Inputs: []int{2, 4}}, nil); ok {
+		t.Fatal("expected planReduceSum scalar non-empty axes false")
+	}
+
+	// Duplicate, out-of-range, and invalid axes tensor.
+	for _, tc := range []struct {
+		step operators.Step
+	}{
+		{operators.Step{Operator: "ReduceSum", SchemaVersion: 13, Inputs: []int{0, 7}}},
+		{operators.Step{Operator: "ReduceSum", SchemaVersion: 13, Inputs: []int{0, 8}}},
+		{operators.Step{Operator: "ReduceSum", SchemaVersion: 13, Inputs: []int{0, 5}}},
+	} {
+		if _, _, ok = planReduceSum(eval, tc.step, []int64{2, 3, 4}); ok {
+			t.Fatalf("expected planReduceSum(%+v) false", tc.step)
+		}
+	}
+
+	// 3. resolveSupportedPowExponent.
+	for _, tc := range []struct {
+		expIdx int
+		rank   int
+		want   float32
+		wantOK bool
+	}{
+		{2, 0, 0.5, true},
+		{9, 2, 0.5, true},
+		{10, 2, 1.0, true},
+		{11, 2, 2.0, true},
+		{9, 0, 0, false},
+		{12, 2, 0, false},
+		{13, 2, 0, false},
+		{20, 2, 0, false},
+		{22, 2, 0, false},
+	} {
+		got, gotOK := m.resolveSupportedPowExponent(eval, tc.expIdx, tc.rank)
+		if gotOK != tc.wantOK || (gotOK && got != tc.want) {
+			t.Fatalf("resolveSupportedPowExponent(%d, %d) = (%v, %v), want (%v, %v)", tc.expIdx, tc.rank, got, gotOK, tc.want, tc.wantOK)
+		}
+	}
+
+	// 4. canUseMetalSliceAxis & resolveSingleAxisSlicePlan.
+	if !canUseMetalSliceAxis(6, 0, 1) || canUseMetalSliceAxis(7, 0, 1) ||
+		canUseMetalSliceAxis(3, math.MaxInt32+1, 1) || canUseMetalSliceAxis(3, 0, math.MinInt32-1) {
+		t.Fatal("canUseMetalSliceAxis mismatch")
+	}
+
+	// outer > 1, step != 1, negative starts/ends/axes.
+	if sOut, ax, st, sp, isID, sOK := resolveSingleAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{0, 14, 15, 16, 17}}, []int64{2, 3, 4}); !sOK || isID || ax != 1 || st != 0 || sp != 2 || !slices.Equal(sOut, []int64{2, 1, 4}) {
+		t.Fatalf("resolveSingleAxisSlicePlan(outer>1, step=2) = (%v, %d, %d, %d, %v, %v)", sOut, ax, st, sp, isID, sOK)
+	}
+
+	// Rank > 6 with outer > 1 rejected; rank > 6 with outer == 1 accepted.
+	eval.storage.values[14] = mustTensorI64(t, []int64{1}, []int64{0})
+	eval.storage.values[15] = mustTensorI64(t, []int64{1}, []int64{1})
+	eval.storage.values[16] = mustTensorI64(t, []int64{1}, []int64{1})
+	if _, _, _, _, _, sOK := resolveSingleAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{0, 14, 15, 16}}, []int64{2, 2, 2, 2, 2, 2, 2}); sOK {
+		t.Fatal("expected rank>6 outer>1 Slice false")
+	}
+
+	if sOut, ax, _, _, _, sOK := resolveSingleAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{0, 14, 15, 16}}, []int64{1, 2, 2, 2, 2, 2, 2}); !sOK || ax != 1 || !slices.Equal(sOut, []int64{1, 1, 2, 2, 2, 2, 2}) {
+		t.Fatalf("expected rank>6 outer==1 Slice true, got (%v, %d, %v)", sOut, ax, sOK)
+	}
+
+	// Multi-axis slice rejected.
+	if _, _, _, _, _, sOK := resolveSingleAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{0, 18, 19}}, []int64{2, 3, 4}); sOK {
+		t.Fatal("expected multi-axis Slice false")
+	}
+
+	// Zero-length slice rejected.
+	eval.storage.values[15] = mustTensorI64(t, []int64{1}, []int64{0})
+	if _, _, _, _, _, sOK := resolveSingleAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{0, 14, 15, 16}}, []int64{2, 3, 4}); sOK {
+		t.Fatal("expected zero-length Slice false")
+	}
+
+	// 5. tryStep pre-device fallbacks, ErrLimit, and nil-device errors for Abs/Exp/Erf, ReduceSum, Pow, Slice.
+	eval.storage.values[15] = mustTensorI64(t, []int64{1}, []int64{2})
+	fallbackSteps := []operators.Step{
+		{Operator: "Abs", Inputs: []int{2}, Outputs: []int{20}},
+		{Operator: "Exp", Inputs: []int{3}, Outputs: []int{20}},
+		{Operator: "Erf", Inputs: []int{1}, Outputs: []int{20}},
+		{Operator: "ReduceSum", Inputs: []int{}, Outputs: []int{20}},
+		{Operator: "ReduceSum", SchemaVersion: 13, Inputs: []int{3, 4}, Outputs: []int{20}},
+		{Operator: "ReduceSum", SchemaVersion: 13, Inputs: []int{0, 8}, Outputs: []int{20}},
+		{Operator: "Pow", Inputs: []int{0}, Outputs: []int{20}},
+		{Operator: "Pow", Inputs: []int{3, 9}, Outputs: []int{20}},
+		{Operator: "Pow", Inputs: []int{0, 12}, Outputs: []int{20}},
+		{Operator: "Pow", Inputs: []int{0, 13}, Outputs: []int{20}},
+		{Operator: "Slice", Inputs: []int{0, 14}, Outputs: []int{20}},
+		{Operator: "Slice", Inputs: []int{0, 18, 19}, Outputs: []int{20}},
+	}
+
+	for _, step := range fallbackSteps {
+		handled, stepErr := m.tryStep(eval, step)
+		if handled || stepErr != nil {
+			t.Fatalf("tryStep(%s) fallback = (%v, %v), want (false, nil)", step.Operator, handled, stepErr)
+		}
+	}
+
+	// Fused Conv+Act shape error branch.
+	m.values[0] = &gpu.Tensor{}
+	m.shapes[0] = []int64{2, 3, 4}
+	if handled, fErr := m.tryStep(eval, operators.Step{Index: 1, Operator: "Abs", Inputs: []int{0}, Outputs: []int{21}}); !handled || !errors.Is(fErr, ErrInvalidModel) {
+		t.Fatalf("tryActivation fused shape err = (%v, %v)", handled, fErr)
+	}
+
+	m.values[0] = nil
+	m.shapes[0] = nil
+
+	// Reserve ErrLimit paths.
+	eval.budget.limits.MaxTensorBytes = 2
+	limitSteps := []operators.Step{
+		{Operator: "Abs", Inputs: []int{0}, Outputs: []int{20}},
+		{Operator: "Exp", Inputs: []int{0}, Outputs: []int{20}},
+		{Operator: "Erf", Inputs: []int{0}, Outputs: []int{20}},
+		{Operator: "ReduceSum", SchemaVersion: 13, Inputs: []int{0, 4}, Outputs: []int{20}},
+		{Operator: "ReduceSum", SchemaVersion: 13, Inputs: []int{0, 6}, NoopWithEmptyAxes: true, Outputs: []int{20}},
+		{Operator: "Pow", Inputs: []int{0, 9}, Outputs: []int{20}},
+		{Operator: "Pow", Inputs: []int{0, 10}, Outputs: []int{20}},
+		{Operator: "Pow", Inputs: []int{0, 11}, Outputs: []int{20}},
+		{Operator: "Slice", Inputs: []int{0, 14, 15, 16, 17}, Outputs: []int{20}},
+	}
+
+	for _, step := range limitSteps {
+		handled, lErr := m.tryStep(eval, step)
+		if !handled || !errors.Is(lErr, ErrLimit) {
+			t.Fatalf("tryStep(%s) reserve = (%v, %v), want (true, ErrLimit)", step.Operator, handled, lErr)
+		}
+	}
+
+	// Nil-device error paths after pure-Go validation passes.
+	eval.budget.limits.MaxTensorBytes = 1 << 20
+	for _, step := range limitSteps {
+		handled, dErr := m.tryStep(eval, step)
+		if !handled || dErr == nil {
+			t.Fatalf("tryStep(%s) nil device = (%v, %v), want (true, error)", step.Operator, handled, dErr)
+		}
+	}
+
+	// Resident dummy GPU tensor exercises ensureDeviceInput fast path into ensureDType error.
+	m.values[0] = &gpu.Tensor{}
+	m.shapes[0] = []int64{2, 3, 4}
+	for _, step := range limitSteps {
+		handled, dErr := m.tryStep(eval, step)
+		if !handled || dErr == nil {
+			t.Fatalf("tryStep(%s) resident nil device = (%v, %v), want (true, error)", step.Operator, handled, dErr)
+		}
+	}
+}
