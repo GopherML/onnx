@@ -29,15 +29,16 @@ func newEvaluation(ctx context.Context, plan *executionPlan) (out *evaluation, e
 // evaluation owns call-local values and symbols. Static alias/consumer groups
 // allow conservative reuse without changing returned-output ownership.
 type evaluation struct {
-	ctx                context.Context
-	plan               *executionPlan
-	budget             *runBudget
-	storage            runStorage
-	shapeCache         *shapeVectorCache
-	metal              *metalEvaluation
-	deferredTransposes map[int]*tensor.Tensor
-	symbols            map[string]int64
-	arguments          [3]*tensor.Tensor
+	ctx                 context.Context
+	plan                *executionPlan
+	budget              *runBudget
+	storage             runStorage
+	shapeCache          *shapeVectorCache
+	metal               *metalEvaluation
+	deferredTransposes  map[int]*tensor.Tensor
+	bypassQuantEpilogue bool
+	symbols             map[string]int64
+	arguments           [3]*tensor.Tensor
 }
 
 func (e *evaluation) run(inputs map[string]*Tensor, options RunOptions) (outputs []NamedTensor, err error) {
@@ -211,6 +212,18 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 			e.metal.stats.HostFallbackOps++
 		}
 	} else {
+		if !e.bypassQuantEpilogue {
+			if e.plan.cpuQuantEpilogueSkip != nil && e.plan.cpuQuantEpilogueSkip[position] {
+				return nil
+			}
+
+			if e.plan.cpuQuantEpilogueRun != nil {
+				if info, ok := e.plan.cpuQuantEpilogueRun[position]; ok {
+					return e.evalCPUQuantEpilogue(info)
+				}
+			}
+		}
+
 		if step.Operator == "Transpose" && e.plan.cpuFusedTranspose != nil {
 			if fused, ok := e.plan.cpuFusedTranspose[position]; ok {
 				var handled bool
@@ -836,6 +849,105 @@ func (e *evaluation) evalDynamicQuant(position int, step operators.Step) (err er
 	}
 
 	return nil
+}
+
+func (e *evaluation) evalCPUQuantEpilogue(info *cpuQuantEpilogueInfo) (err error) {
+	quantStep := e.plan.steps[info.quantPos]
+	scaleTensor := e.storage.values[info.scaleIdx]
+	var biasTensor *tensor.Tensor
+	if info.biasIdx >= 0 {
+		biasTensor = e.storage.values[info.biasIdx]
+	}
+
+	inputs, extInputs := e.nodeSlotArguments(quantStep.Inputs)
+	var call *dynamicQuantCall
+	if call, err = newDynamicQuantCallWithPrepared(quantStep, inputs, extInputs, e.plan.preparedQuantWeight(info.quantPos), e.plan.limits); err != nil {
+		return err
+	}
+
+	var (
+		epilogue *quantEpilogue
+		ok       bool
+	)
+
+	if epilogue, ok, err = newQuantEpilogue(quantStep.Operator, call.outShapes[0], call.rightVector, scaleTensor, biasTensor, info.hasRelu); err != nil {
+		return err
+	}
+
+	if !ok {
+		return e.evalCPUQuantEpilogueFallback(info)
+	}
+
+	if err = e.storage.reserve(0, call.workspace); err != nil {
+		return err
+	}
+
+	defer e.budget.releaseWorkspace()
+	if err = e.storage.reserve(call.bytes[0], 0); err != nil {
+		return err
+	}
+
+	var outTensor *tensor.Tensor
+	if outTensor, err = call.runFused(e.ctx, epilogue); err != nil {
+		return err
+	}
+
+	if err = e.checkValue(e.plan.values[info.finalOut], outTensor, ErrInvalidModel); err != nil {
+		return operationError("run", err, e.plan.values[info.finalOut].Name)
+	}
+
+	e.storage.values[info.finalOut] = outTensor
+	return nil
+}
+
+func (e *evaluation) evalCPUQuantEpilogueFallback(info *cpuQuantEpilogueInfo) (err error) {
+	e.bypassQuantEpilogue = true
+	defer func() {
+		e.bypassQuantEpilogue = false
+	}()
+
+	positions := []int{info.quantPos, info.castPos, info.mulPos}
+	if info.addPos >= 0 {
+		positions = append(positions, info.addPos)
+	}
+
+	if info.reluPos >= 0 {
+		positions = append(positions, info.reluPos)
+	}
+
+	for i, pos := range positions {
+		if err = e.execute(pos, e.plan.steps[pos]); err != nil {
+			for j := 0; j < i; j++ {
+				e.releaseSlot(e.plan.steps[positions[j]].Outputs[0])
+			}
+
+			return err
+		}
+
+		if i > 0 {
+			e.releaseSlot(e.plan.steps[positions[i-1]].Outputs[0])
+		}
+	}
+
+	return nil
+}
+
+func (e *evaluation) releaseSlot(index int) {
+	if index < 0 || index >= len(e.storage.values) {
+		return
+	}
+
+	if val := e.storage.values[index]; val != nil {
+		e.budget.release(val.ByteSize())
+		e.storage.values[index] = nil
+	}
+
+	if e.storage.ext != nil && !e.storage.ext[index].isZero() {
+		ext := e.storage.ext[index]
+		e.budget.release(ext.byteSize())
+		ext.recycle()
+		e.storage.ext[index] = extValue{}
+	}
 }
 
 func (e *evaluation) evalQDQ(step operators.Step) (err error) {

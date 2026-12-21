@@ -415,6 +415,21 @@ func (c *dynamicQuantCall) run(ctx context.Context) (outputs []*tensor.Tensor, e
 	}
 }
 
+func (c *dynamicQuantCall) runFused(ctx context.Context, epilogue *quantEpilogue) (out *tensor.Tensor, err error) {
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	switch c.step.Operator {
+	case "MatMulInteger":
+		return c.runMatMulIntegerFused(ctx, epilogue)
+	case "ConvInteger":
+		return c.runConvIntegerFused(ctx, epilogue)
+	default:
+		return nil, fmt.Errorf("%w: fused dynamic quant operator %q unsupported", ErrUnsupported, c.step.Operator)
+	}
+}
+
 func (c *dynamicQuantCall) runDynamicQuantize(ctx context.Context) (outputs []*tensor.Tensor, extOutputs []extValue, err error) {
 	if c.elements == 0 {
 		var (
@@ -721,6 +736,345 @@ func (c *dynamicQuantCall) runMatMulInteger(ctx context.Context) (outputs []*ten
 
 	outExt := extValue{int32s: newOwnedPooledScalarTensor(Int32, c.outShapes[0], outVals)}
 	return nil, []extValue{outExt}, ctx.Err()
+}
+
+func (c *dynamicQuantCall) runMatMulIntegerFused(ctx context.Context, epilogue *quantEpilogue) (out *tensor.Tensor, err error) {
+	if c.elements == 0 {
+		if out, err = tensor.FromFloat32(c.outShapes[0], nil); err != nil {
+			return nil, fmt.Errorf("allocate fused MatMulInteger destination: %w", err)
+		}
+
+		return out, ctx.Err()
+	}
+
+	outVals := acquireFloat32ScratchSlice(int(c.elements))
+	defer releaseFloat32ScratchSlice(outVals)
+
+	batchCount := int64(1)
+	for _, dim := range c.outBatch {
+		batchCount *= dim
+	}
+
+	m := int(c.mDim)
+	k := int(c.kDim)
+	n := int(c.nDim)
+	if c.kDim == 0 {
+		epilogue.applyZeros(outVals, int(batchCount)*m, n)
+		if out, err = tensor.FromFloat32(c.outShapes[0], outVals); err != nil {
+			return nil, fmt.Errorf("construct fused MatMulInteger output: %w", err)
+		}
+
+		return out, ctx.Err()
+	}
+
+	var (
+		aU8 []uint8
+		aI8 []int8
+		bU8 []uint8
+		bI8 []int8
+	)
+
+	if c.aType == Uint8 {
+		aU8 = extAt(c.extInputs, 0).uint8s.values
+	} else {
+		aI8 = extAt(c.extInputs, 0).int8s.values
+	}
+
+	if c.bType == Uint8 {
+		bU8 = extAt(c.extInputs, 1).uint8s.values
+	} else {
+		bI8 = extAt(c.extInputs, 1).int8s.values
+	}
+
+	aStrides := broadcastBatchStrides(c.aBatch, c.outBatch)
+	bStrides := broadcastBatchStrides(c.bBatch, c.outBatch)
+	aMatElems := m * k
+	bMatElems := k * n
+	outMatElems := m * n
+
+	if c.prepared != nil {
+		aZP := readZeroPointsInt16(c.hasAZP, c.aType, extAt(c.extInputs, 2))
+		if err = runPreparedMatMulIntegerEpilogue(
+			ctx, aU8, aI8, aZP, c.prepared,
+			int(batchCount), c.outBatch, aStrides, bStrides,
+			m, k, n, outVals, epilogue,
+		); err != nil {
+			return nil, err
+		}
+
+		if out, err = tensor.FromFloat32(c.outShapes[0], outVals); err != nil {
+			return nil, fmt.Errorf("construct fused MatMulInteger output: %w", err)
+		}
+
+		return out, ctx.Err()
+	}
+
+	if m >= quantGemmTile && int64(m)*int64(k)*int64(n) >= 4096 {
+		aZP := readZeroPointsInt16(c.hasAZP, c.aType, extAt(c.extInputs, 2))
+		bZP := readZeroPointsInt16(c.hasBZP, c.bType, extAt(c.extInputs, 3))
+		if err = runDynamicPackedMatMulIntegerEpilogue(
+			ctx, aU8, aI8, bU8, bI8, aZP, bZP,
+			int(batchCount), c.outBatch, aStrides, bStrides,
+			m, k, n, outVals, epilogue,
+		); err != nil {
+			return nil, err
+		}
+
+		if out, err = tensor.FromFloat32(c.outShapes[0], outVals); err != nil {
+			return nil, fmt.Errorf("construct fused MatMulInteger output: %w", err)
+		}
+
+		return out, ctx.Err()
+	}
+
+	aZP := readZeroPointsInt32(c.hasAZP, c.aType, extAt(c.extInputs, 2))
+	bZP := readZeroPointsInt32(c.hasBZP, c.bType, extAt(c.extInputs, 3))
+	bZPScalar := len(bZP) == 1
+	totalRows := int(batchCount) * m
+	totalMACs := batchCount * c.mDim * c.kDim * c.nDim
+	workers := 1
+	if totalMACs >= 65536 {
+		workers = quantWorkers(max(totalRows, 1))
+	}
+
+	if batchCount == 1 && m == 1 && totalMACs >= 65536 && n >= 64 {
+		aRow := make([]int32, k)
+		az := int32(0)
+		if len(aZP) > 0 {
+			az = aZP[0]
+		}
+
+		aSum := copySubInt8OrUint8(aU8, aI8, 0, aRow, az)
+		nWorkers := quantWorkers(n / 32)
+		if nWorkers > 1 {
+			tmpI32 := acquireInt32ScratchSlice(n)
+			defer releaseInt32ScratchSlice(tmpI32)
+			clear(tmpI32)
+
+			if err = runParallelRows(ctx, nWorkers, n, func(nStart, nEnd int) error {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+
+				if bU8 != nil {
+					matMulRowRange(aRow, aSum, bU8, bZP, bZPScalar, k, n, nStart, nEnd, tmpI32)
+				} else {
+					matMulRowRange(aRow, aSum, bI8, bZP, bZPScalar, k, n, nStart, nEnd, tmpI32)
+				}
+
+				epilogue.applyRowPerCol(tmpI32[nStart:nEnd], outVals[nStart:nEnd], nStart)
+				return nil
+			}); err != nil {
+				return nil, err
+			}
+
+			if out, err = tensor.FromFloat32(c.outShapes[0], outVals); err != nil {
+				return nil, fmt.Errorf("construct fused MatMulInteger output: %w", err)
+			}
+
+			return out, ctx.Err()
+		}
+	}
+
+	if err = runParallelRows(ctx, workers, totalRows, func(rowStart, rowEnd int) error {
+		aRow := make([]int32, k)
+		rowTmp := make([]int32, n)
+		for rowIdx := rowStart; rowIdx < rowEnd; rowIdx++ {
+			if (rowIdx-rowStart)&63 == 0 {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+			}
+
+			batchIdx := rowIdx / m
+			mIdx := rowIdx % m
+			aBatchOff, bBatchOff := batchOffsets(batchIdx, c.outBatch, aStrides, bStrides)
+			aOff := aBatchOff*aMatElems + mIdx*k
+			bOff := bBatchOff * bMatElems
+			outOff := batchIdx*outMatElems + mIdx*n
+
+			az := int32(0)
+			if len(aZP) == 1 {
+				az = aZP[0]
+			} else if len(aZP) > 1 {
+				az = aZP[mIdx]
+			}
+
+			clear(rowTmp)
+			aSum := copySubInt8OrUint8(aU8, aI8, aOff, aRow, az)
+			if bU8 != nil {
+				matMulRowRange(aRow, aSum, bU8[bOff:bOff+bMatElems], bZP, bZPScalar, k, n, 0, n, rowTmp)
+			} else {
+				matMulRowRange(aRow, aSum, bI8[bOff:bOff+bMatElems], bZP, bZPScalar, k, n, 0, n, rowTmp)
+			}
+
+			epilogue.applyRowPerCol(rowTmp, outVals[outOff:outOff+n], 0)
+		}
+
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	if out, err = tensor.FromFloat32(c.outShapes[0], outVals); err != nil {
+		return nil, fmt.Errorf("construct fused MatMulInteger output: %w", err)
+	}
+
+	return out, ctx.Err()
+}
+
+func runPreparedMatMulIntegerEpilogue(
+	ctx context.Context,
+	aU8 []uint8,
+	aI8 []int8,
+	aZP []int16,
+	prepared *preparedQuantWeight,
+	batchCount int,
+	outBatch []int64,
+	aStrides, bStrides []int,
+	m, k, n int,
+	outVals []float32,
+	epilogue *quantEpilogue,
+) (err error) {
+	aMatElems := m * k
+	outMatElems := m * n
+	bPacked := prepared.values
+	bStride := prepared.blockStride
+
+	if batchCount > 1 && allZeroStrides(bStrides) && allContiguousAStrides(aStrides, outBatch) && len(aZP) <= 1 {
+		totalM := batchCount * m
+		mBlocks := (totalM + quantGemmTile - 1) / quantGemmTile
+		aScratch, aPacked := acquireInt16Scratch(mBlocks * k * quantGemmTile)
+		defer aScratch.release()
+
+		if aU8 != nil {
+			err = packMatMulAInt16(ctx, aU8, aZP, totalM, k, aPacked)
+		} else {
+			err = packMatMulAInt16(ctx, aI8, aZP, totalM, k, aPacked)
+		}
+
+		if err != nil {
+			return err
+		}
+
+		return gemmPackedMatMul4x4Epilogue(ctx, aPacked, totalM, k, bPacked, n, outVals, epilogue)
+	}
+
+	if m == 1 {
+		aScratch, aRow := acquireInt16Scratch(k)
+		defer aScratch.release()
+
+		zp := int16(0)
+		if len(aZP) > 0 {
+			zp = aZP[0]
+		}
+
+		for batchIdx := 0; batchIdx < batchCount; batchIdx++ {
+			aBatchOff, bBatchOff := batchOffsets(batchIdx, outBatch, aStrides, bStrides)
+			aOff := aBatchOff * aMatElems
+			bOff := bBatchOff * bStride
+			outOff := batchIdx * outMatElems
+			if aU8 != nil {
+				shiftSubToInt16(aU8[aOff:aOff+k], aRow, zp)
+			} else {
+				shiftSubToInt16(aI8[aOff:aOff+k], aRow, zp)
+			}
+
+			if err = gemmMatMulSmallMEpilogue(ctx, aRow, k, bPacked[bOff:], n, outVals[outOff:outOff+n], epilogue); err != nil {
+				return err
+			}
+		}
+
+		return nil
+	}
+
+	mBlocks := (m + quantGemmTile - 1) / quantGemmTile
+	aScratch, aPacked := acquireInt16Scratch(mBlocks * k * quantGemmTile)
+	defer aScratch.release()
+
+	for batchIdx := 0; batchIdx < batchCount; batchIdx++ {
+		aBatchOff, bBatchOff := batchOffsets(batchIdx, outBatch, aStrides, bStrides)
+		aOff := aBatchOff * aMatElems
+		bOff := bBatchOff * bStride
+		outOff := batchIdx * outMatElems
+
+		if aU8 != nil {
+			err = packMatMulAInt16(ctx, aU8[aOff:aOff+aMatElems], aZP, m, k, aPacked)
+		} else {
+			err = packMatMulAInt16(ctx, aI8[aOff:aOff+aMatElems], aZP, m, k, aPacked)
+		}
+
+		if err != nil {
+			return err
+		}
+
+		if err = gemmPackedMatMul4x4Epilogue(ctx, aPacked, m, k, bPacked[bOff:], n, outVals[outOff:outOff+outMatElems], epilogue); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func runDynamicPackedMatMulIntegerEpilogue(
+	ctx context.Context,
+	aU8 []uint8,
+	aI8 []int8,
+	bU8 []uint8,
+	bI8 []int8,
+	aZP, bZP []int16,
+	batchCount int,
+	outBatch []int64,
+	aStrides, bStrides []int,
+	m, k, n int,
+	outVals []float32,
+	epilogue *quantEpilogue,
+) (err error) {
+	nBlocks := (n + quantGemmTile - 1) / quantGemmTile
+	bStride := nBlocks * k * quantGemmTile
+	bMatElems := k * n
+	aMatElems := m * k
+	outMatElems := m * n
+
+	bScratch, bPacked := acquireInt16Scratch(bStride)
+	defer bScratch.release()
+
+	mBlocks := (m + quantGemmTile - 1) / quantGemmTile
+	aScratch, aPacked := acquireInt16Scratch(mBlocks * k * quantGemmTile)
+	defer aScratch.release()
+
+	lastBBatch := -1
+	for batchIdx := 0; batchIdx < batchCount; batchIdx++ {
+		aBatchOff, bBatchOff := batchOffsets(batchIdx, outBatch, aStrides, bStrides)
+		if bBatchOff != lastBBatch {
+			bOff := bBatchOff * bMatElems
+			if bU8 != nil {
+				packMatMulBInt16(bU8[bOff:bOff+bMatElems], bZP, 1, k, n, bPacked)
+			} else {
+				packMatMulBInt16(bI8[bOff:bOff+bMatElems], bZP, 1, k, n, bPacked)
+			}
+
+			lastBBatch = bBatchOff
+		}
+
+		aOff := aBatchOff * aMatElems
+		if aU8 != nil {
+			err = packMatMulAInt16(ctx, aU8[aOff:aOff+aMatElems], aZP, m, k, aPacked)
+		} else {
+			err = packMatMulAInt16(ctx, aI8[aOff:aOff+aMatElems], aZP, m, k, aPacked)
+		}
+
+		if err != nil {
+			return err
+		}
+
+		outOff := batchIdx * outMatElems
+		if err = gemmPackedMatMul4x4Epilogue(ctx, aPacked, m, k, bPacked, n, outVals[outOff:outOff+outMatElems], epilogue); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func runPreparedMatMulInteger(
@@ -1075,6 +1429,309 @@ func (c *dynamicQuantCall) runConvInteger(ctx context.Context) (outputs []*tenso
 
 	outExt := extValue{int32s: newOwnedPooledScalarTensor(Int32, c.outShapes[0], outVals)}
 	return nil, []extValue{outExt}, ctx.Err()
+}
+
+func (c *dynamicQuantCall) runConvIntegerFused(ctx context.Context, epilogue *quantEpilogue) (out *tensor.Tensor, err error) {
+	if c.elements == 0 {
+		if out, err = tensor.FromFloat32(c.outShapes[0], nil); err != nil {
+			return nil, fmt.Errorf("allocate fused ConvInteger destination: %w", err)
+		}
+
+		return out, ctx.Err()
+	}
+
+	var (
+		xU8 []uint8
+		xI8 []int8
+		wU8 []uint8
+		wI8 []int8
+	)
+
+	if c.aType == Uint8 {
+		xU8 = extAt(c.extInputs, 0).uint8s.values
+	} else {
+		xI8 = extAt(c.extInputs, 0).int8s.values
+	}
+
+	if c.bType == Uint8 {
+		wU8 = extAt(c.extInputs, 1).uint8s.values
+	} else {
+		wI8 = extAt(c.extInputs, 1).int8s.values
+	}
+
+	xZPs := readZeroPointsInt16(c.hasAZP, c.aType, extAt(c.extInputs, 2))
+	xZP := int16(0)
+	if len(xZPs) == 1 {
+		xZP = xZPs[0]
+	}
+
+	nBatch := int(c.aShape[0])
+	inC := int(c.aShape[1])
+	outC := int(c.bShape[0])
+	cPerGroup := int(c.bShape[1])
+	groups := int(c.conv.Groups)
+	outPerGroup := outC / groups
+
+	var (
+		inH, inW   int
+		kH, kW     int
+		outH, outW int
+	)
+
+	if len(c.aShape) == 3 {
+		inH, inW = 1, int(c.aShape[2])
+		kH, kW = 1, int(c.bShape[2])
+		outH, outW = 1, int(c.outShapes[0][2])
+	} else {
+		inH, inW = int(c.aShape[2]), int(c.aShape[3])
+		kH, kW = int(c.bShape[2]), int(c.bShape[3])
+		outH, outW = int(c.outShapes[0][2]), int(c.outShapes[0][3])
+	}
+
+	xTotal := nBatch * inC * inH * inW
+	xScratch, xBuf := acquireInt16Scratch(xTotal)
+	defer xScratch.release()
+
+	if err = shiftInputInt16(ctx, xU8, xI8, xBuf, xZP); err != nil {
+		return nil, err
+	}
+
+	wKernelElems := cPerGroup * kH * kW
+	var (
+		wPacked      []int16
+		wGroupStride int
+		wFlat        bool
+		wScratch     *int16Scratch
+	)
+
+	if c.prepared != nil {
+		wPacked = c.prepared.values
+		wGroupStride = c.prepared.blockStride
+		wFlat = c.prepared.flat
+	} else {
+		wZPs := readZeroPointsInt16(c.hasBZP, c.bType, extAt(c.extInputs, 3))
+		wFlat = outPerGroup == 1
+		if wFlat {
+			wScratch, wPacked = acquireInt16Scratch(outC * wKernelElems)
+			defer wScratch.release()
+			shiftConvWFlatInt16(wU8, wI8, wZPs, outC, wKernelElems, wPacked)
+			wGroupStride = wKernelElems
+		} else {
+			mBlocks := (outPerGroup + quantGemmTile - 1) / quantGemmTile
+			wGroupStride = mBlocks * wKernelElems * quantGemmTile
+			wScratch, wPacked = acquireInt16Scratch(groups * wGroupStride)
+			defer wScratch.release()
+			if wU8 != nil {
+				packConvWInt16(wU8, wZPs, groups, outPerGroup, wKernelElems, wPacked)
+			} else {
+				packConvWInt16(wI8, wZPs, groups, outPerGroup, wKernelElems, wPacked)
+			}
+		}
+	}
+
+	outVals := acquireFloat32ScratchSlice(int(c.elements))
+	defer releaseFloat32ScratchSlice(outVals)
+
+	strideH := int(c.conv.Strides[0])
+	strideW := int(c.conv.Strides[1])
+	dilH := int(c.conv.Dilations[0])
+	dilW := int(c.conv.Dilations[1])
+	padTop := int(c.conv.Pads[0])
+	padLeft := int(c.conv.Pads[1])
+	isPointwise := isConvIntegerPointwise(c.aShape, c.bShape, c.outShapes[0], c.conv)
+	inSpatial := inH * inW
+	outSpatial := outH * outW
+
+	if wFlat {
+		if err = runConvIntegerDepthwiseEpilogue(
+			ctx, xBuf, wPacked, outVals, epilogue,
+			nBatch, inC, outC, cPerGroup, outPerGroup,
+			inH, inW, kH, kW, outH, outW,
+			strideH, strideW, dilH, dilW, padTop, padLeft,
+			isPointwise,
+		); err != nil {
+			return nil, err
+		}
+
+		if out, err = tensor.FromFloat32(c.outShapes[0], outVals); err != nil {
+			return nil, fmt.Errorf("construct fused ConvInteger output: %w", err)
+		}
+
+		return out, ctx.Err()
+	}
+
+	if isPointwise {
+		for n := 0; n < nBatch; n++ {
+			xBatchBase := n * inC * inSpatial
+			for g := 0; g < groups; g++ {
+				xGroup := xBuf[xBatchBase+g*cPerGroup*inSpatial:]
+				wGroup := wPacked[g*wGroupStride:]
+				yGroup := outVals[(n*outC+g*outPerGroup)*outSpatial:]
+				groupEp := epilogue.sliceRows(g*outPerGroup, outPerGroup)
+				if err = gemmConvPackedLHSEpilogue(ctx, wGroup, outPerGroup, wKernelElems, xGroup, outSpatial, yGroup, &groupEp); err != nil {
+					return nil, err
+				}
+			}
+		}
+
+		if out, err = tensor.FromFloat32(c.outShapes[0], outVals); err != nil {
+			return nil, fmt.Errorf("construct fused ConvInteger output: %w", err)
+		}
+
+		return out, ctx.Err()
+	}
+
+	colScratch, colBuf := acquireInt16Scratch(wKernelElems * outSpatial)
+	defer colScratch.release()
+
+	for n := 0; n < nBatch; n++ {
+		xBatchBase := n * inC * inSpatial
+		for g := 0; g < groups; g++ {
+			xGroup := xBuf[xBatchBase+g*cPerGroup*inSpatial:]
+			if err = im2colInt16(
+				ctx, xGroup,
+				cPerGroup, inH, inW,
+				kH, kW, outH, outW,
+				strideH, strideW, dilH, dilW,
+				padTop, padLeft, colBuf,
+			); err != nil {
+				return nil, err
+			}
+
+			wGroup := wPacked[g*wGroupStride:]
+			yGroup := outVals[(n*outC+g*outPerGroup)*outSpatial:]
+			groupEp := epilogue.sliceRows(g*outPerGroup, outPerGroup)
+			if err = gemmConvPackedLHSEpilogue(ctx, wGroup, outPerGroup, wKernelElems, colBuf, outSpatial, yGroup, &groupEp); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if out, err = tensor.FromFloat32(c.outShapes[0], outVals); err != nil {
+		return nil, fmt.Errorf("construct fused ConvInteger output: %w", err)
+	}
+
+	return out, ctx.Err()
+}
+
+func runConvIntegerDepthwiseEpilogue(
+	ctx context.Context,
+	xBuf, wBuf []int16,
+	outVals []float32,
+	epilogue *quantEpilogue,
+	nBatch, inC, outC, cPerGroup, outPerGroup int,
+	inH, inW, kH, kW, outH, outW int,
+	strideH, strideW, dilH, dilW, padTop, padLeft int,
+	isPointwise bool,
+) (err error) {
+	wKernelElems := cPerGroup * kH * kW
+	inSpatial := inH * inW
+	outSpatial := outH * outW
+	totalJobs := nBatch * outC
+	totalMACs := int64(totalJobs) * int64(outSpatial) * int64(wKernelElems)
+	workers := 1
+	if totalMACs >= 65536 {
+		workers = quantWorkers(max(totalJobs, 1))
+	}
+
+	return runParallelRows(ctx, workers, totalJobs, func(jobStart, jobEnd int) error {
+		ySlice := make([]int32, outSpatial)
+		for job := jobStart; job < jobEnd; job++ {
+			if (job-jobStart)&15 == 0 {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+			}
+
+			clear(ySlice)
+			n := job / outC
+			m := job % outC
+			g := m / outPerGroup
+			cBase := g * cPerGroup
+			xBatchBase := n * inC * inSpatial
+			wBase := m * wKernelElems
+			yBase := (n*outC + m) * outSpatial
+			dstSlice := outVals[yBase : yBase+outSpatial]
+
+			if isPointwise {
+				for ic := 0; ic < cPerGroup; ic++ {
+					wv := int32(wBuf[wBase+ic])
+					if wv == 0 {
+						continue
+					}
+
+					xSlice := xBuf[xBatchBase+(cBase+ic)*inSpatial : xBatchBase+(cBase+ic+1)*inSpatial]
+					_ = xSlice[outSpatial-1]
+					_ = ySlice[outSpatial-1]
+					hw := 0
+					for ; hw+3 < outSpatial; hw += 4 {
+						ySlice[hw] += wv * int32(xSlice[hw])
+						ySlice[hw+1] += wv * int32(xSlice[hw+1])
+						ySlice[hw+2] += wv * int32(xSlice[hw+2])
+						ySlice[hw+3] += wv * int32(xSlice[hw+3])
+					}
+
+					for ; hw < outSpatial; hw++ {
+						ySlice[hw] += wv * int32(xSlice[hw])
+					}
+				}
+
+				epilogue.applyRowUniform(ySlice, dstSlice, m)
+				continue
+			}
+
+			for ic := 0; ic < cPerGroup; ic++ {
+				xChanBase := xBatchBase + (cBase+ic)*inSpatial
+				wChanBase := wBase + ic*kH*kW
+				for kh := 0; kh < kH; kh++ {
+					khOff := kh*dilH - padTop
+					for kw := 0; kw < kW; kw++ {
+						wv := int32(wBuf[wChanBase+kh*kW+kw])
+						if wv == 0 {
+							continue
+						}
+
+						kwOff := kw*dilW - padLeft
+						owMin, owMax := convWBounds(inW, outW, kwOff, strideW)
+						if owMin >= owMax {
+							continue
+						}
+
+						for oh := 0; oh < outH; oh++ {
+							ih := oh*strideH + khOff
+							if ih < 0 || ih >= inH {
+								continue
+							}
+
+							xRow := xBuf[xChanBase+ih*inW:]
+							yRow := ySlice[oh*outW:]
+							if strideW == 1 {
+								ow := owMin
+								for ; ow+3 < owMax; ow += 4 {
+									yRow[ow] += wv * int32(xRow[ow+kwOff])
+									yRow[ow+1] += wv * int32(xRow[ow+1+kwOff])
+									yRow[ow+2] += wv * int32(xRow[ow+2+kwOff])
+									yRow[ow+3] += wv * int32(xRow[ow+3+kwOff])
+								}
+
+								for ; ow < owMax; ow++ {
+									yRow[ow] += wv * int32(xRow[ow+kwOff])
+								}
+							} else {
+								for ow := owMin; ow < owMax; ow++ {
+									yRow[ow] += wv * int32(xRow[ow*strideW+kwOff])
+								}
+							}
+						}
+					}
+				}
+			}
+
+			epilogue.applyRowUniform(ySlice, dstSlice, m)
+		}
+
+		return nil
+	})
 }
 
 func isConvIntegerPointwise(xShape, wShape, outShape []int64, conv tensor.Conv2DConfig) (ok bool) {
