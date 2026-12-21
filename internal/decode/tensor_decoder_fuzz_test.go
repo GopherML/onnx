@@ -20,7 +20,15 @@ func FuzzTensorDecode(f *testing.F) {
 
 		f.Add(data)
 	}
-	for _, data := range [][]byte{{}, {0x08, 0x80}, {0x10, 1, 0x4a, 1, 0}, {0x08, 0, 0x10, 7}, {0x08, 2, 0x10, 1, 0x22, 0}} {
+	for _, data := range [][]byte{
+		{},
+		{0x08, 0x80},
+		{0x10, 1, 0x4a, 1, 0},
+		{0x08, 0, 0x10, 7},
+		{0x08, 2, 0x10, 1, 0x22, 0},
+		// Valid non-empty UINT8 tensor (shape [2], raw_data [1, 2]) to ensure CI tests unsupported type rejection.
+		{0x08, 0x02, 0x10, 0x02, 0x4a, 0x02, 0x01, 0x02},
+	} {
 		f.Add(data)
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {

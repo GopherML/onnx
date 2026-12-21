@@ -95,12 +95,8 @@ type DecodedTensor struct {
 // Both wire parsing entry points and numeric tensor consumers share it.
 func (d *TensorDecoder) Decode(ctx context.Context, value *onnxpb.TensorProto) (out *tensor.Tensor, err error) {
 	var decoded DecodedTensor
-	if decoded, err = d.DecodeTensor(ctx, value); err != nil {
+	if decoded, err = d.decodeTensor(ctx, value, isNumericDataType); err != nil {
 		return nil, err
-	}
-
-	if decoded.Numeric == nil {
-		return nil, fmt.Errorf("decode tensor %q: %w: tensor data type %d", value.GetName(), ErrUnsupported, value.GetDataType())
 	}
 
 	return decoded.Numeric, nil
@@ -110,12 +106,8 @@ func (d *TensorDecoder) Decode(ctx context.Context, value *onnxpb.TensorProto) (
 // storage. Numeric tensors populate numeric; bool tensors populate shape and bools.
 func (d *TensorDecoder) DecodeValue(ctx context.Context, value *onnxpb.TensorProto) (numeric *tensor.Tensor, shape []int64, bools []bool, err error) {
 	var decoded DecodedTensor
-	if decoded, err = d.DecodeTensor(ctx, value); err != nil {
+	if decoded, err = d.decodeTensor(ctx, value, isValueDataType); err != nil {
 		return nil, nil, nil, err
-	}
-
-	if decoded.DataType == Int32 || decoded.DataType == Float16 || decoded.DataType == Int8 || decoded.DataType == Uint8 {
-		return nil, nil, nil, fmt.Errorf("decode tensor %q: %w: tensor data type %d", value.GetName(), ErrUnsupported, value.GetDataType())
 	}
 
 	return decoded.Numeric, decoded.Shape, decoded.Bools, nil
@@ -124,6 +116,18 @@ func (d *TensorDecoder) DecodeValue(ctx context.Context, value *onnxpb.TensorPro
 // DecodeTensor validates a dense tensor (float32, int64, bool, int32, float16,
 // int8, or uint8) before allocating storage.
 func (d *TensorDecoder) DecodeTensor(ctx context.Context, value *onnxpb.TensorProto) (decoded DecodedTensor, err error) {
+	return d.decodeTensor(ctx, value, nil)
+}
+
+func isNumericDataType(dataType tensor.DataType) (allowed bool) {
+	return dataType == tensor.Float32 || dataType == tensor.Int64
+}
+
+func isValueDataType(dataType tensor.DataType) (allowed bool) {
+	return dataType == tensor.Float32 || dataType == tensor.Int64 || dataType == Bool
+}
+
+func (d *TensorDecoder) decodeTensor(ctx context.Context, value *onnxpb.TensorProto, allowType func(tensor.DataType) bool) (decoded DecodedTensor, err error) {
 	if d == nil || d.tensors == nil || ctx == nil || value == nil || !d.tensors[value] {
 		return decoded, fmt.Errorf("%w: unregistered tensor or invalid decoder/context", ErrInvalidArgument)
 	}
@@ -141,6 +145,10 @@ func (d *TensorDecoder) DecodeTensor(ctx context.Context, value *onnxpb.TensorPr
 
 	if dataType, elements, bytes, err = d.validate(value); err != nil {
 		return decoded, fmt.Errorf("decode tensor %q: %w", value.GetName(), err)
+	}
+
+	if allowType != nil && !allowType(dataType) {
+		return decoded, fmt.Errorf("decode tensor %q: %w: tensor data type %d", value.GetName(), ErrUnsupported, value.GetDataType())
 	}
 
 	if value.GetDataLocation() == onnxpb.TensorProto_EXTERNAL {
