@@ -109,6 +109,10 @@ func newExecutionPlanInternal(
 		if err = p.detectCPUFusedTransposeMatMul(ctx); err != nil {
 			return nil, err
 		}
+
+		if err = p.detectCPUQuantEpilogue(ctx); err != nil {
+			return nil, err
+		}
 	}
 
 	p.destinationLimit = p.destinationBudget(ctx)
@@ -164,6 +168,8 @@ type executionPlan struct {
 	preparedQuantWeights []*preparedQuantWeight
 	cpuFusedTranspose    map[int]cpuFusedTransposeInfo
 	cpuFusedMatMul       map[int]int
+	cpuQuantEpilogueSkip map[int]bool
+	cpuQuantEpilogueRun  map[int]*cpuQuantEpilogueInfo
 	callBytes            int64
 	destinationLimit     int64
 	destinationMinimum   int64
@@ -542,6 +548,296 @@ func (p *executionPlan) detectCPUFusedTransposeMatMul(ctx context.Context) (err 
 	}
 
 	return nil
+}
+
+type cpuQuantEpilogueInfo struct {
+	quantPos int
+	castPos  int
+	mulPos   int
+	addPos   int
+	reluPos  int
+	finalPos int
+	scaleIdx int
+	biasIdx  int
+	hasRelu  bool
+	finalOut int
+}
+
+func (p *executionPlan) detectCPUQuantEpilogue(ctx context.Context) (err error) {
+	if p.lifetimes == nil || len(p.steps) == 0 {
+		return nil
+	}
+
+	consumerPos := make([]int, len(p.values))
+	for i := range consumerPos {
+		consumerPos[i] = -1
+	}
+
+	for pos, step := range p.steps {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+
+		for _, inIdx := range step.Inputs {
+			if inIdx >= 0 && inIdx < len(consumerPos) {
+				if consumerPos[inIdx] == -1 {
+					consumerPos[inIdx] = pos
+				} else {
+					consumerPos[inIdx] = -2
+				}
+			}
+		}
+	}
+
+	singleConsumerStep := func(valIdx int) (nextPos int, ok bool) {
+		if valIdx < 0 || valIdx >= len(p.values) || valIdx >= len(p.lifetimes.consumers) {
+			return -1, false
+		}
+
+		if _, isOut := p.outputNames[p.values[valIdx].Name]; isOut {
+			return -1, false
+		}
+
+		if p.lifetimes.consumers[valIdx] != 1 || p.lifetimes.owners[valIdx] != valIdx || p.lifetimes.pinned[valIdx] {
+			return -1, false
+		}
+
+		nextPos = consumerPos[valIdx]
+		if nextPos < 0 {
+			return -1, false
+		}
+
+		return nextPos, true
+	}
+
+	for quantPos, quantStep := range p.steps {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+
+		if quantStep.Operator != "ConvInteger" && quantStep.Operator != "MatMulInteger" {
+			continue
+		}
+
+		if len(quantStep.Inputs) < 2 || len(quantStep.Outputs) != 1 || quantStep.Outputs[0] < 0 {
+			continue
+		}
+
+		qOutIdx := quantStep.Outputs[0]
+		castPos, hasCast := singleConsumerStep(qOutIdx)
+		if !hasCast || castPos <= quantPos {
+			continue
+		}
+
+		castStep := p.steps[castPos]
+		if castStep.Operator != "Cast" || castStep.CastTo != Float32 {
+			continue
+		}
+
+		if len(castStep.Inputs) != 1 || castStep.Inputs[0] != qOutIdx || len(castStep.Outputs) != 1 || castStep.Outputs[0] < 0 {
+			continue
+		}
+
+		castOutIdx := castStep.Outputs[0]
+		mulPos, hasMul := singleConsumerStep(castOutIdx)
+		if !hasMul || mulPos <= castPos {
+			continue
+		}
+
+		mulStep := p.steps[mulPos]
+		if mulStep.Operator != "Mul" || len(mulStep.Inputs) != 2 || mulStep.Inputs[0] < 0 || mulStep.Inputs[1] < 0 || mulStep.Inputs[0] == mulStep.Inputs[1] {
+			continue
+		}
+
+		if len(mulStep.Outputs) != 1 || mulStep.Outputs[0] < 0 {
+			continue
+		}
+
+		scaleIdx := mulStep.Inputs[1]
+		if scaleIdx == castOutIdx {
+			scaleIdx = mulStep.Inputs[0]
+		}
+
+		if scaleIdx < 0 || scaleIdx >= len(p.values) {
+			continue
+		}
+
+		scaleInfo := p.values[scaleIdx].Info
+		if scaleInfo.DataType != Invalid && scaleInfo.DataType != Float32 {
+			continue
+		}
+
+		if scaleShape, known := p.staticValueFixedShape(scaleIdx); known {
+			if !p.isStaticQuantEpilogueParamShape(quantStep, scaleShape) {
+				continue
+			}
+		}
+
+		addPos := -1
+		biasIdx := -1
+		reluPos := -1
+		hasRelu := false
+		finalPos := mulPos
+		finalOut := mulStep.Outputs[0]
+
+		if nextPos, hasNext := singleConsumerStep(mulStep.Outputs[0]); hasNext && nextPos > mulPos {
+			nextStep := p.steps[nextPos]
+			if nextStep.Operator == "Add" && len(nextStep.Inputs) == 2 && nextStep.Inputs[0] >= 0 && nextStep.Inputs[1] >= 0 && nextStep.Inputs[0] != nextStep.Inputs[1] && len(nextStep.Outputs) == 1 && nextStep.Outputs[0] >= 0 {
+				candBias := nextStep.Inputs[1]
+				if candBias == mulStep.Outputs[0] {
+					candBias = nextStep.Inputs[0]
+				}
+
+				if candBias >= 0 && candBias < len(p.values) {
+					biasInfo := p.values[candBias].Info
+					biasTypeOK := biasInfo.DataType == Invalid || biasInfo.DataType == Float32
+					if biasShape, known := p.staticValueFixedShape(candBias); biasTypeOK && known && p.isStaticQuantEpilogueParamShape(quantStep, biasShape) {
+						addPos = nextPos
+						biasIdx = candBias
+						finalPos = addPos
+						finalOut = nextStep.Outputs[0]
+
+						if rPos, hasR := singleConsumerStep(nextStep.Outputs[0]); hasR && rPos > addPos {
+							rStep := p.steps[rPos]
+							if rStep.Operator == "Relu" && len(rStep.Inputs) == 1 && rStep.Inputs[0] == nextStep.Outputs[0] && len(rStep.Outputs) == 1 && rStep.Outputs[0] >= 0 {
+								reluPos = rPos
+								hasRelu = true
+								finalPos = reluPos
+								finalOut = rStep.Outputs[0]
+							}
+						}
+					}
+				}
+			} else if nextStep.Operator == "Relu" && len(nextStep.Inputs) == 1 && nextStep.Inputs[0] == mulStep.Outputs[0] && len(nextStep.Outputs) == 1 && nextStep.Outputs[0] >= 0 {
+				reluPos = nextPos
+				hasRelu = true
+				finalPos = reluPos
+				finalOut = nextStep.Outputs[0]
+			}
+		}
+
+		if p.cpuQuantEpilogueSkip == nil {
+			p.cpuQuantEpilogueSkip = make(map[int]bool)
+			p.cpuQuantEpilogueRun = make(map[int]*cpuQuantEpilogueInfo)
+		}
+
+		info := &cpuQuantEpilogueInfo{
+			quantPos: quantPos,
+			castPos:  castPos,
+			mulPos:   mulPos,
+			addPos:   addPos,
+			reluPos:  reluPos,
+			finalPos: finalPos,
+			scaleIdx: scaleIdx,
+			biasIdx:  biasIdx,
+			hasRelu:  hasRelu,
+			finalOut: finalOut,
+		}
+
+		p.cpuQuantEpilogueSkip[quantPos] = true
+		p.cpuQuantEpilogueSkip[castPos] = true
+		if finalPos != mulPos {
+			p.cpuQuantEpilogueSkip[mulPos] = true
+		}
+
+		if addPos >= 0 && finalPos != addPos {
+			p.cpuQuantEpilogueSkip[addPos] = true
+		}
+
+		p.cpuQuantEpilogueRun[finalPos] = info
+
+		for _, inIdx := range quantStep.Inputs {
+			if inIdx >= 0 {
+				p.lifetimes.extendLifetime(inIdx, finalPos)
+			}
+		}
+
+		p.lifetimes.extendLifetime(scaleIdx, finalPos)
+		if biasIdx >= 0 {
+			p.lifetimes.extendLifetime(biasIdx, finalPos)
+		}
+	}
+
+	return nil
+}
+
+func (p *executionPlan) staticValueFixedShape(valIdx int) (shape []int64, ok bool) {
+	if valIdx < 0 || valIdx >= len(p.values) {
+		return nil, false
+	}
+
+	val := p.values[valIdx]
+	if val.Default != nil {
+		return val.Default.Shape(), true
+	}
+
+	if val.Producer >= 0 && val.Producer < len(p.steps) {
+		prod := p.steps[val.Producer]
+		if prod.Operator == "Constant" && prod.Constant != nil {
+			return prod.Constant.Shape(), true
+		}
+	}
+
+	return concreteFixedShape(val.Info)
+}
+
+func (p *executionPlan) isStaticQuantEpilogueParamShape(quantStep operators.Step, paramShape []int64) (ok bool) {
+	allOnes := true
+	for _, dim := range paramShape {
+		if dim <= 0 {
+			return false
+		}
+
+		if dim != 1 {
+			allOnes = false
+		}
+	}
+
+	if allOnes {
+		return len(paramShape) <= 4
+	}
+
+	wShape, wKnown := p.staticValueFixedShape(quantStep.Inputs[1])
+	if quantStep.Operator == "ConvInteger" {
+		if !wKnown || (len(wShape) != 3 && len(wShape) != 4) {
+			return false
+		}
+
+		outC := wShape[0]
+		if len(wShape) == 4 {
+			if len(paramShape) == 4 && paramShape[0] == 1 && paramShape[1] == outC && paramShape[2] == 1 && paramShape[3] == 1 {
+				return true
+			}
+
+			return len(paramShape) == 3 && paramShape[0] == outC && paramShape[1] == 1 && paramShape[2] == 1
+		}
+
+		if len(paramShape) == 3 && paramShape[0] == 1 && paramShape[1] == outC && paramShape[2] == 1 {
+			return true
+		}
+
+		return len(paramShape) == 2 && paramShape[0] == outC && paramShape[1] == 1
+	}
+
+	if len(paramShape) == 0 {
+		return false
+	}
+
+	for i := 0; i < len(paramShape)-1; i++ {
+		if paramShape[i] != 1 {
+			return false
+		}
+	}
+
+	if wKnown {
+		if len(wShape) < 2 {
+			return false
+		}
+
+		return paramShape[len(paramShape)-1] == wShape[len(wShape)-1]
+	}
+
+	return true
 }
 
 func (p *executionPlan) preparedWeight(position int) (weight *tensor.PreparedRightTranspose) {

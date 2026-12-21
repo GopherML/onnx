@@ -21,8 +21,9 @@ var (
 			return new(int16Scratch)
 		},
 	}
-	quantInt32Pool sync.Pool
-	quantUint8Pool sync.Pool
+	quantInt32Pool   sync.Pool
+	quantFloat32Pool sync.Pool
+	quantUint8Pool   sync.Pool
 )
 
 func acquireInt16Scratch(n int) (out *int16Scratch, buf []int16) {
@@ -55,6 +56,27 @@ func releaseInt32ScratchSlice(buf []int32) {
 	ptr := new([]int32)
 	*ptr = buf[:0]
 	quantInt32Pool.Put(ptr)
+}
+
+func acquireFloat32ScratchSlice(n int) (out []float32) {
+	if raw := quantFloat32Pool.Get(); raw != nil {
+		ptr := raw.(*[]float32)
+		if cap(*ptr) >= n {
+			return (*ptr)[:n]
+		}
+	}
+
+	return make([]float32, n)
+}
+
+func releaseFloat32ScratchSlice(buf []float32) {
+	if cap(buf) == 0 || cap(buf) > 16<<20 {
+		return
+	}
+
+	ptr := new([]float32)
+	*ptr = buf[:0]
+	quantFloat32Pool.Put(ptr)
 }
 
 func acquireUint8ScratchSlice(n int) (out []uint8) {
@@ -283,6 +305,40 @@ func gemmMatMulSmallM(
 	})
 }
 
+func gemmMatMulSmallMEpilogue(
+	ctx context.Context,
+	aRow []int16,
+	kDim int,
+	bPacked []int16,
+	nDim int,
+	out []float32,
+	epilogue *quantEpilogue,
+) (err error) {
+	nBlocks := (nDim + quantGemmTile - 1) / quantGemmTile
+	workers := 1
+	if int64(kDim)*int64(nDim) >= 1<<20 {
+		workers = quantWorkers(nBlocks)
+	}
+
+	return runParallelRows(ctx, workers, nBlocks, func(jbStart, jbEnd int) error {
+		var tmp [quantGemmTile]int32
+		for jb := jbStart; jb < jbEnd; jb++ {
+			if (jb-jbStart)&63 == 0 {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+			}
+
+			nStart := jb * quantGemmTile
+			nCount := min(quantGemmTile, nDim-nStart)
+			gemmMicro1x4(aRow, bPacked[jb*kDim*quantGemmTile:], kDim, tmp[:], nCount)
+			epilogue.applyRowPerCol(tmp[:nCount], out[nStart:nStart+nCount], nStart)
+		}
+
+		return nil
+	})
+}
+
 func gemmPackedMatMul4x4(
 	ctx context.Context,
 	aPacked []int16,
@@ -339,6 +395,110 @@ func gemmPackedMatMul4x4(
 						}
 					}
 				}
+			}
+		}
+
+		return nil
+	}
+
+	if totalMACs < 4<<20 {
+		return runRange(0, mBlocks, 0, nBlocks)
+	}
+
+	if nBlocks >= mBlocks {
+		const taskBlks = 8
+		tasks := (nBlocks + taskBlks - 1) / taskBlks
+		workers := quantWorkers(tasks)
+		return runParallelSteal(ctx, workers, tasks, func(next *atomic.Int64) error {
+			for {
+				t := int(next.Add(1) - 1)
+				if t >= tasks {
+					return nil
+				}
+
+				jbStart := t * taskBlks
+				jbEnd := min(jbStart+taskBlks, nBlocks)
+				if callErr := runRange(0, mBlocks, jbStart, jbEnd); callErr != nil {
+					return callErr
+				}
+			}
+		})
+	}
+
+	const taskBlks = 4
+	tasks := (mBlocks + taskBlks - 1) / taskBlks
+	workers := quantWorkers(tasks)
+	return runParallelSteal(ctx, workers, tasks, func(next *atomic.Int64) error {
+		for {
+			t := int(next.Add(1) - 1)
+			if t >= tasks {
+				return nil
+			}
+
+			mbStart := t * taskBlks
+			mbEnd := min(mbStart+taskBlks, mBlocks)
+			if callErr := runRange(mbStart, mbEnd, 0, nBlocks); callErr != nil {
+				return callErr
+			}
+		}
+	})
+}
+
+func gemmPackedMatMul4x4Epilogue(
+	ctx context.Context,
+	aPacked []int16,
+	mDim, kDim int,
+	bPacked []int16,
+	nDim int,
+	out []float32,
+	epilogue *quantEpilogue,
+) (err error) {
+	const (
+		tileM = quantGemmMCTileBlks * quantGemmTile
+		tileN = quantGemmNCTileBlks * quantGemmTile
+	)
+
+	mBlocks := (mDim + quantGemmTile - 1) / quantGemmTile
+	nBlocks := (nDim + quantGemmTile - 1) / quantGemmTile
+	totalMACs := int64(mDim) * int64(kDim) * int64(nDim)
+
+	runRange := func(mbStart, mbEnd, jbStart, jbEnd int) error {
+		var tile [tileM * tileN]int32
+		for mb0 := mbStart; mb0 < mbEnd; mb0 += quantGemmMCTileBlks {
+			mb1 := min(mb0+quantGemmMCTileBlks, mbEnd)
+			mBase := mb0 * quantGemmTile
+			mRows := min(mb1*quantGemmTile, mDim) - mBase
+			for jb0 := jbStart; jb0 < jbEnd; jb0 += quantGemmNCTileBlks {
+				jb1 := min(jb0+quantGemmNCTileBlks, jbEnd)
+				nBase := jb0 * quantGemmTile
+				nCols := min(jb1*quantGemmTile, nDim) - nBase
+				for k0 := 0; k0 < kDim; k0 += quantGemmMatMulKC {
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return ctxErr
+					}
+
+					kc := min(quantGemmMatMulKC, kDim-k0)
+					addToC := k0 > 0
+					for mb := mb0; mb < mb1; mb++ {
+						localRow := (mb - mb0) * quantGemmTile
+						aSlice := aPacked[mb*kDim*quantGemmTile+k0*quantGemmTile:]
+						jb := jb0
+						for ; jb+1 < jb1; jb += 2 {
+							localCol := (jb - jb0) * quantGemmTile
+							b0 := bPacked[jb*kDim*quantGemmTile+k0*quantGemmTile:]
+							b1 := bPacked[(jb+1)*kDim*quantGemmTile+k0*quantGemmTile:]
+							gemmMicro4x8Full(aSlice, b0, b1, kc, tile[localRow*tileN+localCol:], tileN, addToC)
+						}
+
+						for ; jb < jb1; jb++ {
+							localCol := (jb - jb0) * quantGemmTile
+							bSlice := bPacked[jb*kDim*quantGemmTile+k0*quantGemmTile:]
+							gemmMicro4x4Full(aSlice, bSlice, kc, tile[localRow*tileN+localCol:], tileN, addToC)
+						}
+					}
+				}
+
+				epilogue.applyTile(tile[:], tileN, out, nDim, mBase, mRows, nBase, nCols)
 			}
 		}
 
@@ -508,6 +668,133 @@ func gemmConvPackedLHS(
 		defer rhsScratch.release()
 		packRHSPanelInt16(rhs, nDim, 0, kDim, 0, nDim, rhsPacked)
 		return gemmPackedMatMul4x4(ctx, lhsPacked, mDim, kDim, rhsPacked, nDim, out)
+	}
+
+	panelScratch, panelBuf := acquireInt16Scratch(panelCap)
+	defer panelScratch.release()
+	return runTile(panelBuf, 0, mBlocks, 0, nChunks)
+}
+
+func gemmConvPackedLHSEpilogue(
+	ctx context.Context,
+	lhsPacked []int16,
+	mDim, kDim int,
+	rhs []int16,
+	nDim int,
+	out []float32,
+	epilogue *quantEpilogue,
+) (err error) {
+	mBlocks := (mDim + quantGemmTile - 1) / quantGemmTile
+	nChunks := (nDim + quantGemmNCTileCols - 1) / quantGemmNCTileCols
+	totalMACs := int64(mDim) * int64(kDim) * int64(nDim)
+	panelCap := ((quantGemmNCTileCols + quantGemmTile - 1) / quantGemmTile) * quantGemmKCTile * quantGemmTile
+
+	runTile := func(panelBuf []int16, mbStart, mbEnd, ncStart, ncEnd int) error {
+		if kDim <= quantGemmKCTile {
+			var strip [quantGemmTile * quantGemmNCTileCols]int32
+			for nc := ncStart; nc < ncEnd; nc++ {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+
+				n0 := nc * quantGemmNCTileCols
+				nCount := min(quantGemmNCTileCols, nDim-n0)
+				nbPanel := (nCount + quantGemmTile - 1) / quantGemmTile
+				packRHSPanelInt16(rhs, nDim, 0, kDim, n0, nCount, panelBuf[:nbPanel*kDim*quantGemmTile])
+				for mb := mbStart; mb < mbEnd; mb++ {
+					mStart := mb * quantGemmTile
+					mCount := min(quantGemmTile, mDim-mStart)
+					lhsSlice := lhsPacked[mb*kDim*quantGemmTile:]
+					jb := 0
+					for ; jb+1 < nbPanel; jb += 2 {
+						b0 := panelBuf[jb*kDim*quantGemmTile:]
+						b1 := panelBuf[(jb+1)*kDim*quantGemmTile:]
+						gemmMicro4x8Full(lhsSlice, b0, b1, kDim, strip[jb*quantGemmTile:], quantGemmNCTileCols, false)
+					}
+
+					for ; jb < nbPanel; jb++ {
+						rhsSlice := panelBuf[jb*kDim*quantGemmTile:]
+						gemmMicro4x4Full(lhsSlice, rhsSlice, kDim, strip[jb*quantGemmTile:], quantGemmNCTileCols, false)
+					}
+
+					epilogue.applyTile(strip[:], quantGemmNCTileCols, out, nDim, mStart, mCount, n0, nCount)
+				}
+			}
+
+			return nil
+		}
+
+		mBase := mbStart * quantGemmTile
+		mRows := min(mbEnd*quantGemmTile, mDim) - mBase
+		tileI32 := acquireInt32ScratchSlice((mbEnd - mbStart) * quantGemmTile * quantGemmNCTileCols)
+		defer releaseInt32ScratchSlice(tileI32)
+
+		for nc := ncStart; nc < ncEnd; nc++ {
+			n0 := nc * quantGemmNCTileCols
+			nCount := min(quantGemmNCTileCols, nDim-n0)
+			nbPanel := (nCount + quantGemmTile - 1) / quantGemmTile
+			for k0 := 0; k0 < kDim; k0 += quantGemmKCTile {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+
+				kc := min(quantGemmKCTile, kDim-k0)
+				addToC := k0 > 0
+				packRHSPanelInt16(rhs, nDim, k0, kc, n0, nCount, panelBuf[:nbPanel*kc*quantGemmTile])
+				for mb := mbStart; mb < mbEnd; mb++ {
+					localRow := (mb - mbStart) * quantGemmTile
+					lhsSlice := lhsPacked[mb*kDim*quantGemmTile+k0*quantGemmTile:]
+					tileRowBase := localRow * quantGemmNCTileCols
+					jb := 0
+					for ; jb+1 < nbPanel; jb += 2 {
+						b0 := panelBuf[jb*kc*quantGemmTile:]
+						b1 := panelBuf[(jb+1)*kc*quantGemmTile:]
+						gemmMicro4x8Full(lhsSlice, b0, b1, kc, tileI32[tileRowBase+jb*quantGemmTile:], quantGemmNCTileCols, addToC)
+					}
+
+					for ; jb < nbPanel; jb++ {
+						rhsSlice := panelBuf[jb*kc*quantGemmTile:]
+						gemmMicro4x4Full(lhsSlice, rhsSlice, kc, tileI32[tileRowBase+jb*quantGemmTile:], quantGemmNCTileCols, addToC)
+					}
+				}
+			}
+
+			epilogue.applyTile(tileI32, quantGemmNCTileCols, out, nDim, mBase, mRows, n0, nCount)
+		}
+
+		return nil
+	}
+
+	if totalMACs < 2<<20 {
+		panelScratch, panelBuf := acquireInt16Scratch(panelCap)
+		defer panelScratch.release()
+		return runTile(panelBuf, 0, mBlocks, 0, nChunks)
+	}
+
+	if nChunks >= 8 {
+		workers := quantWorkers(nChunks)
+		return runParallelSteal(ctx, workers, nChunks, func(next *atomic.Int64) error {
+			panelScratch, panelBuf := acquireInt16Scratch(panelCap)
+			defer panelScratch.release()
+			for {
+				nc := int(next.Add(1) - 1)
+				if nc >= nChunks {
+					return nil
+				}
+
+				if callErr := runTile(panelBuf, 0, mBlocks, nc, nc+1); callErr != nil {
+					return callErr
+				}
+			}
+		})
+	}
+
+	if mBlocks >= 2 {
+		nBlocks := (nDim + quantGemmTile - 1) / quantGemmTile
+		rhsScratch, rhsPacked := acquireInt16Scratch(nBlocks * kDim * quantGemmTile)
+		defer rhsScratch.release()
+		packRHSPanelInt16(rhs, nDim, 0, kDim, 0, nDim, rhsPacked)
+		return gemmPackedMatMul4x4Epilogue(ctx, lhsPacked, mDim, kDim, rhsPacked, nDim, out, epilogue)
 	}
 
 	panelScratch, panelBuf := acquireInt16Scratch(panelCap)
