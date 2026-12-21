@@ -95,8 +95,7 @@ func (e *quantEpilogue) sliceRows(offset, count int) (out quantEpilogue) {
 }
 
 func (e *quantEpilogue) applyRowUniform(src []int32, dst []float32, row int) {
-	n := len(src)
-	if n == 0 {
+	if len(src) == 0 {
 		return
 	}
 
@@ -105,117 +104,15 @@ func (e *quantEpilogue) applyRowUniform(src []int32, dst []float32, row int) {
 		s = e.scale[row]
 	}
 
-	_ = src[n-1]
-	_ = dst[n-1]
-
-	if !e.hasBias {
-		if !e.relu {
-			i := 0
-			for ; i+3 < n; i += 4 {
-				dst[i] = float32(src[i]) * s
-				dst[i+1] = float32(src[i+1]) * s
-				dst[i+2] = float32(src[i+2]) * s
-				dst[i+3] = float32(src[i+3]) * s
-			}
-
-			for ; i < n; i++ {
-				dst[i] = float32(src[i]) * s
-			}
-
-			return
+	var b float32
+	if e.hasBias {
+		b = e.bias[0]
+		if !e.biasScalar {
+			b = e.bias[row]
 		}
-
-		i := 0
-		for ; i+3 < n; i += 4 {
-			v0 := float32(src[i]) * s
-			v1 := float32(src[i+1]) * s
-			v2 := float32(src[i+2]) * s
-			v3 := float32(src[i+3]) * s
-			if v0 < 0 {
-				v0 = 0
-			}
-
-			if v1 < 0 {
-				v1 = 0
-			}
-
-			if v2 < 0 {
-				v2 = 0
-			}
-
-			if v3 < 0 {
-				v3 = 0
-			}
-
-			dst[i], dst[i+1], dst[i+2], dst[i+3] = v0, v1, v2, v3
-		}
-
-		for ; i < n; i++ {
-			v := float32(src[i]) * s
-			if v < 0 {
-				v = 0
-			}
-
-			dst[i] = v
-		}
-
-		return
 	}
 
-	b := e.bias[0]
-	if !e.biasScalar {
-		b = e.bias[row]
-	}
-
-	if !e.relu {
-		i := 0
-		for ; i+3 < n; i += 4 {
-			dst[i] = float32(float32(src[i])*s) + b
-			dst[i+1] = float32(float32(src[i+1])*s) + b
-			dst[i+2] = float32(float32(src[i+2])*s) + b
-			dst[i+3] = float32(float32(src[i+3])*s) + b
-		}
-
-		for ; i < n; i++ {
-			dst[i] = float32(float32(src[i])*s) + b
-		}
-
-		return
-	}
-
-	i := 0
-	for ; i+3 < n; i += 4 {
-		v0 := float32(float32(src[i])*s) + b
-		v1 := float32(float32(src[i+1])*s) + b
-		v2 := float32(float32(src[i+2])*s) + b
-		v3 := float32(float32(src[i+3])*s) + b
-		if v0 < 0 {
-			v0 = 0
-		}
-
-		if v1 < 0 {
-			v1 = 0
-		}
-
-		if v2 < 0 {
-			v2 = 0
-		}
-
-		if v3 < 0 {
-			v3 = 0
-		}
-
-		dst[i], dst[i+1], dst[i+2], dst[i+3] = v0, v1, v2, v3
-	}
-
-	for ; i < n; i++ {
-		v := float32(float32(src[i])*s) + b
-		if v < 0 {
-			v = 0
-		}
-
-		dst[i] = v
-	}
+	quantEpilogueUniformChunk(src, dst, s, b, e.hasBias, e.relu)
 }
 
 func (e *quantEpilogue) applyRowPerCol(src []int32, dst []float32, colStart int) {

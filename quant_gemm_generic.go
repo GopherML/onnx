@@ -4,6 +4,8 @@ package onnx
 
 import "math"
 
+var quantHasSDOT = false
+
 func gemmMicro4x4Full(a, b []int16, kc int, out []int32, ldc int, addToC bool) {
 	var (
 		c00, c01, c02, c03 int32
@@ -209,5 +211,139 @@ func quantizeChunkFloat32ToUint8(xs []float32, ys []uint8, yScale, zpF32 float32
 
 	for ; i < m; i++ {
 		ys[i] = saturateUint8(math.RoundToEven(float64(xs[i]/yScale)) + zpF64)
+	}
+}
+
+func gemmMicro4x4SDOT(a, b []int8, k4 int, out []int32, ldc int, addToC bool) {
+	if k4 == 0 {
+		return
+	}
+
+	var acc [16]int32
+	if addToC {
+		for r := 0; r < 4; r++ {
+			copy(acc[r*4:r*4+4], out[r*ldc:r*ldc+4])
+		}
+	}
+
+	for kb := 0; kb < k4; kb++ {
+		aBlk := a[kb*16 : kb*16+16]
+		bBlk := b[kb*16 : kb*16+16]
+		for r := 0; r < 4; r++ {
+			a0, a1, a2, a3 := int32(aBlk[r*4]), int32(aBlk[r*4+1]), int32(aBlk[r*4+2]), int32(aBlk[r*4+3])
+			for c := 0; c < 4; c++ {
+				acc[r*4+c] += a0*int32(bBlk[c*4]) + a1*int32(bBlk[c*4+1]) + a2*int32(bBlk[c*4+2]) + a3*int32(bBlk[c*4+3])
+			}
+		}
+	}
+
+	for r := 0; r < 4; r++ {
+		copy(out[r*ldc:r*ldc+4], acc[r*4:r*4+4])
+	}
+}
+
+func gemmMicro4x8SDOT(a, b0, b1 []int8, k4 int, out []int32, ldc int, addToC bool) {
+	gemmMicro4x4SDOT(a, b0, k4, out, ldc, addToC)
+	gemmMicro4x4SDOT(a, b1, k4, out[4:], ldc, addToC)
+}
+
+func gemmMicro1x4SDOT(aRow, bPacked []int8, k4 int, out []int32, nCount int) {
+	var c0, c1, c2, c3 int32
+	for kb := 0; kb < k4; kb++ {
+		a0, a1, a2, a3 := int32(aRow[kb*4]), int32(aRow[kb*4+1]), int32(aRow[kb*4+2]), int32(aRow[kb*4+3])
+		bBlk := bPacked[kb*16 : kb*16+16]
+		c0 += a0*int32(bBlk[0]) + a1*int32(bBlk[1]) + a2*int32(bBlk[2]) + a3*int32(bBlk[3])
+		c1 += a0*int32(bBlk[4]) + a1*int32(bBlk[5]) + a2*int32(bBlk[6]) + a3*int32(bBlk[7])
+		c2 += a0*int32(bBlk[8]) + a1*int32(bBlk[9]) + a2*int32(bBlk[10]) + a3*int32(bBlk[11])
+		c3 += a0*int32(bBlk[12]) + a1*int32(bBlk[13]) + a2*int32(bBlk[14]) + a3*int32(bBlk[15])
+	}
+
+	switch nCount {
+	case 4:
+		_ = out[3]
+		out[0], out[1], out[2], out[3] = c0, c1, c2, c3
+	case 3:
+		_ = out[2]
+		out[0], out[1], out[2] = c0, c1, c2
+	case 2:
+		_ = out[1]
+		out[0], out[1] = c0, c1
+	case 1:
+		out[0] = c0
+	}
+}
+
+func quantEpilogueUniformChunk(src []int32, dst []float32, scale, bias float32, hasBias, relu bool) {
+	n := len(src)
+	if n == 0 {
+		return
+	}
+
+	_ = src[n-1]
+	_ = dst[n-1]
+	if !hasBias {
+		if !relu {
+			i := 0
+			for ; i+3 < n; i += 4 {
+				dst[i] = float32(src[i]) * scale
+				dst[i+1] = float32(src[i+1]) * scale
+				dst[i+2] = float32(src[i+2]) * scale
+				dst[i+3] = float32(src[i+3]) * scale
+			}
+
+			for ; i < n; i++ {
+				dst[i] = float32(src[i]) * scale
+			}
+
+			return
+		}
+
+		for i, v := range src {
+			x := float32(v) * scale
+			if x < 0 {
+				x = 0
+			}
+
+			dst[i] = x
+		}
+
+		return
+	}
+
+	if !relu {
+		i := 0
+		for ; i+3 < n; i += 4 {
+			dst[i] = float32(float32(src[i])*scale) + bias
+			dst[i+1] = float32(float32(src[i+1])*scale) + bias
+			dst[i+2] = float32(float32(src[i+2])*scale) + bias
+			dst[i+3] = float32(float32(src[i+3])*scale) + bias
+		}
+
+		for ; i < n; i++ {
+			dst[i] = float32(float32(src[i])*scale) + bias
+		}
+
+		return
+	}
+
+	for i, v := range src {
+		x := float32(float32(v)*scale) + bias
+		if x < 0 {
+			x = 0
+		}
+
+		dst[i] = x
+	}
+}
+
+func packRHSPanel4x4FullSDOT(r0, r1, r2, r3, dst []int8, blockStride, fullBlocks int) {
+	for jb := 0; jb < fullBlocks; jb++ {
+		c := jb * 4
+		d := dst[jb*blockStride : jb*blockStride+16]
+		_ = d[15]
+		d[0], d[1], d[2], d[3] = r0[c], r1[c], r2[c], r3[c]
+		d[4], d[5], d[6], d[7] = r0[c+1], r1[c+1], r2[c+1], r3[c+1]
+		d[8], d[9], d[10], d[11] = r0[c+2], r1[c+2], r2[c+2], r3[c+2]
+		d[12], d[13], d[14], d[15] = r0[c+3], r1[c+3], r2[c+3], r3[c+3]
 	}
 }

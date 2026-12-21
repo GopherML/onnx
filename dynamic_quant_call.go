@@ -504,33 +504,28 @@ func scanMinMaxFloat32(ctx context.Context, xVals []float32) (minOut, maxOut flo
 
 	pairs := make([]rangePair, workers)
 	chunk := (n + workers - 1) / workers
+	activeWorkers := (n + chunk - 1) / chunk
 	var (
-		wg       sync.WaitGroup
 		errOnce  sync.Once
 		firstErr error
 	)
 
-	for w := 0; w < workers; w++ {
-		start := w * chunk
+	defaultCPUWorkerPool.dispatch(activeWorkers, func(idx int) {
+		start := idx * chunk
 		if start >= n {
-			break
+			return
+		}
+
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			errOnce.Do(func() { firstErr = ctxErr })
+			return
 		}
 
 		end := min(start+chunk, n)
-		wg.Add(1)
-		go func(idx, s, e int) {
-			defer wg.Done()
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				errOnce.Do(func() { firstErr = ctxErr })
-				return
-			}
+		mn, mx := scanMinMaxChunk(xVals[start:end])
+		pairs[idx] = rangePair{minV: mn, maxV: mx}
+	})
 
-			mn, mx := scanMinMaxChunk(xVals[s:e])
-			pairs[idx] = rangePair{minV: mn, maxV: mx}
-		}(w, start, end)
-	}
-
-	wg.Wait()
 	if firstErr != nil {
 		return 0, 0, firstErr
 	}
@@ -936,6 +931,14 @@ func runPreparedMatMulIntegerEpilogue(
 	outVals []float32,
 	epilogue *quantEpilogue,
 ) (err error) {
+	if prepared.sdotValues != nil {
+		return runPreparedMatMulIntegerSDOTEpilogue(
+			ctx, aU8, aI8, aZP, prepared,
+			batchCount, outBatch, aStrides, bStrides,
+			m, k, n, outVals, epilogue,
+		)
+	}
+
 	aMatElems := m * k
 	outMatElems := m * n
 	bPacked := prepared.values
@@ -1089,6 +1092,14 @@ func runPreparedMatMulInteger(
 	m, k, n int,
 	outVals []int32,
 ) (err error) {
+	if prepared.sdotValues != nil {
+		return runPreparedMatMulIntegerSDOT(
+			ctx, aU8, aI8, aZP, prepared,
+			batchCount, outBatch, aStrides, bStrides,
+			m, k, n, outVals,
+		)
+	}
+
 	aMatElems := m * k
 	outMatElems := m * n
 	bPacked := prepared.values
@@ -1313,6 +1324,26 @@ func (c *dynamicQuantCall) runConvInteger(ctx context.Context) (outputs []*tenso
 		outH, outW = int(c.outShapes[0][2]), int(c.outShapes[0][3])
 	}
 
+	if c.prepared != nil && c.prepared.sdotValues != nil {
+		outVals := acquireInt32ScratchSlice(int(c.elements))
+		if err = runPreparedConvIntegerSDOT(
+			ctx, xU8, xI8, xZP, c.aType, c.prepared,
+			nBatch, inC, outC, cPerGroup, outPerGroup, groups,
+			inH, inW, kH, kW, outH, outW,
+			int(c.conv.Strides[0]), int(c.conv.Strides[1]),
+			int(c.conv.Dilations[0]), int(c.conv.Dilations[1]),
+			int(c.conv.Pads[0]), int(c.conv.Pads[1]),
+			isConvIntegerPointwise(c.aShape, c.bShape, c.outShapes[0], c.conv),
+			outVals,
+		); err != nil {
+			releaseInt32ScratchSlice(outVals)
+			return nil, nil, err
+		}
+
+		outExt := extValue{int32s: newOwnedPooledScalarTensor(Int32, c.outShapes[0], outVals)}
+		return nil, []extValue{outExt}, ctx.Err()
+	}
+
 	xTotal := nBatch * inC * inH * inW
 	xScratch, xBuf := acquireInt16Scratch(xTotal)
 	defer xScratch.release()
@@ -1486,6 +1517,29 @@ func (c *dynamicQuantCall) runConvIntegerFused(ctx context.Context, epilogue *qu
 		inH, inW = int(c.aShape[2]), int(c.aShape[3])
 		kH, kW = int(c.bShape[2]), int(c.bShape[3])
 		outH, outW = int(c.outShapes[0][2]), int(c.outShapes[0][3])
+	}
+
+	if c.prepared != nil && c.prepared.sdotValues != nil {
+		outVals := acquireFloat32ScratchSlice(int(c.elements))
+		defer releaseFloat32ScratchSlice(outVals)
+		if err = runPreparedConvIntegerSDOTEpilogue(
+			ctx, xU8, xI8, xZP, c.aType, c.prepared,
+			nBatch, inC, outC, cPerGroup, outPerGroup, groups,
+			inH, inW, kH, kW, outH, outW,
+			int(c.conv.Strides[0]), int(c.conv.Strides[1]),
+			int(c.conv.Dilations[0]), int(c.conv.Dilations[1]),
+			int(c.conv.Pads[0]), int(c.conv.Pads[1]),
+			isConvIntegerPointwise(c.aShape, c.bShape, c.outShapes[0], c.conv),
+			outVals, epilogue,
+		); err != nil {
+			return nil, err
+		}
+
+		if out, err = tensor.FromFloat32(c.outShapes[0], outVals); err != nil {
+			return nil, fmt.Errorf("construct fused ConvInteger output: %w", err)
+		}
+
+		return out, ctx.Err()
 	}
 
 	xTotal := nBatch * inC * inH * inW
@@ -2083,41 +2137,4 @@ func batchOffsets(batchIdx int, outBatch []int64, aStrides, bStrides []int) (aOf
 	}
 
 	return aOff, bOff
-}
-
-func runParallelRows(ctx context.Context, workers, total int, fn func(start, end int) error) (err error) {
-	if workers <= 1 || total <= 1 {
-		return fn(0, total)
-	}
-
-	var (
-		wg       sync.WaitGroup
-		errOnce  sync.Once
-		firstErr error
-	)
-
-	chunk := (total + workers - 1) / workers
-	for w := 0; w < workers; w++ {
-		start := w * chunk
-		if start >= total {
-			break
-		}
-
-		end := min(start+chunk, total)
-		wg.Add(1)
-		go func(s, e int) {
-			defer wg.Done()
-			if ctx.Err() != nil {
-				errOnce.Do(func() { firstErr = ctx.Err() })
-				return
-			}
-
-			if callErr := fn(s, e); callErr != nil {
-				errOnce.Do(func() { firstErr = callErr })
-			}
-		}(start, end)
-	}
-
-	wg.Wait()
-	return firstErr
 }
