@@ -989,3 +989,326 @@ func TestDecodeInt8AndUint8(t *testing.T) {
 		})
 	}
 }
+
+func TestTensorDecoderUnsupportedTypePreservesUsage(t *testing.T) {
+	ctx := context.Background()
+
+	type testcase struct {
+		name     string
+		wire     *onnxpb.TensorProto
+		useValue bool
+		external bool
+	}
+
+	tests := []testcase{
+		{
+			name: "decode_bool",
+			wire: &onnxpb.TensorProto{
+				Name:     proto.String("b"),
+				DataType: proto.Int32(int32(onnxpb.TensorProto_BOOL)),
+				Dims:     []int64{2},
+				RawData:  []byte{0, 1},
+			},
+		},
+		{
+			name: "decode_int32",
+			wire: &onnxpb.TensorProto{
+				Name:      proto.String("i32"),
+				DataType:  proto.Int32(int32(onnxpb.TensorProto_INT32)),
+				Dims:      []int64{2},
+				Int32Data: []int32{10, 20},
+			},
+		},
+		{
+			name: "decode_float16",
+			wire: &onnxpb.TensorProto{
+				Name:     proto.String("f16"),
+				DataType: proto.Int32(int32(onnxpb.TensorProto_FLOAT16)),
+				Dims:     []int64{2},
+				RawData:  []byte{0x00, 0x3c, 0x00, 0x40},
+			},
+		},
+		{
+			name: "decode_int8",
+			wire: &onnxpb.TensorProto{
+				Name:     proto.String("i8"),
+				DataType: proto.Int32(int32(onnxpb.TensorProto_INT8)),
+				Dims:     []int64{2},
+				RawData:  []byte{0x80, 0x7f},
+			},
+		},
+		{
+			name: "decode_uint8",
+			wire: &onnxpb.TensorProto{
+				Name:     proto.String("u8"),
+				DataType: proto.Int32(int32(onnxpb.TensorProto_UINT8)),
+				Dims:     []int64{2},
+				RawData:  []byte{1, 2},
+			},
+		},
+		{
+			name: "decode_uint8_external",
+			wire: &onnxpb.TensorProto{
+				Name:         proto.String("u8_ext"),
+				DataType:     proto.Int32(int32(onnxpb.TensorProto_UINT8)),
+				Dims:         []int64{2},
+				DataLocation: onnxpb.TensorProto_EXTERNAL.Enum(),
+				ExternalData: []*onnxpb.StringStringEntryProto{
+					{Key: proto.String("location"), Value: proto.String("weights.bin")},
+					{Key: proto.String("offset"), Value: proto.String("0")},
+					{Key: proto.String("length"), Value: proto.String("2")},
+				},
+			},
+			external: true,
+		},
+		{
+			name: "decode_value_int32",
+			wire: &onnxpb.TensorProto{
+				Name:     proto.String("i32_val"),
+				DataType: proto.Int32(int32(onnxpb.TensorProto_INT32)),
+				Dims:     []int64{2},
+				RawData:  []byte{1, 0, 0, 0, 2, 0, 0, 0},
+			},
+			useValue: true,
+		},
+		{
+			name: "decode_value_float16",
+			wire: &onnxpb.TensorProto{
+				Name:      proto.String("f16_val"),
+				DataType:  proto.Int32(int32(onnxpb.TensorProto_FLOAT16)),
+				Dims:      []int64{2},
+				Int32Data: []int32{0x3c00, 0x4000},
+			},
+			useValue: true,
+		},
+		{
+			name: "decode_value_int8",
+			wire: &onnxpb.TensorProto{
+				Name:      proto.String("i8_val"),
+				DataType:  proto.Int32(int32(onnxpb.TensorProto_INT8)),
+				Dims:      []int64{2},
+				Int32Data: []int32{-1, 1},
+			},
+			useValue: true,
+		},
+		{
+			name: "decode_value_uint8",
+			wire: &onnxpb.TensorProto{
+				Name:     proto.String("u8_val"),
+				DataType: proto.Int32(int32(onnxpb.TensorProto_UINT8)),
+				Dims:     []int64{2},
+				RawData:  []byte{3, 4},
+			},
+			useValue: true,
+		},
+		{
+			name: "decode_value_uint8_external",
+			wire: &onnxpb.TensorProto{
+				Name:         proto.String("u8_val_ext"),
+				DataType:     proto.Int32(int32(onnxpb.TensorProto_UINT8)),
+				Dims:         []int64{2},
+				DataLocation: onnxpb.TensorProto_EXTERNAL.Enum(),
+				ExternalData: []*onnxpb.StringStringEntryProto{
+					{Key: proto.String("location"), Value: proto.String("weights.bin")},
+					{Key: proto.String("offset"), Value: proto.String("0")},
+					{Key: proto.String("length"), Value: proto.String("2")},
+				},
+			},
+			useValue: true,
+			external: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var (
+				resolver *rangeResolver
+				decoder  *TensorDecoder
+				err      error
+			)
+
+			if tt.external {
+				resolver = &rangeResolver{reader: &rangeReader{data: []byte{1, 2}}}
+				decoder, err = NewTensorDecoderWithResolver(ctx, tt.wire, 16, TensorLimits{}, resolver)
+			} else {
+				decoder, err = NewTensorDecoder(ctx, tt.wire, 16, TensorLimits{})
+			}
+
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			beforeLoad, beforeOwned := decoder.Usage()
+			if tt.useValue {
+				numeric, shape, bools, decodeErr := decoder.DecodeValue(ctx, tt.wire)
+				if numeric != nil || shape != nil || bools != nil || !errors.Is(decodeErr, ErrUnsupported) {
+					t.Fatalf("DecodeValue = (%v, %v, %v), err = %v; want nil, ErrUnsupported", numeric, shape, bools, decodeErr)
+				}
+			} else {
+				numeric, decodeErr := decoder.Decode(ctx, tt.wire)
+				if numeric != nil || !errors.Is(decodeErr, ErrUnsupported) {
+					t.Fatalf("Decode = %v, err = %v; want nil, ErrUnsupported", numeric, decodeErr)
+				}
+			}
+
+			if load, owned := decoder.Usage(); load != beforeLoad || owned != beforeOwned {
+				t.Fatalf("Usage changed on ErrUnsupported: got (%d, %d), want (%d, %d)", load, owned, beforeLoad, beforeOwned)
+			}
+
+			if resolver != nil && resolver.calls != 0 {
+				t.Fatalf("external resolver called %d times on ErrUnsupported, want 0", resolver.calls)
+			}
+		})
+	}
+}
+
+func TestTensorDecoderMaterialize(t *testing.T) {
+	ctx := context.Background()
+	wire := &onnxpb.TensorProto{DataType: proto.Int32(1), FloatData: []float32{1}}
+
+	t.Run("success_float32_and_int64", func(t *testing.T) {
+		decoder, err := NewTensorDecoder(ctx, wire, 8, TensorLimits{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		beforeLoad, beforeOwned := decoder.Usage()
+
+		fScalar, err := decoder.Materialize(ctx, nil, []float32{2.5}, nil, tensor.Float32)
+		if err != nil {
+			t.Fatalf("Materialize float32 scalar: %v", err)
+		}
+
+		if got, err := fScalar.Float32Values(); err != nil || !reflect.DeepEqual(got, []float32{2.5}) {
+			t.Fatalf("float32 scalar values = %v, err = %v", got, err)
+		}
+
+		iMat, err := decoder.Materialize(ctx, []int64{2, 2}, nil, []int64{10, -20, 30, -40}, tensor.Int64)
+		if err != nil {
+			t.Fatalf("Materialize int64 2x2: %v", err)
+		}
+
+		if !reflect.DeepEqual(iMat.Shape(), []int64{2, 2}) {
+			t.Fatalf("int64 shape = %v, want [2 2]", iMat.Shape())
+		}
+
+		if got, err := iMat.Int64Values(); err != nil || !reflect.DeepEqual(got, []int64{10, -20, 30, -40}) {
+			t.Fatalf("int64 values = %v, err = %v", got, err)
+		}
+
+		load, owned := decoder.Usage()
+		if load != beforeLoad+4+32 || owned != beforeOwned+4+32 {
+			t.Fatalf("Usage = (%d, %d), want (%d, %d)", load, owned, beforeLoad+36, beforeOwned+36)
+		}
+	})
+
+	t.Run("errors_and_limits_preserve_usage", func(t *testing.T) {
+		var nilDecoder *TensorDecoder
+		if out, err := nilDecoder.Materialize(ctx, nil, []float32{1}, nil, tensor.Float32); out != nil || !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("nil decoder = %v, %v", out, err)
+		}
+
+		if out, err := (&TensorDecoder{}).Materialize(ctx, nil, []float32{1}, nil, tensor.Float32); out != nil || !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("zero decoder = %v, %v", out, err)
+		}
+
+		decoder, err := NewTensorDecoder(ctx, wire, 0, TensorLimits{MaxInitializerBytes: 12, MaxLoadBytes: 24})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if out, err := decoder.Materialize(nil, nil, []float32{1}, nil, tensor.Float32); out != nil || !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("nil ctx = %v, %v", out, err)
+		}
+
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		if out, err := decoder.Materialize(cancelled, nil, []float32{1}, nil, tensor.Float32); out != nil || !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled ctx = %v, %v", out, err)
+		}
+
+		beforeLoad, beforeOwned := decoder.Usage()
+		tests := []struct {
+			name     string
+			shape    []int64
+			floats   []float32
+			integers []int64
+			dtype    tensor.DataType
+			wantErr  error
+		}{
+			{"unsupported_bool", []int64{1}, nil, nil, Bool, ErrUnsupported},
+			{"negative_dim", []int64{-1}, []float32{1}, nil, tensor.Float32, ErrInvalidTensor},
+			{"count_mismatch", []int64{2}, []float32{1}, nil, tensor.Float32, ErrInvalidTensor},
+			{"initializer_limit", []int64{4}, []float32{1, 2, 3, 4}, nil, tensor.Float32, ErrLimit},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				out, matErr := decoder.Materialize(ctx, tc.shape, tc.floats, tc.integers, tc.dtype)
+				if out != nil || !errors.Is(matErr, tc.wantErr) {
+					t.Fatalf("Materialize = %v, %v; want nil, %v", out, matErr, tc.wantErr)
+				}
+
+				if load, owned := decoder.Usage(); load != beforeLoad || owned != beforeOwned {
+					t.Fatalf("Usage changed on error: (%d, %d) != (%d, %d)", load, owned, beforeLoad, beforeOwned)
+				}
+			})
+		}
+
+		// Also cover MaxLoadBytes limit specifically while MaxInitializerBytes still has room.
+		loadLimited, err := NewTensorDecoder(ctx, wire, 8, TensorLimits{MaxLoadBytes: 18, MaxInitializerBytes: 64})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		bLoad, bOwned := loadLimited.Usage()
+		if out, err := loadLimited.Materialize(ctx, []int64{2}, []float32{1, 2}, nil, tensor.Float32); out != nil || !errors.Is(err, ErrLimit) {
+			t.Fatalf("load limit = %v, %v; want ErrLimit", out, err)
+		}
+
+		if load, owned := loadLimited.Usage(); load != bLoad || owned != bOwned {
+			t.Fatalf("load-limited Usage changed: (%d, %d) != (%d, %d)", load, owned, bLoad, bOwned)
+		}
+	})
+}
+
+func TestValidateShapeAndResolverErrors(t *testing.T) {
+	maxIdx := int64(int(^uint(0) >> 1))
+	tests := []struct {
+		name      string
+		shape     []int64
+		dtype     tensor.DataType
+		wantElems int64
+		wantBytes int64
+		wantErr   bool
+	}{
+		{"empty_uint8", []int64{2, 0, 3}, Uint8, 0, 0, false},
+		{"empty_float16", []int64{0, 4}, Float16, 0, 0, false},
+		{"empty_int32", []int64{3, 0}, Int32, 0, 0, false},
+		{"negative_dim", []int64{2, -1}, Int8, 0, 0, true},
+		{"product_overflow", []int64{maxIdx, 2}, Bool, 0, 0, true},
+		{"float16_byte_overflow", []int64{maxIdx/2 + 1}, Float16, 0, 0, true},
+		{"int32_byte_overflow", []int64{maxIdx/4 + 1}, Int32, 0, 0, true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			elems, bytes, err := ValidateShape(tc.shape, tc.dtype)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("ValidateShape(%v, %v) succeeded (%d, %d), want error", tc.shape, tc.dtype, elems, bytes)
+				}
+
+				return
+			}
+
+			if err != nil || elems != tc.wantElems || bytes != tc.wantBytes {
+				t.Fatalf("ValidateShape = (%d, %d, %v), want (%d, %d, nil)", elems, bytes, err, tc.wantElems, tc.wantBytes)
+			}
+		})
+	}
+
+	if dec, err := NewTensorDecoderWithResolver(nil, &onnxpb.TensorProto{}, 0, TensorLimits{}, nil); dec != nil || !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("NewTensorDecoderWithResolver(nil ctx) = %v, %v; want ErrInvalidArgument", dec, err)
+	}
+}

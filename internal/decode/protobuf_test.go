@@ -309,4 +309,8 @@ func TestInvalidDecoderArguments(t *testing.T) {
 			}
 		})
 	}
+
+	if value, err := ReadTensor(context.Background(), nil, Limits{}); value != nil || !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("ReadTensor(nil) = %v, %v; want ErrInvalidArgument", value, err)
+	}
 }

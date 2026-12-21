@@ -83,4 +83,40 @@ func TestTensorDecoderCancellationBoundaries(t *testing.T) {
 	if value, err := NewTensorDecoder(ctx, wire, 0, TensorLimits{}); value != nil || !errors.Is(err, context.Canceled) {
 		t.Fatalf("payload traversal cancellation: %v, %v", value, err)
 	}
+
+	typedTests := []struct {
+		name string
+		wire *onnxpb.TensorProto
+	}{
+		{"bool_raw", &onnxpb.TensorProto{DataType: proto.Int32(int32(onnxpb.TensorProto_BOOL)), Dims: []int64{2048}, RawData: make([]byte, 2048)}},
+		{"bool_int32", &onnxpb.TensorProto{DataType: proto.Int32(int32(onnxpb.TensorProto_BOOL)), Dims: []int64{2048}, Int32Data: make([]int32, 2048)}},
+		{"int32_raw", &onnxpb.TensorProto{DataType: proto.Int32(int32(onnxpb.TensorProto_INT32)), Dims: []int64{2048}, RawData: make([]byte, 2048*4)}},
+		{"int32_typed", &onnxpb.TensorProto{DataType: proto.Int32(int32(onnxpb.TensorProto_INT32)), Dims: []int64{2048}, Int32Data: make([]int32, 2048)}},
+		{"float16_raw", &onnxpb.TensorProto{DataType: proto.Int32(int32(onnxpb.TensorProto_FLOAT16)), Dims: []int64{2048}, RawData: make([]byte, 2048*2)}},
+		{"float16_typed", &onnxpb.TensorProto{DataType: proto.Int32(int32(onnxpb.TensorProto_FLOAT16)), Dims: []int64{2048}, Int32Data: make([]int32, 2048)}},
+		{"int8_raw", &onnxpb.TensorProto{DataType: proto.Int32(int32(onnxpb.TensorProto_INT8)), Dims: []int64{2048}, RawData: make([]byte, 2048)}},
+		{"int8_typed", &onnxpb.TensorProto{DataType: proto.Int32(int32(onnxpb.TensorProto_INT8)), Dims: []int64{2048}, Int32Data: make([]int32, 2048)}},
+		{"uint8_raw", &onnxpb.TensorProto{DataType: proto.Int32(int32(onnxpb.TensorProto_UINT8)), Dims: []int64{2048}, RawData: make([]byte, 2048)}},
+		{"uint8_typed", &onnxpb.TensorProto{DataType: proto.Int32(int32(onnxpb.TensorProto_UINT8)), Dims: []int64{2048}, Int32Data: make([]int32, 2048)}},
+	}
+
+	for _, tc := range typedTests {
+		t.Run("DecodeTensor_cancel_"+tc.name, func(t *testing.T) {
+			decoder, err := NewTensorDecoder(context.Background(), tc.wire, 0, TensorLimits{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			beforeLoad, beforeOwned := decoder.Usage()
+			cancelCtx := newCancelContext(3)
+			defer cancelCtx.cancel()
+			if _, err = decoder.DecodeTensor(cancelCtx, tc.wire); !errors.Is(err, context.Canceled) {
+				t.Fatalf("DecodeTensor error = %v, want context.Canceled", err)
+			}
+
+			if load, owned := decoder.Usage(); load != beforeLoad || owned != beforeOwned {
+				t.Fatalf("cancelled DecodeTensor changed usage: (%d, %d) != (%d, %d)", load, owned, beforeLoad, beforeOwned)
+			}
+		})
+	}
 }
