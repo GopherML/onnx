@@ -7,7 +7,6 @@ import (
 	"math"
 	"runtime"
 	"slices"
-	"sync"
 
 	"github.com/GopherML/neuralnetwork/tensor"
 	"github.com/GopherML/onnx/internal/operators"
@@ -908,24 +907,16 @@ func parallelUnaryFloat32(n int, fn func(start, end int)) {
 		return
 	}
 
-	var (
-		chunk = (n + workers - 1) / workers
-		wg    sync.WaitGroup
-	)
-	for w := 1; w < workers; w++ {
+	chunk := (n + workers - 1) / workers
+	activeWorkers := (n + chunk - 1) / chunk
+	defaultCPUWorkerPool.dispatch(activeWorkers, func(w int) {
 		start := w * chunk
 		if start >= n {
-			break
+			return
 		}
-		end := min(start+chunk, n)
-		wg.Add(1)
-		go func(s, e int) {
-			defer wg.Done()
-			fn(s, e)
-		}(start, end)
-	}
-	fn(0, min(chunk, n))
-	wg.Wait()
+
+		fn(start, min(start+chunk, n))
+	})
 }
 
 func (c *numericalCall) runClip(ctx context.Context, destination *tensor.Tensor) (out *tensor.Tensor, err error) {

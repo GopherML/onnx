@@ -131,39 +131,6 @@ func quantWorkers(maxWork int) (workers int) {
 	return min(capWorkers, maxWork)
 }
 
-func runParallelSteal(ctx context.Context, workers, total int, workerFn func(next *atomic.Int64) error) (err error) {
-	if workers <= 1 || total <= 1 {
-		var next atomic.Int64
-		return workerFn(&next)
-	}
-
-	var (
-		next     atomic.Int64
-		wg       sync.WaitGroup
-		errOnce  sync.Once
-		firstErr error
-	)
-
-	workers = min(workers, total)
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				errOnce.Do(func() { firstErr = ctxErr })
-				return
-			}
-
-			if callErr := workerFn(&next); callErr != nil {
-				errOnce.Do(func() { firstErr = callErr })
-			}
-		}()
-	}
-
-	wg.Wait()
-	return firstErr
-}
-
 func packMatMulAInt16[T uint8 | int8](
 	ctx context.Context,
 	src []T,

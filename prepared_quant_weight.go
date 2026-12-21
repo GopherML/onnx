@@ -36,6 +36,33 @@ func newPreparedMatMulQuantWeight(
 	}
 
 	nBlocks := (nDim + quantGemmTile - 1) / quantGemmTile
+	var w preparedQuantWeight
+	w.operator = "MatMulInteger"
+	w.dataType = dataType
+	w.kDim = kDim
+	w.nDim = nDim
+	w.packedBlocks = nBlocks
+
+	if quantHasSDOT {
+		k4 := (kDim + 3) / 4
+		sdotStride := nBlocks * k4 * 16
+		sdotPacked := make([]int8, batchCount*sdotStride)
+		colSums := make([]int32, batchCount*nDim)
+		if bU8 != nil {
+			packMatMulBInt8SDOT(bU8, true, batchCount, kDim, nDim, sdotPacked, colSums)
+		} else {
+			packMatMulBInt8SDOT(bI8, false, batchCount, kDim, nDim, sdotPacked, colSums)
+		}
+
+		effZP, hasNonZero := buildEffectiveZeroPoints(dataType, bZP)
+		w.sdotValues = sdotPacked
+		w.sdotSums = colSums
+		w.sdotEffZP = effZP
+		w.sdotHasNonZeroZP = hasNonZero
+		w.sdotBlockStride = sdotStride
+		return &w
+	}
+
 	batchStride := nBlocks * kDim * quantGemmTile
 	packed := make([]int16, batchCount*batchStride)
 	if bU8 != nil {
@@ -44,13 +71,7 @@ func newPreparedMatMulQuantWeight(
 		packMatMulBInt16(bI8, bZP, batchCount, kDim, nDim, packed)
 	}
 
-	var w preparedQuantWeight
-	w.operator = "MatMulInteger"
-	w.dataType = dataType
 	w.values = packed
-	w.kDim = kDim
-	w.nDim = nDim
-	w.packedBlocks = nBlocks
 	w.blockStride = batchStride
 	return &w
 }
@@ -80,6 +101,34 @@ func newPreparedConvQuantWeight(
 		mBlocks     int
 		groupStride int
 	)
+
+	if outPerGroup != 1 && quantHasSDOT {
+		mBlocks = (outPerGroup + quantGemmTile - 1) / quantGemmTile
+		k4 := (kDim + 3) / 4
+		sdotStride := mBlocks * k4 * 16
+		sdotPacked := make([]int8, groups*sdotStride)
+		rowSums := make([]int32, outC)
+		if wU8 != nil {
+			packConvWInt8SDOT(wU8, true, groups, outPerGroup, kDim, sdotPacked, rowSums)
+		} else {
+			packConvWInt8SDOT(wI8, false, groups, outPerGroup, kDim, sdotPacked, rowSums)
+		}
+
+		effZP, hasNonZero := buildEffectiveZeroPoints(dataType, wZP)
+		var w preparedQuantWeight
+		w.operator = "ConvInteger"
+		w.dataType = dataType
+		w.sdotValues = sdotPacked
+		w.sdotSums = rowSums
+		w.sdotEffZP = effZP
+		w.sdotHasNonZeroZP = hasNonZero
+		w.sdotBlockStride = sdotStride
+		w.mDim = outPerGroup
+		w.kDim = kDim
+		w.groups = groups
+		w.packedBlocks = mBlocks
+		return &w
+	}
 
 	if outPerGroup == 1 {
 		packed = make([]int16, outC*kDim)
@@ -111,18 +160,23 @@ func newPreparedConvQuantWeight(
 }
 
 // preparedQuantWeight stores load-time zero-point-shifted and packed int16
-// weights for MatMulInteger and ConvInteger CPU execution.
+// (or int8 SDOT) weights for MatMulInteger and ConvInteger CPU execution.
 type preparedQuantWeight struct {
-	operator     string
-	dataType     DataType
-	values       []int16
-	mDim         int
-	kDim         int
-	nDim         int
-	groups       int
-	packedBlocks int
-	blockStride  int
-	flat         bool
+	operator         string
+	dataType         DataType
+	values           []int16
+	sdotValues       []int8
+	sdotSums         []int32
+	sdotEffZP        []int32
+	sdotHasNonZeroZP bool
+	sdotBlockStride  int
+	mDim             int
+	kDim             int
+	nDim             int
+	groups           int
+	packedBlocks     int
+	blockStride      int
+	flat             bool
 }
 
 func packMatMulBInt16[T uint8 | int8](
