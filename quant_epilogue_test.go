@@ -6,6 +6,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/GopherML/neuralnetwork/tensor"
 	"github.com/GopherML/onnx/internal/onnxpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -266,6 +267,17 @@ func Test_CPUQuantEpilogue_ConvInteger(t *testing.T) {
 			biasShape:  []int64{1, 8, 1, 1},
 			biasVals:   []float32{-0.2, 0.1, -0.3, 0.4, 0.0, -0.1, 0.2, -0.4},
 			withRelu:   true,
+		},
+		{
+			name:       "conv2d_scalar_scale_no_bias_no_relu_odd_spatial",
+			xShape:     []int64{1, 4, 5, 5},
+			wShape:     []int64{6, 4, 3, 3},
+			groups:     1,
+			pads:       []int64{1, 1, 1, 1},
+			strides:    []int64{1, 1},
+			scaleShape: nil,
+			scaleVals:  []float32{0.02},
+			withRelu:   false,
 		},
 	}
 
@@ -710,4 +722,356 @@ func Test_CPUQuantEpilogue_Guards(t *testing.T) {
 
 		assertQuantEpilogueParity(t, modelProto, map[string]*Tensor{"x": xTensor, "dyn_scale": scaleTensor}, 1, false, false)
 	})
+}
+
+func Test_CPUQuantEpilogue_MatMulInteger_Variants(t *testing.T) {
+	type testcase struct {
+		name       string
+		xShape     []int64
+		wShape     []int64
+		dynamicB   bool
+		scaleShape []int64
+		scaleVals  []float32
+		biasShape  []int64
+		biasVals   []float32
+		withRelu   bool
+	}
+
+	tests := []testcase{
+		{
+			name:       "scalar_scale_no_bias_no_relu",
+			xShape:     []int64{3, 8},
+			wShape:     []int64{8, 7},
+			scaleShape: nil,
+			scaleVals:  []float32{0.04},
+			withRelu:   false,
+		},
+		{
+			name:       "scalar_scale_scalar_bias_relu",
+			xShape:     []int64{3, 8},
+			wShape:     []int64{8, 7},
+			scaleShape: []int64{1},
+			scaleVals:  []float32{0.04},
+			biasShape:  nil,
+			biasVals:   []float32{-0.2},
+			withRelu:   true,
+		},
+		{
+			name:       "scalar_scale_per_col_bias_no_relu",
+			xShape:     []int64{3, 8},
+			wShape:     []int64{8, 7},
+			scaleShape: nil,
+			scaleVals:  []float32{0.03},
+			biasShape:  []int64{7},
+			biasVals:   []float32{-0.3, 0.1, -0.2, 0.4, 0.0, -0.1, 0.2},
+			withRelu:   false,
+		},
+		{
+			name:       "scalar_scale_per_col_bias_relu",
+			xShape:     []int64{3, 8},
+			wShape:     []int64{8, 7},
+			scaleShape: nil,
+			scaleVals:  []float32{0.03},
+			biasShape:  []int64{1, 7},
+			biasVals:   []float32{-0.3, 0.1, -0.2, 0.4, 0.0, -0.1, 0.2},
+			withRelu:   true,
+		},
+		{
+			name:       "per_col_scale_no_bias_no_relu",
+			xShape:     []int64{3, 8},
+			wShape:     []int64{8, 7},
+			scaleShape: []int64{7},
+			scaleVals:  []float32{0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07},
+			withRelu:   false,
+		},
+		{
+			name:       "per_col_scale_no_bias_relu",
+			xShape:     []int64{3, 8},
+			wShape:     []int64{8, 7},
+			scaleShape: []int64{7},
+			scaleVals:  []float32{0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07},
+			withRelu:   true,
+		},
+		{
+			name:       "per_col_scale_scalar_bias_no_relu",
+			xShape:     []int64{3, 8},
+			wShape:     []int64{8, 7},
+			scaleShape: []int64{7},
+			scaleVals:  []float32{0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07},
+			biasShape:  nil,
+			biasVals:   []float32{-0.25},
+			withRelu:   false,
+		},
+		{
+			name:       "per_col_scale_scalar_bias_relu",
+			xShape:     []int64{3, 8},
+			wShape:     []int64{8, 7},
+			scaleShape: []int64{7},
+			scaleVals:  []float32{0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07},
+			biasShape:  []int64{1},
+			biasVals:   []float32{-0.25},
+			withRelu:   true,
+		},
+		{
+			name:       "dynamic_b_packed_4x4_epilogue",
+			xShape:     []int64{8, 32},
+			wShape:     []int64{32, 20},
+			dynamicB:   true,
+			scaleShape: []int64{20},
+			scaleVals:  []float32{0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.09, 0.10, 0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08, 0.09, 0.10},
+			biasShape:  []int64{20},
+			biasVals:   []float32{-0.5, 0.1, -0.2, 0.3, -0.4, 0.2, 0.0, -0.1, 0.4, -0.3, -0.5, 0.1, -0.2, 0.3, -0.4, 0.2, 0.0, -0.1, 0.4, -0.3},
+			withRelu:   true,
+		},
+		{
+			name:       "wide_m1_parallel_n_epilogue",
+			xShape:     []int64{1, 1024},
+			wShape:     []int64{1024, 96},
+			dynamicB:   true,
+			scaleShape: nil,
+			scaleVals:  []float32{0.02},
+			biasShape:  nil,
+			biasVals:   []float32{-0.1},
+			withRelu:   true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			xElems := tt.xShape[0] * tt.xShape[1]
+			xVals := make([]float32, xElems)
+			for i := range xVals {
+				xVals[i] = float32((i%17)-8) * 0.25
+			}
+
+			wElems := tt.wShape[0] * tt.wShape[1]
+			wVals := make([]int8, wElems)
+			for i := range wVals {
+				wVals[i] = int8((i % 13) - 6)
+			}
+
+			inits := []*onnxpb.TensorProto{
+				quantEpilogueInt8Initializer("w_zp", nil, []int8{0}),
+				quantEpilogueFloat32Initializer("w_scale", tt.scaleShape, tt.scaleVals),
+			}
+
+			graphInputs := []*onnxpb.ValueInfoProto{quantEpilogueValueInfo("x", 1, tt.xShape)}
+			inputs := make(map[string]*Tensor)
+
+			xTensor, err := NewFloat32(tt.xShape, xVals)
+			if err != nil {
+				t.Fatalf("NewFloat32: %v", err)
+			}
+
+			inputs["x"] = xTensor
+
+			if tt.dynamicB {
+				graphInputs = append(graphInputs, quantEpilogueValueInfo("w", 3, tt.wShape))
+				wTensor, wErr := NewInt8(tt.wShape, wVals)
+				if wErr != nil {
+					t.Fatalf("NewInt8: %v", wErr)
+				}
+
+				inputs["w"] = wTensor
+			} else {
+				inits = append(inits, quantEpilogueInt8Initializer("w", tt.wShape, wVals))
+			}
+
+			nodes := []*onnxpb.NodeProto{
+				{Name: proto.String("dql"), OpType: proto.String("DynamicQuantizeLinear"), Input: []string{"x"}, Output: []string{"x_q", "x_scale", "x_zp"}},
+				{Name: proto.String("scale_mul"), OpType: proto.String("Mul"), Input: []string{"x_scale", "w_scale"}, Output: []string{"comb_scale"}},
+				{Name: proto.String("mm"), OpType: proto.String("MatMulInteger"), Input: []string{"x_q", "w", "x_zp", "w_zp"}, Output: []string{"y_i32"}},
+				{
+					Name: proto.String("cast"), OpType: proto.String("Cast"), Input: []string{"y_i32"}, Output: []string{"y_f32"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)}},
+				},
+			}
+
+			curOut := "y_mul"
+			nodes = append(nodes, &onnxpb.NodeProto{
+				Name: proto.String("mul"), OpType: proto.String("Mul"), Input: []string{"y_f32", "comb_scale"}, Output: []string{curOut},
+			})
+
+			hasBias := len(tt.biasVals) > 0
+			if hasBias {
+				inits = append(inits, quantEpilogueFloat32Initializer("bias", tt.biasShape, tt.biasVals))
+				curOut = "y_add"
+				nodes = append(nodes, &onnxpb.NodeProto{
+					Name: proto.String("add"), OpType: proto.String("Add"), Input: []string{"y_mul", "bias"}, Output: []string{curOut},
+				})
+			}
+
+			if tt.withRelu {
+				nodes = append(nodes, &onnxpb.NodeProto{
+					Name: proto.String("relu"), OpType: proto.String("Relu"), Input: []string{curOut}, Output: []string{"y"},
+				})
+			} else {
+				nodes[len(nodes)-1].Output[0] = "y"
+			}
+
+			modelProto := buildDynamicQuantGraphModel(
+				13,
+				graphInputs,
+				[]*onnxpb.ValueInfoProto{quantEpilogueValueInfo("y", 1, nil)},
+				inits,
+				nodes,
+			)
+
+			assertQuantEpilogueParity(t, modelProto, inputs, 1, hasBias, tt.withRelu)
+		})
+	}
+
+	t.Run("zero_k_and_zero_m_epilogue", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			xShape []int64
+			wShape []int64
+		}{
+			{"zero_k", []int64{2, 0}, []int64{0, 5}},
+			{"zero_m", []int64{0, 4}, []int64{4, 5}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				xTensor, xErr := NewInt8(tc.xShape, nil)
+				if xErr != nil {
+					t.Fatal(xErr)
+				}
+
+				wVals := make([]int8, tc.wShape[0]*tc.wShape[1])
+				modelProto := buildDynamicQuantGraphModel(
+					13,
+					[]*onnxpb.ValueInfoProto{quantEpilogueValueInfo("x", 3, tc.xShape)},
+					[]*onnxpb.ValueInfoProto{quantEpilogueValueInfo("y", 1, nil)},
+					[]*onnxpb.TensorProto{
+						quantEpilogueInt8Initializer("w", tc.wShape, wVals),
+						quantEpilogueFloat32Initializer("scale", []int64{5}, []float32{0.1, 0.2, 0.3, 0.4, 0.5}),
+						quantEpilogueFloat32Initializer("bias", []int64{5}, []float32{-0.5, 0.25, -0.1, 0.4, 0.0}),
+					},
+					[]*onnxpb.NodeProto{
+						{Name: proto.String("mm"), OpType: proto.String("MatMulInteger"), Input: []string{"x", "w"}, Output: []string{"y_i32"}},
+						{
+							Name: proto.String("cast"), OpType: proto.String("Cast"), Input: []string{"y_i32"}, Output: []string{"y_f32"},
+							Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)}},
+						},
+						{Name: proto.String("mul"), OpType: proto.String("Mul"), Input: []string{"y_f32", "scale"}, Output: []string{"y_mul"}},
+						{Name: proto.String("add"), OpType: proto.String("Add"), Input: []string{"y_mul", "bias"}, Output: []string{"y_add"}},
+						{Name: proto.String("relu"), OpType: proto.String("Relu"), Input: []string{"y_add"}, Output: []string{"y"}},
+					},
+				)
+
+				assertQuantEpilogueParity(t, modelProto, map[string]*Tensor{"x": xTensor}, 1, true, true)
+			})
+		}
+	})
+}
+
+func Test_CPUQuantEpilogue_Helpers(t *testing.T) {
+	fScalar, err := tensor.FromFloat32(nil, []float32{0.5})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fEmpty, err := tensor.FromFloat32([]int64{0}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	iScalar, err := tensor.FromInt64(nil, []int64{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fVec3, err := tensor.FromFloat32([]int64{3}, []float32{1, 2, 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type epilogueGuardCase struct {
+		name        string
+		op          string
+		outShape    []int64
+		rightVector bool
+		scale       *tensor.Tensor
+		bias        *tensor.Tensor
+	}
+
+	cases := []epilogueGuardCase{
+		{"nil_scale", "MatMulInteger", []int64{2, 3}, false, nil, nil},
+		{"non_float32_scale", "MatMulInteger", []int64{2, 3}, false, iScalar, nil},
+		{"scale_shape_mismatch", "MatMulInteger", []int64{2, 4}, false, fVec3, fScalar},
+		{"empty_scale", "MatMulInteger", []int64{0, 3}, false, fEmpty, nil},
+		{"non_float32_bias", "MatMulInteger", []int64{2, 3}, false, fScalar, iScalar},
+		{"bias_shape_mismatch", "MatMulInteger", []int64{2, 4}, false, fScalar, fVec3},
+		{"empty_bias", "MatMulInteger", []int64{0, 3}, false, fScalar, fEmpty},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ep, ok, epErr := newQuantEpilogue(tc.op, tc.outShape, tc.rightVector, tc.scale, tc.bias, false)
+			if ep != nil || ok || epErr != nil {
+				t.Fatalf("newQuantEpilogue = (%v, %v, %v), want (nil, false, nil)", ep, ok, epErr)
+			}
+		})
+	}
+
+	shapeCases := []struct {
+		name        string
+		op          string
+		outShape    []int64
+		rightVector bool
+		paramShape  []int64
+		wantScalar  bool
+		wantOK      bool
+	}{
+		{"param_rank_gt_out", "MatMulInteger", []int64{4}, false, []int64{1, 4}, false, false},
+		{"param_zero_dim", "MatMulInteger", []int64{0, 4}, false, []int64{0}, false, false},
+		{"conv_bad_rank", "ConvInteger", []int64{2, 4}, false, []int64{4, 1}, false, false},
+		{"conv4d_bad_c", "ConvInteger", []int64{1, 4, 3, 3}, false, []int64{1, 5, 1, 1}, false, false},
+		{"conv3d_1xCx1", "ConvInteger", []int64{1, 4, 3}, false, []int64{1, 4, 1}, false, true},
+		{"conv3d_bad_c", "ConvInteger", []int64{1, 4, 3}, false, []int64{5, 1}, false, false},
+		{"matmul_right_vector", "MatMulInteger", []int64{4}, true, []int64{4}, false, false},
+		{"matmul_bad_ndim", "MatMulInteger", []int64{2, 4}, false, []int64{3}, false, false},
+		{"matmul_non_one_lead", "MatMulInteger", []int64{2, 4}, false, []int64{2, 4}, false, false},
+	}
+
+	for _, tc := range shapeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			isScalar, ok := matchQuantEpilogueShape(tc.op, tc.outShape, tc.rightVector, tc.paramShape)
+			if isScalar != tc.wantScalar || ok != tc.wantOK {
+				t.Fatalf("matchQuantEpilogueShape = (%v, %v), want (%v, %v)", isScalar, ok, tc.wantScalar, tc.wantOK)
+			}
+		})
+	}
+
+	epPerRow := quantEpilogue{
+		scale:   []float32{0.5, 2.0},
+		bias:    []float32{-1.0, 1.0},
+		hasBias: true,
+		relu:    true,
+		perRow:  true,
+	}
+	epPerRow.applyZeros(nil, 0, 2)
+	dst := make([]float32, 6)
+	epPerRow.applyZeros(dst, 2, 3)
+	wantRow := []float32{0, 0, 0, 1, 1, 1}
+	for i := range wantRow {
+		if dst[i] != wantRow[i] {
+			t.Fatalf("applyZeros perRow[%d] = %v, want %v", i, dst[i], wantRow[i])
+		}
+	}
+
+	epPerCol := quantEpilogue{
+		scale:   []float32{1, 1, 1},
+		bias:    []float32{-2, 0, 3},
+		hasBias: true,
+		relu:    true,
+		perRow:  false,
+	}
+	clear(dst)
+	epPerCol.applyZeros(dst, 2, 3)
+	wantCol := []float32{0, 0, 3, 0, 0, 3}
+	for i := range wantCol {
+		if dst[i] != wantCol[i] {
+			t.Fatalf("applyZeros perCol[%d] = %v, want %v", i, dst[i], wantCol[i])
+		}
+	}
 }
