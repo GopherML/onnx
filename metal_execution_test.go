@@ -7848,6 +7848,126 @@ func TestMetalPhaseBFusionsConvActChannelFirstLNAndSDPA(t *testing.T) {
 		}
 		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-5)
 	})
+
+	runLongSDPAParity := func(t *testing.T, name string, seqQ, seqK, heads, headDim int64, perm []int64, withMask, fp16, expectFused bool) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			kRawShape := []int64{1, heads, seqK, headDim}
+			if slices.Equal(perm, []int64{0, 2, 3, 1}) {
+				kRawShape = []int64{1, seqK, heads, headDim}
+			}
+
+			inputsProto := []*onnxpb.ValueInfoProto{
+				makeFixedFloatValueInfo("q", []int64{1, heads, seqQ, headDim}),
+				makeFixedFloatValueInfo("k_raw", kRawShape),
+				makeFixedFloatValueInfo("v", []int64{1, heads, seqK, headDim}),
+			}
+			nodes := []*onnxpb.NodeProto{
+				{
+					Name: proto.String("tr_k"), OpType: proto.String("Transpose"), Input: []string{"k_raw"}, Output: []string{"kt"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: perm},
+					},
+				},
+				{Name: proto.String("mm1"), OpType: proto.String("MatMul"), Input: []string{"q", "kt"}, Output: []string{"scores"}},
+				{Name: proto.String("div"), OpType: proto.String("Div"), Input: []string{"scores", "scale_div"}, Output: []string{"scaled"}},
+			}
+			softmaxIn := "scaled"
+			if withMask {
+				inputsProto = append(inputsProto, makeFixedFloatValueInfo("mask", []int64{1, 1, 1, seqK}))
+				nodes = append(nodes, &onnxpb.NodeProto{
+					Name: proto.String("add_m"), OpType: proto.String("Add"), Input: []string{"scaled", "mask"}, Output: []string{"masked"},
+				})
+				softmaxIn = "masked"
+			}
+			nodes = append(nodes,
+				&onnxpb.NodeProto{
+					Name: proto.String("sm"), OpType: proto.String("Softmax"), Input: []string{softmaxIn}, Output: []string{"probs"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(-1)},
+					},
+				},
+				&onnxpb.NodeProto{Name: proto.String("mm2"), OpType: proto.String("MatMul"), Input: []string{"probs", "v"}, Output: []string{"y"}},
+			)
+
+			wire := &onnxpb.ModelProto{
+				IrVersion:   proto.Int64(8),
+				OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(17)}},
+				Graph: &onnxpb.GraphProto{
+					Name:        proto.String(name),
+					Input:       inputsProto,
+					Output:      []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{1, heads, seqQ, headDim})},
+					Initializer: []*onnxpb.TensorProto{makeFloatInitializer("scale_div", nil, []float32{float32(math.Sqrt(float64(headDim)))})},
+					Node:        nodes,
+				},
+			}
+
+			data := modelBytes(t, wire)
+			inputs := map[string]*Tensor{
+				"q":     floatTensor(t, []int64{1, heads, seqQ, headDim}, deterministicFloats(int(heads*seqQ*headDim), 1301)),
+				"k_raw": floatTensor(t, kRawShape, deterministicFloats(int(heads*seqK*headDim), 1302)),
+				"v":     floatTensor(t, []int64{1, heads, seqK, headDim}, deterministicFloats(int(heads*seqK*headDim), 1303)),
+			}
+			if withMask {
+				maskVals := make([]float32, seqK)
+				for i := seqK / 2; i < seqK; i++ {
+					maskVals[i] = -10000
+				}
+				inputs["mask"] = floatTensor(t, []int64{1, 1, 1, seqK}, maskVals)
+			}
+
+			cpuOut, err := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), inputs, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			execOpts := ExecutionOptions{Device: DeviceMetal}
+			tol := 1e-4
+			if fp16 {
+				execOpts.WeightPrecision = WeightFloat16
+				execOpts.ActivationPrecision = ActivationFloat16
+				tol = 5e-3
+			}
+
+			gpuModel := loadedModel(t, data, Options{Execution: execOpts})
+			wantFused := 0
+			if expectFused {
+				wantFused = 1
+			}
+			if len(gpuModel.plan.metal.fusedSDPA) != wantFused {
+				t.Fatalf("expected %d fused SDPA block, got %d", wantFused, len(gpuModel.plan.metal.fusedSDPA))
+			}
+
+			gpuSess := modelSession(t, gpuModel)
+			gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			stats, err := gpuSess.GPUStats()
+			if err != nil || stats.ScopeSubmits != 1 || stats.HostFallbackOps != 0 {
+				t.Fatalf("expected 1 ScopeSubmit and 0 HostFallbackOps, got %+v err=%v", stats, err)
+			}
+			wantDevOps := 4 // Transpose deferred into BatchedMatMul + Div + Softmax + MatMul
+			if expectFused {
+				wantDevOps = 1
+				if slices.Equal(perm, []int64{0, 2, 3, 1}) {
+					wantDevOps = 2
+				}
+			}
+			if stats.DeviceOps != wantDevOps {
+				t.Fatalf("expected %d DeviceOps, got %+v", wantDevOps, stats)
+			}
+
+			compareOutputsAgainstCPU(t, cpuOut, gpuOut, tol, tol)
+		})
+	}
+
+	runLongSDPAParity(t, "sdpa_flash_seq197_d64_vit_fp32", 197, 197, 4, 64, []int64{0, 2, 3, 1}, false, false, true)
+	runLongSDPAParity(t, "sdpa_flash_seq197_d64_vit_fp16", 197, 197, 4, 64, []int64{0, 2, 3, 1}, false, true, true)
+	runLongSDPAParity(t, "sdpa_flash_seq137_d96_masked_fp32", 137, 137, 3, 96, []int64{0, 1, 3, 2}, true, false, true)
+	runLongSDPAParity(t, "sdpa_flash_seq137_d96_masked_fp16", 137, 137, 3, 96, []int64{0, 1, 3, 2}, true, true, true)
+	runLongSDPAParity(t, "sdpa_seq96_d160_fallback_fp32", 96, 96, 2, 160, []int64{0, 1, 3, 2}, false, false, false)
 }
 
 func TestMetalQDQConstantFoldingAndParity(t *testing.T) {
