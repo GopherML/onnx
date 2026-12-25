@@ -7968,6 +7968,181 @@ func TestMetalPhaseBFusionsConvActChannelFirstLNAndSDPA(t *testing.T) {
 	runLongSDPAParity(t, "sdpa_flash_seq137_d96_masked_fp32", 137, 137, 3, 96, []int64{0, 1, 3, 2}, true, false, true)
 	runLongSDPAParity(t, "sdpa_flash_seq137_d96_masked_fp16", 137, 137, 3, 96, []int64{0, 1, 3, 2}, true, true, true)
 	runLongSDPAParity(t, "sdpa_seq96_d160_fallback_fp32", 96, 96, 2, 160, []int64{0, 1, 3, 2}, false, false, false)
+
+	t.Run("rank3_clip_vision_unmasked_prescaled", func(t *testing.T) {
+		const (
+			bh      = int64(12)
+			seq     = int64(50)
+			headDim = int64(64)
+		)
+		wire := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("rank3_clip_vision"),
+				Input: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("q", []int64{bh, seq, headDim}),
+					makeFixedFloatValueInfo("k_raw", []int64{bh, seq, headDim}),
+					makeFixedFloatValueInfo("v", []int64{bh, seq, headDim}),
+				},
+				Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{bh, seq, headDim})},
+				Node: []*onnxpb.NodeProto{
+					{
+						Name: proto.String("tr_k"), OpType: proto.String("Transpose"), Input: []string{"k_raw"}, Output: []string{"kt"},
+						Attribute: []*onnxpb.AttributeProto{{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{0, 2, 1}}},
+					},
+					{Name: proto.String("mm1"), OpType: proto.String("MatMul"), Input: []string{"q", "kt"}, Output: []string{"scores"}},
+					{
+						Name: proto.String("sm"), OpType: proto.String("Softmax"), Input: []string{"scores"}, Output: []string{"probs"},
+						Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(-1)}},
+					},
+					{Name: proto.String("mm2"), OpType: proto.String("MatMul"), Input: []string{"probs", "v"}, Output: []string{"y"}},
+				},
+			},
+		}
+
+		data := modelBytes(t, wire)
+		qVals := deterministicFloats(int(bh*seq*headDim), 1401)
+		for i := range qVals {
+			qVals[i] *= 0.125
+		}
+		inputs := map[string]*Tensor{
+			"q":     floatTensor(t, []int64{bh, seq, headDim}, qVals),
+			"k_raw": floatTensor(t, []int64{bh, seq, headDim}, deterministicFloats(int(bh*seq*headDim), 1402)),
+			"v":     floatTensor(t, []int64{bh, seq, headDim}, deterministicFloats(int(bh*seq*headDim), 1403)),
+		}
+		cpuOut, err := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gpuModel := loadedModel(t, data, Options{Execution: ExecutionOptions{Device: DeviceMetal}})
+		if len(gpuModel.plan.metal.fusedSDPA) != 1 || len(gpuModel.plan.metal.fusedSDPATransposeSkip) != 1 {
+			t.Fatalf("expected 1 fused SDPA + 1 transpose skip, got fused=%d trSkip=%d",
+				len(gpuModel.plan.metal.fusedSDPA), len(gpuModel.plan.metal.fusedSDPATransposeSkip))
+		}
+		gpuSess := modelSession(t, gpuModel)
+		gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stats, err := gpuSess.GPUStats()
+		if err != nil || stats.DeviceOps != 1 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
+			t.Fatalf("unexpected GPUStats: %+v err=%v", stats, err)
+		}
+		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-4, 1e-4)
+	})
+
+	for _, fp16 := range []bool{false, true} {
+		name := "rank3_clip_text_double_mask_b2_fp32"
+		if fp16 {
+			name = "rank3_clip_text_double_mask_b2_fp16"
+		}
+		t.Run(name, func(t *testing.T) {
+			const (
+				batch   = int64(2)
+				heads   = int64(4)
+				bh      = batch * heads
+				seq     = int64(16)
+				headDim = int64(32)
+			)
+			wire := &onnxpb.ModelProto{
+				IrVersion:   proto.Int64(8),
+				OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(17)}},
+				Graph: &onnxpb.GraphProto{
+					Name: proto.String(name),
+					Input: []*onnxpb.ValueInfoProto{
+						makeFixedFloatValueInfo("q", []int64{bh, seq, headDim}),
+						makeFixedFloatValueInfo("k_raw", []int64{bh, seq, headDim}),
+						makeFixedFloatValueInfo("v", []int64{bh, seq, headDim}),
+						makeFixedFloatValueInfo("causal", []int64{1, 1, seq, seq}),
+						makeFixedFloatValueInfo("pad", []int64{batch, 1, 1, seq}),
+					},
+					Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{bh, seq, headDim})},
+					Initializer: []*onnxpb.TensorProto{
+						makeInt64Initializer("s4", []int64{4}, []int64{batch, heads, seq, seq}),
+						makeInt64Initializer("s3", []int64{3}, []int64{bh, seq, seq}),
+					},
+					Node: []*onnxpb.NodeProto{
+						{
+							Name: proto.String("tr_k"), OpType: proto.String("Transpose"), Input: []string{"k_raw"}, Output: []string{"kt"},
+							Attribute: []*onnxpb.AttributeProto{{Name: proto.String("perm"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{0, 2, 1}}},
+						},
+						{Name: proto.String("mm1"), OpType: proto.String("MatMul"), Input: []string{"q", "kt"}, Output: []string{"scores"}},
+						{Name: proto.String("r6"), OpType: proto.String("Reshape"), Input: []string{"scores", "s4"}, Output: []string{"r6_out"}},
+						{Name: proto.String("add1"), OpType: proto.String("Add"), Input: []string{"r6_out", "causal"}, Output: []string{"a1_out"}},
+						{Name: proto.String("r7"), OpType: proto.String("Reshape"), Input: []string{"a1_out", "s3"}, Output: []string{"r7_out"}},
+						{Name: proto.String("r8"), OpType: proto.String("Reshape"), Input: []string{"r7_out", "s4"}, Output: []string{"r8_out"}},
+						{Name: proto.String("add2"), OpType: proto.String("Add"), Input: []string{"r8_out", "pad"}, Output: []string{"a2_out"}},
+						{Name: proto.String("r9"), OpType: proto.String("Reshape"), Input: []string{"a2_out", "s3"}, Output: []string{"r9_out"}},
+						{
+							Name: proto.String("sm"), OpType: proto.String("Softmax"), Input: []string{"r9_out"}, Output: []string{"probs"},
+							Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(-1)}},
+						},
+						{Name: proto.String("mm2"), OpType: proto.String("MatMul"), Input: []string{"probs", "v"}, Output: []string{"y"}},
+					},
+				},
+			}
+
+			causalVals := make([]float32, seq*seq)
+			for r := int64(0); r < seq; r++ {
+				for c := r + 1; c < seq; c++ {
+					causalVals[r*seq+c] = -3.4028235e+38
+				}
+			}
+			// Distinct per-batch padding lengths (batch 0: 5 valid tokens, batch 1: 11 valid tokens).
+			padVals := make([]float32, batch*seq)
+			for c := int64(5); c < seq; c++ {
+				padVals[c] = -3.4028235e+38
+			}
+			for c := int64(11); c < seq; c++ {
+				padVals[seq+c] = -3.4028235e+38
+			}
+
+			data := modelBytes(t, wire)
+			qVals := deterministicFloats(int(bh*seq*headDim), 1501)
+			for i := range qVals {
+				qVals[i] *= 0.1767767
+			}
+			inputs := map[string]*Tensor{
+				"q":      floatTensor(t, []int64{bh, seq, headDim}, qVals),
+				"k_raw":  floatTensor(t, []int64{bh, seq, headDim}, deterministicFloats(int(bh*seq*headDim), 1502)),
+				"v":      floatTensor(t, []int64{bh, seq, headDim}, deterministicFloats(int(bh*seq*headDim), 1503)),
+				"causal": floatTensor(t, []int64{1, 1, seq, seq}, causalVals),
+				"pad":    floatTensor(t, []int64{batch, 1, 1, seq}, padVals),
+			}
+
+			cpuOut, err := modelSession(t, loadedModel(t, data, Options{})).Run(context.Background(), inputs, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			execOpts := ExecutionOptions{Device: DeviceMetal}
+			tol := 1e-4
+			if fp16 {
+				execOpts.WeightPrecision = WeightFloat16
+				execOpts.ActivationPrecision = ActivationFloat16
+				tol = 5e-3
+			}
+
+			gpuModel := loadedModel(t, data, Options{Execution: execOpts})
+			if len(gpuModel.plan.metal.fusedSDPA) != 1 || len(gpuModel.plan.metal.fusedSDPATransposeSkip) != 1 {
+				t.Fatalf("expected 1 fused SDPA + 1 transpose skip, got fused=%d trSkip=%d",
+					len(gpuModel.plan.metal.fusedSDPA), len(gpuModel.plan.metal.fusedSDPATransposeSkip))
+			}
+
+			gpuSess := modelSession(t, gpuModel)
+			gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			stats, err := gpuSess.GPUStats()
+			if err != nil || stats.ScopeSubmits != 1 || stats.HostFallbackOps != 0 {
+				t.Fatalf("expected 1 ScopeSubmit and 0 HostFallbackOps, got %+v err=%v", stats, err)
+			}
+			compareOutputsAgainstCPU(t, cpuOut, gpuOut, tol, tol)
+		})
+	}
 }
 
 func TestMetalQDQConstantFoldingAndParity(t *testing.T) {

@@ -89,7 +89,7 @@ func (m *metalEvaluation) tryStep(e *evaluation, step operators.Step) (handled b
 		inIdx := step.Inputs[0]
 		outIdx := step.Outputs[0]
 		inType, inShape := m.valueMeta(e, inIdx)
-		if inType == Float32 && len(inShape) == 4 && validGPUShape(inShape) {
+		if inType == Float32 && (len(inShape) == 3 || len(inShape) == 4) && validGPUShape(inShape) {
 			var src *gpu.Tensor
 			if src, err = m.ensureDeviceInput(e, inIdx); err != nil {
 				return true, err
@@ -115,10 +115,8 @@ func (m *metalEvaluation) tryStep(e *evaluation, step operators.Step) (handled b
 
 	if mm1Idx, ok := m.plan.fusedSDPASkip[step.Index]; ok {
 		if m.fusedSDPAHeld != nil && m.fusedSDPAHeld[mm1Idx] != nil {
-			if info := m.plan.fusedSDPA[mm1Idx]; info.maskStepIdx == step.Index {
-				if err = m.holdFusedSDPAMask(e, mm1Idx, info); err != nil {
-					return true, err
-				}
+			if err = m.handleFusedSDPASkipStep(e, step, mm1Idx, m.plan.fusedSDPA[mm1Idx]); err != nil {
+				return true, err
 			}
 
 			return true, nil
