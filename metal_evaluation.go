@@ -274,7 +274,7 @@ func (m *metalEvaluation) tryActivation(e *evaluation, step operators.Step) (han
 		return true, err
 	}
 
-	target := m.activationDType()
+	target := m.stepActivationDType(step.Index)
 	gpuOutShape := nonEmptyGPUShape(inShape)
 
 	var (
@@ -376,7 +376,7 @@ func (m *metalEvaluation) tryClip(e *evaluation, step operators.Step) (handled b
 	}
 
 	var (
-		target       = m.activationDType()
+		target       = m.stepActivationDType(step.Index)
 		input        *gpu.Tensor
 		inputTmpRoot *gpu.Tensor
 		dst          *gpu.Tensor
@@ -429,7 +429,7 @@ func (m *metalEvaluation) tryLeakyRelu(e *evaluation, step operators.Step) (hand
 	}
 
 	var (
-		target       = m.activationDType()
+		target       = m.stepActivationDType(step.Index)
 		input        *gpu.Tensor
 		inputTmpRoot *gpu.Tensor
 		dst          *gpu.Tensor
@@ -557,7 +557,7 @@ func (m *metalEvaluation) trySoftmax(e *evaluation, step operators.Step) (handle
 		dstRoot      *gpu.Tensor
 	)
 
-	target := m.activationDType()
+	target := m.stepActivationDType(step.Index)
 	if input, err = m.ensureDeviceInput(e, inIdx); err != nil {
 		return true, err
 	}
@@ -643,7 +643,7 @@ func (m *metalEvaluation) tryMatMul(e *evaluation, step operators.Step) (handled
 		preTransposed bool
 	)
 
-	target := m.activationDType()
+	target := m.stepActivationDType(step.Index)
 	if isDeferred {
 		right = deferred.srcTensor
 	} else if len(rightShape) == 2 {
@@ -887,7 +887,7 @@ func (m *metalEvaluation) tryGemm(e *evaluation, step operators.Step) (handled b
 		preTransposed bool
 	)
 
-	target := m.activationDType()
+	target := m.stepActivationDType(step.Index)
 	if step.Gemm.TransposeA && !step.Gemm.TransposeB {
 		target = gpu.Float32
 	}
@@ -1367,7 +1367,7 @@ func (m *metalEvaluation) tryLayerNorm(e *evaluation, step operators.Step) (hand
 		dstRoot      *gpu.Tensor
 	)
 
-	target := m.activationDType()
+	target := m.stepActivationDType(step.Index)
 	if input, err = m.ensureDeviceInput(e, xIdx); err != nil {
 		return true, err
 	}
@@ -2741,7 +2741,7 @@ func (m *metalEvaluation) tryBatchNorm(e *evaluation, step operators.Step) (hand
 	}
 
 	var (
-		target    = m.activationDType()
+		target    = m.stepActivationDType(step.Index)
 		gpuInputs [5]*gpu.Tensor
 		tmpRoots  [5]*gpu.Tensor
 		dst       *gpu.Tensor
@@ -2848,7 +2848,7 @@ func (m *metalEvaluation) tryPool2D(e *evaluation, step operators.Step) (handled
 	}
 
 	var (
-		target       = m.activationDType()
+		target       = m.stepActivationDType(step.Index)
 		input        *gpu.Tensor
 		inputTmpRoot *gpu.Tensor
 		dst          *gpu.Tensor
@@ -2962,7 +2962,7 @@ func (m *metalEvaluation) tryConcat(e *evaluation, step operators.Step) (handled
 	}
 
 	target := inputs[0].DType()
-	if target != gpu.Float16 && target != gpu.Float32 {
+	if m.stepActivationDType(step.Index) == gpu.Float32 || (target != gpu.Float16 && target != gpu.Float32) {
 		target = gpu.Float32
 	}
 
@@ -3161,7 +3161,7 @@ func (m *metalEvaluation) trySplit(e *evaluation, step operators.Step) (handled 
 		inputTmpRoot *gpu.Tensor
 	)
 
-	target := m.activationDType()
+	target := m.stepActivationDType(step.Index)
 	if input, err = m.ensureDeviceInput(e, inIdx); err != nil {
 		return true, err
 	}
@@ -3530,7 +3530,7 @@ func (m *metalEvaluation) tryReduceMean(e *evaluation, step operators.Step) (han
 		return true, err
 	}
 
-	target := m.activationDType()
+	target := m.stepActivationDType(step.Index)
 	if input, inputTmpRoot, err = m.ensureDType(input, target); err != nil {
 		return true, err
 	}
@@ -3629,7 +3629,7 @@ func (m *metalEvaluation) tryReduceSum(e *evaluation, step operators.Step) (hand
 		return true, err
 	}
 
-	target := m.activationDType()
+	target := m.stepActivationDType(step.Index)
 	input, err := m.ensureDeviceInput(e, inIdx)
 	if err != nil {
 		return true, err
@@ -3822,7 +3822,7 @@ func (m *metalEvaluation) tryPow(e *evaluation, step operators.Step) (handled bo
 		dstRoot      *gpu.Tensor
 	)
 
-	target := m.activationDType()
+	target := m.stepActivationDType(step.Index)
 	gpuOutShape := nonEmptyGPUShape(inShape)
 
 	if input, err = m.ensureDeviceInput(e, baseIdx); err != nil {
@@ -4001,7 +4001,7 @@ func (m *metalEvaluation) tryResize(e *evaluation, step operators.Step) (handled
 		dstRoot      *gpu.Tensor
 	)
 
-	target := m.activationDType()
+	target := m.stepActivationDType(step.Index)
 	if input, err = m.ensureDeviceInput(e, inIdx); err != nil {
 		return true, err
 	}

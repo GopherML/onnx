@@ -336,6 +336,16 @@ func (p *metalPlan) uploadConstants(
 		p.classifyStepInputs(step, constants, usedGeneral, usedTransposed, needsFloat32, reducedEligible)
 	}
 
+	if p.options.ActivationPrecision == ActivationFloat16 {
+		constFP16Eligible := computeConstFP16Eligible(constants, usedGeneral, needsFloat32)
+		p.activationNeedsFloat32, p.stepNeedsFloat32 = p.computeActivationFloat32NeedsWithOutputs(values, steps, constants, outputNames, constFP16Eligible)
+		for index, need := range p.activationNeedsFloat32 {
+			if need {
+				needsFloat32[index] = true
+			}
+		}
+	}
+
 	for index, constant := range constants {
 		if err = ctx.Err(); err != nil {
 			return err
@@ -410,10 +420,6 @@ func (p *metalPlan) uploadConstants(
 
 	if err = p.detectPhaseBFusions(ctx, values, steps, constants, lifetimes, outputNames); err != nil {
 		return err
-	}
-
-	if p.options.ActivationPrecision == ActivationFloat16 {
-		p.activationNeedsFloat32, p.stepNeedsFloat32 = p.computeActivationFloat32Needs(values, steps, constants)
 	}
 
 	p.allConsumersCPUOnly = computeAllConsumersCPUOnlyWithFusions(values, steps, outputNames, p.fusedQDQSkip, p.dynQuantSteps)
@@ -1092,9 +1098,31 @@ func (p *metalPlan) computeActivationFloat32Needs(
 	steps []operators.Step,
 	constants []*graph.Constant,
 ) (needs []bool, stepNeeds map[int]bool) {
+	return p.computeActivationFloat32NeedsWithOutputs(values, steps, constants, nil, nil)
+}
+
+func (p *metalPlan) computeActivationFloat32NeedsWithOutputs(
+	values []operators.Value,
+	steps []operators.Step,
+	constants []*graph.Constant,
+	outputNames map[string]int,
+	constFP16Eligible []bool,
+) (needs []bool, stepNeeds map[int]bool) {
 	needs = make([]bool, len(values))
 	extremeFloat32 := make([]bool, len(values))
 	int32Range := make([]bool, len(values))
+
+	isConstFP16 := func(idx int) bool {
+		if idx < 0 {
+			return false
+		}
+
+		if idx < len(constFP16Eligible) && constFP16Eligible[idx] {
+			return true
+		}
+
+		return p.weights != nil && p.weights[idx] != nil && p.weights[idx].DType() == gpu.Float16
+	}
 
 	for idx, constant := range constants {
 		if constant == nil || constant.DataType() != Float32 {
@@ -1118,11 +1146,19 @@ func (p *metalPlan) computeActivationFloat32Needs(
 				needs[inIdx] = true
 			}
 		}
+
+		if step.Operator == "MatMul" && p.fusedMatMulStep != nil {
+			if trStepIdx, fused := p.fusedMatMulStep[step.Index]; fused {
+				if trInfo, ok := p.fusedTransposeStep[trStepIdx]; ok && trInfo.inputIndex >= 0 && trInfo.inputIndex < len(needs) {
+					needs[trInfo.inputIndex] = true
+				}
+			}
+		}
 	}
 
 	for _, step := range steps {
 		switch step.Operator {
-		case "Constant":
+		case "Constant", "Shape", "Size":
 			continue
 		case "ConstantOfShape":
 			if step.FillType == Float32 && isFloat16OverflowFinite(step.FillFloat32) && len(step.Outputs) > 0 && step.Outputs[0] >= 0 {
@@ -1162,21 +1198,20 @@ func (p *metalPlan) computeActivationFloat32Needs(
 			}
 
 			wIdx := step.Inputs[1]
-			wFP16 := wIdx >= 0 && p.weights[wIdx] != nil && p.weights[wIdx].DType() == gpu.Float16
+			wFP16 := isConstFP16(wIdx)
 			if !wFP16 {
 				for _, idx := range step.Inputs {
 					if idx >= 0 {
 						needs[idx] = true
 					}
 				}
-			} else if len(step.Inputs) > 2 && step.Inputs[2] >= 0 && p.weights[step.Inputs[2]] == nil {
+			} else if len(step.Inputs) > 2 && step.Inputs[2] >= 0 && (step.Inputs[2] >= len(constants) || constants[step.Inputs[2]] == nil) && (p.weights == nil || p.weights[step.Inputs[2]] == nil) {
 				needs[step.Inputs[2]] = true
 			}
 		case "ConvTranspose":
 			wIdx := step.Inputs[1]
-			wFP16 := wIdx >= 0 && p.weights[wIdx] != nil && p.weights[wIdx].DType() == gpu.Float16
-			bFP16 := len(step.Inputs) <= 2 || step.Inputs[2] < 0 ||
-				(p.weights[step.Inputs[2]] != nil && p.weights[step.Inputs[2]].DType() == gpu.Float16)
+			wFP16 := isConstFP16(wIdx)
+			bFP16 := len(step.Inputs) <= 2 || step.Inputs[2] < 0 || isConstFP16(step.Inputs[2])
 			if !wFP16 || !bFP16 {
 				for _, idx := range step.Inputs {
 					if idx >= 0 {
@@ -1320,6 +1355,8 @@ func (p *metalPlan) computeActivationFloat32Needs(
 		}
 	}
 
+	p.propagateFloat32Bridge(values, steps, constants, outputNames, &stepNeeds, markStepFloat32)
+
 	for i := len(steps) - 1; i >= 0; i-- {
 		step := steps[i]
 		if len(step.Outputs) == 0 || step.Outputs[0] < 0 || !needs[step.Outputs[0]] {
@@ -1349,6 +1386,221 @@ func (p *metalPlan) computeActivationFloat32Needs(
 	}
 
 	return needs, stepNeeds
+}
+
+func computeConstFP16Eligible(
+	constants []*graph.Constant,
+	usedGeneral []bool,
+	needsFloat32 []bool,
+) (eligible []bool) {
+	eligible = make([]bool, len(constants))
+	for index, constant := range constants {
+		if constant == nil || constant.DataType() != Float32 || !usedGeneral[index] || needsFloat32[index] {
+			continue
+		}
+
+		shape := constant.Borrow().Shape()
+		uploadShape := shape
+		if len(shape) == 0 {
+			uploadShape = []int64{1}
+		} else if !validGPUShape(shape) {
+			continue
+		}
+
+		if len(uploadShape) < 1 || len(uploadShape) > 6 {
+			continue
+		}
+
+		if hostValues, err := constant.Float32Values(); err == nil && !hasFloat16OverflowValue(hostValues) {
+			eligible[index] = true
+		}
+	}
+
+	return eligible
+}
+
+func isFloat32BridgeStep(step operators.Step, constants []*graph.Constant) (ok bool) {
+	switch step.Operator {
+	case "Add", "Sub", "Mul", "Div",
+		"Relu", "LeakyRelu", "Sigmoid", "Tanh", "Gelu", "Silu", "Sqrt", "Abs", "Exp", "Erf", "Clip",
+		"Softmax", "LayerNormalization", "BatchNormalization",
+		"MaxPool", "AveragePool", "GlobalAveragePool",
+		"Concat", "Split", "Slice", "Expand", "ReduceMean", "ReduceSum", "Pow", "Resize",
+		"Identity", "Reshape", "Flatten", "Squeeze", "Unsqueeze", "Transpose":
+		return true
+	case "Cast":
+		return step.CastTo == Float32
+	case "MatMul":
+		return len(step.Inputs) >= 2 &&
+			step.Inputs[0] >= 0 && step.Inputs[1] >= 0 &&
+			step.Inputs[0] < len(constants) && step.Inputs[1] < len(constants) &&
+			constants[step.Inputs[0]] == nil && constants[step.Inputs[1]] == nil
+	default:
+		return false
+	}
+}
+
+func isConstantAt(constants []*graph.Constant, idx int) (ok bool) {
+	return idx >= 0 && idx < len(constants) && constants[idx] != nil
+}
+
+func (p *metalPlan) propagateFloat32Bridge(
+	values []operators.Value,
+	steps []operators.Step,
+	constants []*graph.Constant,
+	outputNames map[string]int,
+	stepNeeds *map[int]bool,
+	markStepFloat32 func(step operators.Step),
+) {
+	f32Produced := make([]bool, len(values))
+	for _, step := range steps {
+		switch step.Operator {
+		case "MatMulInteger", "ConvInteger":
+			for _, outIdx := range step.Outputs {
+				if outIdx >= 0 && outIdx < len(f32Produced) {
+					f32Produced[outIdx] = true
+				}
+			}
+		case "DynamicQuantizeLinear":
+			if len(step.Outputs) > 1 && step.Outputs[1] >= 0 && step.Outputs[1] < len(f32Produced) {
+				f32Produced[step.Outputs[1]] = true
+			}
+		default:
+			if *stepNeeds != nil && (*stepNeeds)[step.Index] {
+				for _, outIdx := range step.Outputs {
+					if outIdx >= 0 && outIdx < len(f32Produced) {
+						f32Produced[outIdx] = true
+					}
+				}
+
+				continue
+			}
+
+			if !isFloat32BridgeStep(step, constants) {
+				continue
+			}
+
+			if step.Operator == "BatchNormalization" {
+				if _, folded := p.foldedBNStep[step.Index]; folded {
+					continue
+				}
+			}
+
+			hasF32Input := false
+			for _, inIdx := range step.Inputs {
+				if inIdx >= 0 && inIdx < len(f32Produced) && !isConstantAt(constants, inIdx) && f32Produced[inIdx] {
+					hasF32Input = true
+					break
+				}
+			}
+
+			if hasF32Input {
+				for _, outIdx := range step.Outputs {
+					if outIdx >= 0 && outIdx < len(f32Produced) {
+						f32Produced[outIdx] = true
+					}
+				}
+			}
+		}
+	}
+
+	f32Demanded := make([]bool, len(values))
+	for _, outIdx := range outputNames {
+		if outIdx >= 0 && outIdx < len(f32Demanded) {
+			f32Demanded[outIdx] = true
+		}
+	}
+
+	for _, step := range steps {
+		if step.Operator == "DynamicQuantizeLinear" {
+			if len(step.Inputs) > 0 && step.Inputs[0] >= 0 && step.Inputs[0] < len(f32Demanded) {
+				f32Demanded[step.Inputs[0]] = true
+			}
+
+			continue
+		}
+
+		if *stepNeeds != nil && (*stepNeeds)[step.Index] {
+			for _, inIdx := range step.Inputs {
+				if inIdx >= 0 && inIdx < len(f32Demanded) && !isConstantAt(constants, inIdx) {
+					f32Demanded[inIdx] = true
+				}
+			}
+		}
+	}
+
+	for i := len(steps) - 1; i >= 0; i-- {
+		step := steps[i]
+		if !isFloat32BridgeStep(step, constants) {
+			continue
+		}
+
+		if step.Operator == "BatchNormalization" {
+			if _, folded := p.foldedBNStep[step.Index]; folded {
+				continue
+			}
+		}
+
+		demandsOutput := false
+		for _, outIdx := range step.Outputs {
+			if outIdx >= 0 && outIdx < len(f32Demanded) && f32Demanded[outIdx] {
+				demandsOutput = true
+				break
+			}
+		}
+
+		if !demandsOutput {
+			continue
+		}
+
+		for _, inIdx := range step.Inputs {
+			if inIdx >= 0 && inIdx < len(f32Demanded) && !isConstantAt(constants, inIdx) {
+				f32Demanded[inIdx] = true
+			}
+		}
+	}
+
+	for _, step := range steps {
+		if !isFloat32BridgeStep(step, constants) {
+			continue
+		}
+
+		if step.Operator == "BatchNormalization" {
+			if _, folded := p.foldedBNStep[step.Index]; folded {
+				continue
+			}
+		}
+
+		if step.Operator == "Transpose" {
+			if _, fused := p.fusedTransposeStep[step.Index]; fused {
+				continue
+			}
+		}
+
+		hasF32Input := false
+		for _, inIdx := range step.Inputs {
+			if inIdx >= 0 && inIdx < len(f32Produced) && !isConstantAt(constants, inIdx) && f32Produced[inIdx] {
+				hasF32Input = true
+				break
+			}
+		}
+
+		if !hasF32Input {
+			continue
+		}
+
+		demandsOutput := false
+		for _, outIdx := range step.Outputs {
+			if outIdx >= 0 && outIdx < len(f32Demanded) && f32Demanded[outIdx] {
+				demandsOutput = true
+				break
+			}
+		}
+
+		if demandsOutput {
+			markStepFloat32(step)
+		}
+	}
 }
 
 func sameDeclaredShape(values []operators.Value, aIdx, bIdx int) (same bool) {
