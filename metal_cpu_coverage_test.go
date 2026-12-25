@@ -1643,7 +1643,7 @@ func TestMetalPlanSDPAFusionLongSequenceAndHeadDimLimits(t *testing.T) {
 		dummy := &gpu.Tensor{}
 		m.values[0], m.values[1], m.values[2] = dummy, dummy, dummy
 
-		info := fusedSDPAInfo{mm1StepIndex: 1, qIndex: 0, kIndex: 1, vIndex: 2, maskIndex: -1, scale: 0.125}
+		info := fusedSDPAInfo{mm1StepIndex: 1, rank: 4, qIndex: 0, kIndex: 1, vIndex: 2, scale: 0.125}
 
 		// Runtime fallback when seqQ > 64 and headDim > 128.
 		m.shapes[0] = []int64{1, 4, 128, 192}
@@ -1668,6 +1668,476 @@ func TestMetalPlanSDPAFusionLongSequenceAndHeadDimLimits(t *testing.T) {
 		m.shapes[2] = []int64{1, 4, 197, 64}
 		if handled, err := m.tryFusedSDPAStart(eval, info); !handled || err == nil {
 			t.Fatalf("tryFusedSDPAStart(seqQ=197,D=64) = (%v, %v), want (true, nil-device error)", handled, err)
+		}
+	})
+}
+
+func TestMetalRank3SDPADetectionAndPureGoHelpers(t *testing.T) {
+	fixed := func(v int64) graph.Dimension { return graph.Dimension{Kind: graph.FixedDimension, Value: v} }
+	sym := func(name string) graph.Dimension { return graph.Dimension{Kind: graph.SymbolicDimension, Symbol: name} }
+	f32Info := func(dims ...graph.Dimension) graph.ValueInfo {
+		return graph.ValueInfo{DataType: Float32, ShapeKnown: true, Dimensions: dims}
+	}
+
+	makePlan := func() *metalPlan {
+		return &metalPlan{
+			options:                   ExecutionOptions{Device: DeviceMetal},
+			weights:                   make(map[int]*gpu.Tensor),
+			transposedWeights:         make(map[int]*gpu.Tensor),
+			foldedConvs:               make(map[int]foldedConv),
+			foldedBNStep:              make(map[int]int),
+			fusedTransposeStep:        make(map[int]fusedTransposeInfo),
+			fusedMatMulStep:           make(map[int]int),
+			fusedSDPA:                 make(map[int]fusedSDPAInfo),
+			fusedSDPASkip:             make(map[int]int),
+			fusedSDPAFinal:            make(map[int]int),
+			fusedSDPATransposeSkip:    make(map[int]int),
+			fusedSDPATransposeRewrite: make(map[int][]int64),
+			scalarFloat32Constants:    map[int]float32{3: 0.125},
+		}
+	}
+
+	t.Run("rank3_unmasked_prescaled_and_transpose_bypass", func(t *testing.T) {
+		p := makePlan()
+		values := []operators.Value{
+			{Name: "q", Input: true, Info: f32Info(fixed(12), fixed(50), fixed(64))},
+			{Name: "raw_k", Input: true, Info: f32Info(fixed(12), fixed(50), fixed(64))},
+			{Name: "v", Input: true, Info: f32Info(fixed(12), fixed(50), fixed(64))},
+			{Name: "kt", Producer: 0, Info: f32Info(fixed(12), fixed(64), fixed(50))},
+			{Name: "scores", Producer: 1},
+			{Name: "probs", Producer: 2},
+			{Name: "out", Producer: 3},
+		}
+		steps := []operators.Step{
+			{Index: 0, Operator: "Transpose", Inputs: []int{1}, Outputs: []int{3}, Permutation: []int64{0, 2, 1}, PermutationSet: true},
+			{Index: 1, Operator: "MatMul", Inputs: []int{0, 3}, Outputs: []int{4}},
+			{Index: 2, Operator: "Softmax", Axis: -1, Inputs: []int{4}, Outputs: []int{5}},
+			{Index: 3, Operator: "MatMul", Inputs: []int{5, 2}, Outputs: []int{6}},
+		}
+		lt := &valueLifetimes{owners: []int{0, 1, 2, 3, 4, 5, 6}, consumers: []int{1, 1, 1, 1, 1, 1, 0}, pinned: make([]bool, 7)}
+		p.detectFusedSDPA(values, steps, lt, map[string]int{"out": 6})
+
+		info, ok := p.fusedSDPA[1]
+		if !ok || info.rank != 3 || info.scale != 1.0 || info.kNeedsTrans || len(info.maskSteps) != 0 || len(info.reshapeSteps) != 0 {
+			t.Fatalf("unexpected rank3 unmasked SDPA info: ok=%v info=%+v", ok, info)
+		}
+		if _, skipped := p.fusedSDPATransposeSkip[0]; !skipped {
+			t.Fatal("expected Transpose([0,2,1]) to be skipped")
+		}
+	})
+
+	t.Run("rank3_clip_text_double_reshaped_masks_and_axis2", func(t *testing.T) {
+		p := makePlan()
+		values := []operators.Value{
+			{Name: "q", Input: true, Info: f32Info(sym("BH"), fixed(77), fixed(64))},
+			{Name: "raw_k", Input: true, Info: f32Info(sym("BH"), fixed(77), fixed(64))},
+			{Name: "v", Input: true, Info: f32Info(sym("BH"), fixed(77), fixed(64))},
+			{Name: "scale", Default: graph.NewConstant("scale", mustTensorF32(t, nil, []float32{0.125}))},
+			{Name: "kt", Producer: 0, Info: f32Info(sym("BH"), fixed(64), fixed(77))},
+			{Name: "scores", Producer: 1},
+			{Name: "scaled", Producer: 2},
+			{Name: "s4_1", Input: true, Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true, Dimensions: []graph.Dimension{fixed(4)}}},
+			{Name: "r6", Producer: 3, Info: f32Info(sym("B"), fixed(8), fixed(77), fixed(77))},
+			{Name: "causal", Input: true, Info: f32Info(fixed(1), fixed(1), fixed(77), fixed(77))},
+			{Name: "a1", Producer: 4},
+			{Name: "s3_1", Input: true, Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true, Dimensions: []graph.Dimension{fixed(3)}}},
+			{Name: "r7", Producer: 5, Info: f32Info(sym("BH"), fixed(77), fixed(77))},
+			{Name: "r8", Producer: 6, Info: f32Info(sym("B"), fixed(8), fixed(77), fixed(77))},
+			{Name: "pad", Input: true, Info: f32Info(sym("B"), fixed(1), fixed(1), fixed(77))},
+			{Name: "a2", Producer: 7},
+			{Name: "r9", Producer: 8, Info: f32Info(sym("BH"), fixed(77), fixed(77))},
+			{Name: "probs", Producer: 9},
+			{Name: "out", Producer: 10},
+		}
+		steps := []operators.Step{
+			{Index: 0, Operator: "Transpose", Inputs: []int{1}, Outputs: []int{4}, Permutation: []int64{0, 2, 1}, PermutationSet: true},
+			{Index: 1, Operator: "MatMul", Inputs: []int{0, 4}, Outputs: []int{5}},
+			{Index: 2, Operator: "Mul", Inputs: []int{3, 5}, Outputs: []int{6}},
+			{Index: 3, Operator: "Reshape", Inputs: []int{6, 7}, Outputs: []int{8}},
+			{Index: 4, Operator: "Add", Inputs: []int{9, 8}, Outputs: []int{10}}, // commutative mask on input 0
+			{Index: 5, Operator: "Reshape", Inputs: []int{10, 11}, Outputs: []int{12}},
+			{Index: 6, Operator: "Reshape", Inputs: []int{12, 7}, Outputs: []int{13}},
+			{Index: 7, Operator: "Add", Inputs: []int{13, 14}, Outputs: []int{15}},
+			{Index: 8, Operator: "Reshape", Inputs: []int{15, 11}, Outputs: []int{16}},
+			{Index: 9, Operator: "Softmax", Axis: 2, Inputs: []int{16}, Outputs: []int{17}},
+			{Index: 10, Operator: "MatMul", Inputs: []int{17, 2}, Outputs: []int{18}},
+		}
+		consumers := make([]int, len(values))
+		for i := range consumers {
+			consumers[i] = 1
+		}
+		consumers[7], consumers[11], consumers[18] = 2, 2, 0
+		lt := &valueLifetimes{owners: make([]int, len(values)), consumers: consumers, pinned: make([]bool, len(values))}
+		p.detectFusedSDPA(values, steps, lt, map[string]int{"out": 18})
+
+		info, ok := p.fusedSDPA[1]
+		if !ok || info.rank != 3 || info.scale != 0.125 || info.kNeedsTrans {
+			t.Fatalf("unexpected CLIP-text SDPA info: ok=%v info=%+v", ok, info)
+		}
+		if len(info.reshapeSteps) != 2 || info.reshapeSteps[0].stepIndex != 3 || info.reshapeSteps[1].stepIndex != 6 {
+			t.Fatalf("reshapeSteps = %+v, want steps 3 and 6", info.reshapeSteps)
+		}
+		if len(info.maskSteps) != 2 || info.maskSteps[0].maskIndex != 9 || info.maskSteps[1].maskIndex != 14 {
+			t.Fatalf("maskSteps = %+v, want mask indices 9 and 14", info.maskSteps)
+		}
+	})
+
+	t.Run("rank3_direct_mask_and_rejection_guards", func(t *testing.T) {
+		buildDirect := func(maskInfo graph.ValueInfo, smAxis int64, fanOutAdd bool) *metalPlan {
+			p := makePlan()
+			values := []operators.Value{
+				{Name: "q", Input: true, Info: f32Info(fixed(8), fixed(16), fixed(64))},
+				{Name: "kt", Input: true, Info: f32Info(fixed(8), fixed(64), fixed(16))},
+				{Name: "v", Input: true, Info: f32Info(fixed(8), fixed(16), fixed(64))},
+				{Name: "mask", Input: true, Info: maskInfo},
+				{Name: "scores", Producer: 0},
+				{Name: "masked", Producer: 1},
+				{Name: "probs", Producer: 2},
+				{Name: "out", Producer: 3},
+			}
+			steps := []operators.Step{
+				{Index: 0, Operator: "MatMul", Inputs: []int{0, 1}, Outputs: []int{4}},
+				{Index: 1, Operator: "Add", Inputs: []int{4, 3}, Outputs: []int{5}},
+				{Index: 2, Operator: "Softmax", Axis: smAxis, Inputs: []int{5}, Outputs: []int{6}},
+				{Index: 3, Operator: "MatMul", Inputs: []int{6, 2}, Outputs: []int{7}},
+			}
+			consumers := []int{1, 1, 1, 1, 1, 1, 1, 0}
+			if fanOutAdd {
+				consumers[5] = 2
+			}
+			lt := &valueLifetimes{owners: []int{0, 1, 2, 3, 4, 5, 6, 7}, consumers: consumers, pinned: make([]bool, 8)}
+			p.detectFusedSDPA(values, steps, lt, map[string]int{"out": 7})
+			return p
+		}
+
+		// Valid rank-3 direct mask with axis=2.
+		pOK := buildDirect(f32Info(fixed(8), fixed(16), fixed(16)), 2, false)
+		if info, ok := pOK.fusedSDPA[0]; !ok || info.rank != 3 || len(info.maskSteps) != 1 || len(info.reshapeSteps) != 0 {
+			t.Fatalf("expected direct rank-3 SDPA fusion, got ok=%v info=%+v", ok, info)
+		}
+
+		// Reject rank-4 direct mask on rank-3 scores.
+		if pBadMask := buildDirect(f32Info(fixed(1), fixed(8), fixed(16), fixed(16)), -1, false); len(pBadMask.fusedSDPA) != 0 {
+			t.Fatalf("expected rank-4 direct mask rejected on rank-3 SDPA, got %d", len(pBadMask.fusedSDPA))
+		}
+
+		// Reject non-Float32 mask.
+		if pIntMask := buildDirect(graph.ValueInfo{DataType: Int64, ShapeKnown: true, Dimensions: []graph.Dimension{fixed(16)}}, -1, false); len(pIntMask.fusedSDPA) != 0 {
+			t.Fatalf("expected int64 mask rejected, got %d", len(pIntMask.fusedSDPA))
+		}
+
+		// Reject Softmax axis=3 on rank-3.
+		if pBadAxis := buildDirect(f32Info(fixed(16)), 3, false); len(pBadAxis.fusedSDPA) != 0 {
+			t.Fatalf("expected axis=3 rejected on rank-3 SDPA, got %d", len(pBadAxis.fusedSDPA))
+		}
+
+		// Reject fan-out on Add output.
+		if pFanOut := buildDirect(f32Info(fixed(16)), -1, true); len(pFanOut.fusedSDPA) != 0 {
+			t.Fatalf("expected fan-out Add rejected, got %d", len(pFanOut.fusedSDPA))
+		}
+
+		// Reject direct Add with self-input (candMask == curVal) and unknown V shape.
+		pSelf := makePlan()
+		selfVals := []operators.Value{
+			{Name: "q", Input: true, Info: f32Info(fixed(8), fixed(16), fixed(64))},
+			{Name: "kt", Input: true, Info: f32Info(fixed(8), fixed(64), fixed(16))},
+			{Name: "v", Input: true}, // ShapeKnown=false
+			{Name: "scores", Producer: 0},
+			{Name: "added", Producer: 1},
+			{Name: "probs", Producer: 2},
+			{Name: "out", Producer: 3},
+		}
+		selfSteps := []operators.Step{
+			{Index: 0, Operator: "MatMul", Inputs: []int{0, 1}, Outputs: []int{3}},
+			{Index: 1, Operator: "Add", Inputs: []int{3, 3}, Outputs: []int{4}},
+			{Index: 2, Operator: "Softmax", Axis: -1, Inputs: []int{4}, Outputs: []int{5}},
+			{Index: 3, Operator: "MatMul", Inputs: []int{5, 2}, Outputs: []int{6}},
+		}
+		selfLT := &valueLifetimes{owners: []int{0, 1, 2, 3, 4, 5, 6}, consumers: []int{1, 1, 1, 1, 1, 1, 0}, pinned: make([]bool, 7)}
+		pSelf.detectFusedSDPA(selfVals, selfSteps, selfLT, map[string]int{"out": 6})
+		if len(pSelf.fusedSDPA) != 0 {
+			t.Fatalf("expected self-Add / unknown-V rejected, got %d", len(pSelf.fusedSDPA))
+		}
+	})
+
+	t.Run("rank3_reshape_chain_rejections", func(t *testing.T) {
+		runReshapeCase := func(r4Info, r3Info graph.ValueInfo, includeClosingReshape, mixDirectAdd bool) int {
+			p := makePlan()
+			values := []operators.Value{
+				{Name: "q", Input: true, Info: f32Info(fixed(8), fixed(16), fixed(64))},
+				{Name: "kt", Input: true, Info: f32Info(fixed(8), fixed(64), fixed(16))},
+				{Name: "v", Input: true, Info: f32Info(fixed(8), fixed(16), fixed(64))},
+				{Name: "s4", Input: true},
+				{Name: "s3", Input: true},
+				{Name: "m1", Input: true, Info: f32Info(fixed(1), fixed(1), fixed(16), fixed(16))},
+				{Name: "scores", Producer: 0},
+				{Name: "r4", Producer: 1, Info: r4Info},
+				{Name: "a1", Producer: 2},
+				{Name: "r3", Producer: 3, Info: r3Info},
+				{Name: "a2", Producer: 4},
+				{Name: "probs", Producer: 5},
+				{Name: "out", Producer: 6},
+			}
+			steps := []operators.Step{
+				{Index: 0, Operator: "MatMul", Inputs: []int{0, 1}, Outputs: []int{6}},
+				{Index: 1, Operator: "Reshape", Inputs: []int{6, 3}, Outputs: []int{7}},
+				{Index: 2, Operator: "Add", Inputs: []int{7, 5}, Outputs: []int{8}},
+			}
+			smIn := 8
+			if includeClosingReshape {
+				steps = append(steps, operators.Step{Index: 3, Operator: "Reshape", Inputs: []int{8, 4}, Outputs: []int{9}})
+				smIn = 9
+				if mixDirectAdd {
+					steps = append(steps, operators.Step{Index: 4, Operator: "Add", Inputs: []int{9, 5}, Outputs: []int{10}})
+					smIn = 10
+				}
+			}
+			steps = append(steps,
+				operators.Step{Index: 5, Operator: "Softmax", Axis: -1, Inputs: []int{smIn}, Outputs: []int{11}},
+				operators.Step{Index: 6, Operator: "MatMul", Inputs: []int{11, 2}, Outputs: []int{12}},
+			)
+			consumers := make([]int, len(values))
+			for i := range consumers {
+				consumers[i] = 1
+			}
+			consumers[12] = 0
+			lt := &valueLifetimes{owners: make([]int, len(values)), consumers: consumers, pinned: make([]bool, len(values))}
+			p.detectFusedSDPA(values, steps, lt, map[string]int{"out": 12})
+			return len(p.fusedSDPA)
+		}
+
+		// Opening Reshape static rank != 4 -> reject.
+		if got := runReshapeCase(f32Info(fixed(8), fixed(16), fixed(16)), f32Info(fixed(8), fixed(16), fixed(16)), true, false); got != 0 {
+			t.Fatalf("expected non-4D opening reshape rejected, got %d", got)
+		}
+		// Closing Reshape static rank != 3 -> reject.
+		if got := runReshapeCase(f32Info(fixed(2), fixed(4), fixed(16), fixed(16)), f32Info(fixed(2), fixed(4), fixed(16), fixed(16)), true, false); got != 0 {
+			t.Fatalf("expected non-3D closing reshape rejected, got %d", got)
+		}
+		// Missing closing Reshape -> reject.
+		if got := runReshapeCase(f32Info(fixed(2), fixed(4), fixed(16), fixed(16)), graph.ValueInfo{}, false, false); got != 0 {
+			t.Fatalf("expected unclosed 4D reshape rejected, got %d", got)
+		}
+		// Mixing reshaped mask with direct Add -> reject.
+		if got := runReshapeCase(f32Info(fixed(2), fixed(4), fixed(16), fixed(16)), f32Info(fixed(8), fixed(16), fixed(16)), true, true); got != 0 {
+			t.Fatalf("expected mixed reshaped + direct Add rejected, got %d", got)
+		}
+	})
+
+	t.Run("pure_go_runtime_helpers", func(t *testing.T) {
+		if !sdpaValidateMaskShape([]int64{2, 1, 1, 77}, 4) || sdpaValidateMaskShape([]int64{2, 1, 1, 77}, 3) || sdpaValidateMaskShape(nil, 4) {
+			t.Fatal("sdpaValidateMaskShape mismatch")
+		}
+
+		// sdpaValidateRuntimeShapes: rank-3 kNeedsTrans=true and false, plus rejections.
+		if expK, ok := sdpaValidateRuntimeShapes(3, true, []int64{16, 77, 64}, []int64{16, 64, 77}, true, []int64{16, 77, 64}); !ok || !slices.Equal(expK, []int64{16, 77, 64}) {
+			t.Fatalf("rank3 kNeedsTrans=true = (%v, %v)", expK, ok)
+		}
+		if expK, ok := sdpaValidateRuntimeShapes(3, false, []int64{16, 77, 64}, []int64{16, 77, 64}, true, []int64{16, 77, 64}); !ok || !slices.Equal(expK, []int64{16, 77, 64}) {
+			t.Fatalf("rank3 kNeedsTrans=false = (%v, %v)", expK, ok)
+		}
+		if _, ok := sdpaValidateRuntimeShapes(2, false, []int64{16, 64}, []int64{16, 64}, false, nil); ok {
+			t.Fatal("expected rank-2 rejected")
+		}
+		if _, ok := sdpaValidateRuntimeShapes(3, false, []int64{16, 77, 64}, []int64{12, 77, 64}, false, nil); ok {
+			t.Fatal("expected mismatched B*H rejected")
+		}
+		if _, ok := sdpaValidateRuntimeShapes(3, true, []int64{16, 77, 64}, []int64{16, 32, 77}, false, nil); ok {
+			t.Fatal("expected mismatched K headDim rejected")
+		}
+		if _, ok := sdpaValidateRuntimeShapes(3, false, []int64{16, 77, 64}, []int64{16, 77, 64}, true, []int64{12, 77, 64}); ok {
+			t.Fatal("expected mismatched V B*H rejected")
+		}
+		if _, ok := sdpaValidateRuntimeShapes(3, false, []int64{16, 77, 300}, []int64{16, 77, 300}, false, nil); ok {
+			t.Fatal("expected headDim > 256 rejected")
+		}
+		if _, ok := sdpaValidateRuntimeShapes(3, false, []int64{0, 77, 64}, []int64{0, 77, 64}, false, nil); ok {
+			t.Fatal("expected zero-dim Q rejected")
+		}
+		if _, ok := sdpaValidateRuntimeShapes(3, false, []int64{16, 77, 64}, []int64{16, 77, 64}, true, []int64{0, 77, 64}); ok {
+			t.Fatal("expected zero-dim V rejected")
+		}
+		if _, ok := sdpaValidateRuntimeShapes(3, false, []int64{16, 77, 64}, []int64{16, 77, 32}, false, nil); ok {
+			t.Fatal("expected mismatched K headDim (kNeedsTrans=false) rejected")
+		}
+		if sdpaStaticCanBypassKTranspose(
+			f32Info(fixed(16), fixed(77), fixed(64)),
+			f32Info(fixed(12), fixed(77), fixed(64)),
+			f32Info(fixed(16), fixed(77), fixed(64)),
+			3, -1,
+		) {
+			t.Fatal("expected mismatched B*H not to bypass rank-3 K transpose")
+		}
+
+		// sdpaResolveReshapeBatchHeads.
+		if b, h, ok := sdpaResolveReshapeBatchHeads([]int64{16, 77, 64}, []int64{16, 77, 64}, []int64{2, 8, 77, 77}, false, false, 0, 0); !ok || b != 2 || h != 8 {
+			t.Fatalf("sdpaResolveReshapeBatchHeads valid = (%d, %d, %v)", b, h, ok)
+		}
+		if b, h, ok := sdpaResolveReshapeBatchHeads([]int64{16, 77, 64}, []int64{16, 77, 64}, []int64{2, -1, 77, 77}, false, true, 2, 8); !ok || b != 2 || h != 8 {
+			t.Fatalf("sdpaResolveReshapeBatchHeads inferred matching = (%d, %d, %v)", b, h, ok)
+		}
+		if _, _, ok := sdpaResolveReshapeBatchHeads([]int64{16, 77, 64}, []int64{16, 77, 64}, []int64{4, 4, 77, 77}, false, true, 2, 8); ok {
+			t.Fatal("expected conflicting (B, H) between two reshapes rejected")
+		}
+		if _, _, ok := sdpaResolveReshapeBatchHeads([]int64{16, 77, 64}, []int64{16, 77, 64}, []int64{2, 8, 50, 77}, false, false, 0, 0); ok {
+			t.Fatal("expected mismatched Sq rejected")
+		}
+		if _, _, ok := sdpaResolveReshapeBatchHeads([]int64{16, 77, 64}, []int64{16, 77, 64}, []int64{16, 77, 77}, false, false, 0, 0); ok {
+			t.Fatal("expected non-4D target rejected")
+		}
+		if _, _, ok := sdpaResolveReshapeBatchHeads([]int64{1, 16, 77, 64}, []int64{1, 16, 77, 64}, []int64{2, 8, 77, 77}, false, false, 0, 0); ok {
+			t.Fatal("expected non-3D qShape rejected")
+		}
+
+		// sdpaBatchHeads.
+		if b, h := sdpaBatchHeads(4, []int64{2, 8, 77, 64}, false, 0, 0); b != 2 || h != 8 {
+			t.Fatalf("sdpaBatchHeads(rank4) = (%d, %d)", b, h)
+		}
+		if b, h := sdpaBatchHeads(3, []int64{16, 77, 64}, true, 2, 8); b != 2 || h != 8 {
+			t.Fatalf("sdpaBatchHeads(rank3 with BH) = (%d, %d)", b, h)
+		}
+		if b, h := sdpaBatchHeads(3, []int64{12, 50, 64}, false, 0, 0); b != 1 || h != 12 {
+			t.Fatalf("sdpaBatchHeads(rank3 unmasked) = (%d, %d)", b, h)
+		}
+
+		// sdpaCombinedMaskShape & sdpaOutputShape.
+		if got, ok := sdpaCombinedMaskShape([]int64{1, 1, 77, 77}, []int64{2, 1, 1, 77}, 4); !ok || !slices.Equal(got, []int64{2, 1, 77, 77}) {
+			t.Fatalf("sdpaCombinedMaskShape valid = (%v, %v)", got, ok)
+		}
+		if _, ok := sdpaCombinedMaskShape([]int64{2, 1, 77, 77}, []int64{3, 1, 1, 77}, 4); ok {
+			t.Fatal("expected incompatible broadcast masks rejected")
+		}
+		if got, ok := sdpaOutputShape(4, []int64{2, 8, 77, 64}, []int64{2, 8, 77, 64}, []int64{2, 8, 77, 32}); !ok || !slices.Equal(got, []int64{2, 8, 77, 32}) {
+			t.Fatalf("sdpaOutputShape(rank4) = (%v, %v)", got, ok)
+		}
+		if got, ok := sdpaOutputShape(3, []int64{16, 77, 64}, []int64{16, 77, 64}, []int64{16, 77, 32}); !ok || !slices.Equal(got, []int64{16, 77, 32}) {
+			t.Fatalf("sdpaOutputShape(rank3) = (%v, %v)", got, ok)
+		}
+		if _, ok := sdpaOutputShape(3, []int64{16, 77, 64}, []int64{16, 77, 64}, []int64{12, 77, 32}); ok {
+			t.Fatal("expected mismatched rank3 V batch*heads rejected")
+		}
+		if _, ok := sdpaOutputShape(3, []int64{16, 77, 64}, []int64{16, 77, 64}, []int64{1, 16, 77, 32}); ok {
+			t.Fatal("expected rank4 V on rank3 SDPA rejected")
+		}
+
+		// handleFusedSDPASkipStep, recordFusedSDPAReshape, holdFusedSDPAMask, finishFusedSDPA, tryStep paths.
+		p := makePlan()
+		limits, err := (Limits{}).normalized()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ep := &executionPlan{
+			limits: limits,
+			values: make([]operators.Value, 6),
+			lifetimes: &valueLifetimes{
+				owners:  []int{0, 1, 2, 3, 4, 5},
+				pinned:  make([]bool, 6),
+				members: [][]int{{0}, {1}, {2}, {3}, {4}, {5}},
+			},
+		}
+		eval, err := newEvaluation(context.Background(), ep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := newMetalEvaluation(context.Background(), p, newMetalCache(nil), 6)
+
+		// tryStep fusedSDPATransposeSkip for rank-3 tensor.
+		p.fusedSDPATransposeSkip[0] = 1
+		m.values[0] = &gpu.Tensor{}
+		m.shapes[0] = []int64{16, 77, 64}
+		if handled, err := m.tryStep(eval, operators.Step{Index: 0, Operator: "Transpose", Inputs: []int{0}, Outputs: []int{1}}); !handled || err != nil {
+			t.Fatalf("tryStep(fusedSDPATransposeSkip rank3) = (%v, %v)", handled, err)
+		}
+
+		// tryFusedSDPAStart fallback guards: non-Float32 Q, bad mask, non-Float32 V, default rank=0.
+		infoDefault := fusedSDPAInfo{mm1StepIndex: 1, qIndex: 0, kIndex: 1, vIndex: 2, maskSteps: []fusedSDPAMaskStep{{stepIndex: 4, maskIndex: 5}}}
+		eval.storage.values[5] = mustTensorI64(t, []int64{1}, []int64{0})
+		m.shapes[0] = []int64{1, 4, 8, 16}
+		m.shapes[1] = []int64{1, 4, 8, 16}
+		if handled, err := m.tryFusedSDPAStart(eval, infoDefault); handled || err != nil {
+			t.Fatalf("tryFusedSDPAStart(int64 mask) = (%v, %v)", handled, err)
+		}
+		eval.storage.values[5] = nil
+		eval.storage.values[2] = mustTensorI64(t, []int64{1, 4, 8, 16}, make([]int64, 4*8*16))
+		if handled, err := m.tryFusedSDPAStart(eval, infoDefault); handled || err != nil {
+			t.Fatalf("tryFusedSDPAStart(int64 V) = (%v, %v)", handled, err)
+		}
+		eval.storage.values[2] = nil
+		m.values[0] = nil
+		if handled, err := m.tryFusedSDPAStart(eval, infoDefault); handled || err != nil {
+			t.Fatalf("tryFusedSDPAStart(missing Q) = (%v, %v)", handled, err)
+		}
+
+		info := fusedSDPAInfo{
+			mm1StepIndex: 1,
+			rank:         3,
+			qIndex:       0,
+			kIndex:       1,
+			vIndex:       2,
+			reshapeSteps: []fusedSDPAReshapeStep{{stepIndex: 3, shapeIdx: 4}},
+			maskSteps:    []fusedSDPAMaskStep{{stepIndex: 4, maskIndex: 5}},
+		}
+		p.fusedSDPA[1] = info
+		p.fusedSDPASkip[3] = 1
+		p.fusedSDPASkip[4] = 1
+		p.fusedSDPASkip[99] = 1
+
+		// Nil held guards.
+		if err := m.recordFusedSDPAReshape(eval, 1, info.reshapeSteps[0]); err != nil {
+			t.Fatalf("recordFusedSDPAReshape(nil held) = %v", err)
+		}
+		if err := m.holdFusedSDPAMask(eval, 1, 5, 4); err != nil {
+			t.Fatalf("holdFusedSDPAMask(nil held) = %v", err)
+		}
+
+		m.fusedSDPAHeld = map[int]*fusedSDPAHeld{
+			1: {qShape: []int64{16, 77, 64}, kShape: []int64{16, 77, 64}},
+		}
+
+		// Missing shape tensor errors via tryStep fusedSDPASkip.
+		if handled, err := m.tryStep(eval, operators.Step{Index: 3}); !handled || err == nil {
+			t.Fatalf("tryStep(skip reshape missing shape) = (%v, %v)", handled, err)
+		}
+
+		// Valid shape tensor records (B=2, H=8) via tryStep fusedSDPASkip.
+		eval.storage.values[4] = mustTensorI64(t, []int64{4}, []int64{2, 8, 77, 77})
+		if handled, err := m.tryStep(eval, operators.Step{Index: 3}); !handled || err != nil {
+			t.Fatalf("tryStep(skip reshape valid) = (%v, %v)", handled, err)
+		}
+		if !m.fusedSDPAHeld[1].hasBatchHeads || m.fusedSDPAHeld[1].batch != 2 || m.fusedSDPAHeld[1].heads != 8 {
+			t.Fatalf("unexpected recorded batch/heads: %+v", m.fusedSDPAHeld[1])
+		}
+
+		// Incompatible shape tensor errors.
+		eval.storage.values[4] = mustTensorI64(t, []int64{4}, []int64{4, 4, 77, 77})
+		if err := m.handleFusedSDPASkipStep(eval, operators.Step{Index: 3}, 1, info); err == nil {
+			t.Fatal("expected error for conflicting second 4D reshape")
+		}
+
+		// No-op skip step (e.g. Softmax) returns nil via tryStep.
+		if handled, err := m.tryStep(eval, operators.Step{Index: 99}); !handled || err != nil {
+			t.Fatalf("tryStep(no-op skip step) = (%v, %v)", handled, err)
+		}
+
+		// Invalid mask shape errors.
+		eval.storage.values[5] = mustTensorF32(t, []int64{1, 1, 1, 1, 77}, make([]float32, 77))
+		if err := m.handleFusedSDPASkipStep(eval, operators.Step{Index: 4}, 1, info); err == nil {
+			t.Fatal("expected error for rank-5 mask")
+		}
+
+		// finishFusedSDPA rejects incompatible rank-3 V shape.
+		m.values[2] = &gpu.Tensor{}
+		m.shapes[2] = []int64{12, 77, 64}
+		if err := m.finishFusedSDPA(eval, operators.Step{Outputs: []int{3}}, 1, info); err == nil {
+			t.Fatal("expected error for incompatible rank-3 V shape")
+		}
+
+		// finishFusedSDPA with rank=0 default and valid rank-4 V reaches ensureDeviceInput/ensureScope.
+		m.fusedSDPAHeld[1] = &fusedSDPAHeld{qShape: []int64{1, 4, 8, 16}, kShape: []int64{1, 4, 8, 16}}
+		m.values[2] = nil
+		eval.storage.values[2] = mustTensorF32(t, []int64{1, 4, 8, 16}, make([]float32, 4*8*16))
+		if err := m.finishFusedSDPA(eval, operators.Step{Outputs: []int{3}}, 1, infoDefault); err == nil {
+			t.Fatal("expected nil-device error in finishFusedSDPA")
 		}
 	})
 }

@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/GopherML/neuralnetwork/gpu"
+	"github.com/GopherML/neuralnetwork/tensor"
 	"github.com/GopherML/onnx/internal/graph"
 	"github.com/GopherML/onnx/internal/operators"
 )
@@ -26,14 +27,26 @@ type fusedLNChFirstInfo struct {
 	bias           *gpu.Tensor
 }
 
+type fusedSDPAMaskStep struct {
+	stepIndex int
+	maskIndex int
+}
+
+type fusedSDPAReshapeStep struct {
+	stepIndex int
+	shapeIdx  int
+	allowZero bool
+}
+
 type fusedSDPAInfo struct {
 	mm1StepIndex int
 	mm2StepIndex int
+	rank         int // 3 ([B*H, S, D]) or 4 ([B, H, S, D])
 	qIndex       int
-	kIndex       int // input to use as K ([B,H,Sk,D] if kNeedsTranspose==false, else [B,H,D,Sk])
+	kIndex       int // input to use as K ([...,Sk,D] if kNeedsTrans==false, else [...,D,Sk])
 	kNeedsTrans  bool
-	maskStepIdx  int // -1 if unmasked
-	maskIndex    int // -1 if unmasked
+	maskSteps    []fusedSDPAMaskStep
+	reshapeSteps []fusedSDPAReshapeStep
 	vIndex       int
 	scale        float32
 }
@@ -45,19 +58,22 @@ type fusedLNResult struct {
 }
 
 type fusedSDPAHeld struct {
-	q         *gpu.Tensor
-	qRoot     *gpu.Tensor
-	qTmpRoot  *gpu.Tensor
-	k         *gpu.Tensor
-	kRoot     *gpu.Tensor
-	kTmpRoot  *gpu.Tensor
-	mask      *gpu.Tensor
-	maskRoot  *gpu.Tensor
-	maskTmp   *gpu.Tensor
-	target    gpu.DType
-	qShape    []int64
-	kShape    []int64
-	maskShape []int64
+	q             *gpu.Tensor
+	qRoot         *gpu.Tensor
+	qTmpRoot      *gpu.Tensor
+	k             *gpu.Tensor
+	kRoot         *gpu.Tensor
+	kTmpRoot      *gpu.Tensor
+	mask          *gpu.Tensor
+	maskRoot      *gpu.Tensor
+	maskTmp       *gpu.Tensor
+	target        gpu.DType
+	qShape        []int64
+	kShape        []int64
+	maskShape     []int64
+	batch         int64
+	heads         int64
+	hasBatchHeads bool
 }
 
 type fusedQDQInfo struct {
@@ -766,11 +782,9 @@ func (p *metalPlan) detectFusedSDPA(
 		}
 
 		var (
-			skipSteps   []int
-			curVal      = scoresIdx
-			scale       = float32(1.0)
-			maskStepIdx = -1
-			maskIndex   = -1
+			skipSteps []int
+			curVal    = scoresIdx
+			scale     = float32(1.0)
 		)
 
 		// Optional Div(scores, c) or Mul(scores, c)
@@ -780,7 +794,6 @@ func (p *metalPlan) detectFusedSDPA(
 				scale = 1.0 / c
 				skipSteps = append(skipSteps, nextStep.Index)
 				curVal = nextStep.Outputs[0]
-				nextStep = consumersByVal[curVal][0]
 			}
 		} else if nextStep.Operator == "Mul" && len(nextStep.Inputs) == 2 && len(nextStep.Outputs) == 1 {
 			cIdx := -1
@@ -794,34 +807,23 @@ func (p *metalPlan) detectFusedSDPA(
 				scale = c
 				skipSteps = append(skipSteps, nextStep.Index)
 				curVal = nextStep.Outputs[0]
-				nextStep = consumersByVal[curVal][0]
 			}
 		}
 
-		// Optional Add(scaled, mask) (commutative)
-		if nextStep.Operator == "Add" && len(nextStep.Inputs) == 2 && len(nextStep.Outputs) == 1 && isInternal1(nextStep.Outputs[0]) {
-			candMask := -1
-			if nextStep.Inputs[0] == curVal {
-				candMask = nextStep.Inputs[1]
-			} else if nextStep.Inputs[1] == curVal {
-				candMask = nextStep.Inputs[0]
-			}
+		// Optional additive mask chain:
+		// - 1+ direct Add(scores, mask)
+		// - OR 1+ Reshape(3D->4D) -> Add(mask1) [-> Add(mask2)...] -> Reshape(4D->3D)
+		var (
+			maskSkip     []int
+			maskSteps    []fusedSDPAMaskStep
+			reshapeSteps []fusedSDPAReshapeStep
+		)
+		curVal, maskSkip, maskSteps, reshapeSteps = sdpaMatchMaskChain(values, consumersByVal, isInternal1, curVal)
+		skipSteps = append(skipSteps, maskSkip...)
 
-			if candMask >= 0 && candMask != curVal {
-				maskStepIdx = nextStep.Index
-				maskIndex = candMask
-				skipSteps = append(skipSteps, nextStep.Index)
-				curVal = nextStep.Outputs[0]
-				nextStep = consumersByVal[curVal][0]
-			}
-		}
-
-		// Required Softmax(..., axis=-1 or 3)
+		// Required Softmax(..., axis=-1 or rank-1)
+		nextStep = consumersByVal[curVal][0]
 		if nextStep.Operator != "Softmax" || len(nextStep.Inputs) != 1 || nextStep.Inputs[0] != curVal || len(nextStep.Outputs) != 1 {
-			continue
-		}
-
-		if nextStep.Axis != -1 && nextStep.Axis != 3 {
 			continue
 		}
 
@@ -843,15 +845,23 @@ func (p *metalPlan) detectFusedSDPA(
 			continue
 		}
 
-		// Require rank-4 Q, K, V (when shape is known, or static rank-4 V) so we never
-		// mis-match a 2D projection MatMul after Softmax.
+		// Require rank-3 [B*H, S, D] or rank-4 [B, H, S, D] Q, K, V (with static rank V)
+		// so we never mis-match a 2D projection MatMul after Softmax.
 		qInfo := values[qIdx].Info
 		kInfo := values[ktIdx].Info
 		vInfo := values[vIdx].Info
-		if (qInfo.ShapeKnown && len(qInfo.Dimensions) != 4) ||
-			(kInfo.ShapeKnown && len(kInfo.Dimensions) != 4) ||
-			!vInfo.ShapeKnown || len(vInfo.Dimensions) != 4 ||
-			sdpaStaticDimsIncompatible(qInfo, vInfo) {
+		if !vInfo.ShapeKnown {
+			continue
+		}
+
+		rank := len(vInfo.Dimensions)
+		if (rank != 3 && rank != 4) ||
+			(qInfo.ShapeKnown && len(qInfo.Dimensions) != rank) ||
+			(kInfo.ShapeKnown && len(kInfo.Dimensions) != rank) ||
+			(nextStep.Axis != -1 && nextStep.Axis != int64(rank-1)) ||
+			(len(reshapeSteps) > 0 && rank != 3) ||
+			sdpaStaticDimsIncompatible(qInfo, vInfo, rank) ||
+			!sdpaStaticMasksCompatible(values, maskSteps, rank, len(reshapeSteps) > 0) {
 			continue
 		}
 
@@ -860,21 +870,29 @@ func (p *metalPlan) detectFusedSDPA(
 		kNeedsTrans := true
 		if trStep, hasTr := producerByVal[ktIdx]; hasTr && trStep.Operator == "Transpose" && trStep.PermutationSet && len(trStep.Inputs) == 1 && isInternal1(ktIdx) {
 			rawKInfo := values[trStep.Inputs[0]].Info
-			if slices.Equal(trStep.Permutation, []int64{0, 1, 3, 2}) {
+			if rank == 4 && slices.Equal(trStep.Permutation, []int64{0, 1, 3, 2}) {
 				// Alias rawK directly into ktIdx (skipping the GPU Transpose while preserving lifetime)
 				// when static shapes guarantee tryFusedSDPAStart will not fall back.
-				if sdpaStaticCanBypassKTranspose(qInfo, rawKInfo, vInfo, 1) {
+				if sdpaStaticCanBypassKTranspose(qInfo, rawKInfo, vInfo, 4, 1) {
 					kNeedsTrans = false
 					delete(p.fusedTransposeStep, trStep.Index)
 					delete(p.fusedMatMulStep, sMM1.Index)
 					p.fusedSDPATransposeSkip[trStep.Index] = sMM1.Index
 				}
-			} else if slices.Equal(trStep.Permutation, []int64{0, 2, 3, 1}) {
+			} else if rank == 4 && slices.Equal(trStep.Permutation, []int64{0, 2, 3, 1}) {
 				// ViT-style pattern: rewrite Transpose(rawK, [0,2,3,1]) -> [0,2,1,3] when
 				// static shapes guarantee tryFusedSDPAStart will accept the fused SDPA path.
-				if sdpaStaticCanBypassKTranspose(qInfo, rawKInfo, vInfo, 2) {
+				if sdpaStaticCanBypassKTranspose(qInfo, rawKInfo, vInfo, 4, 2) {
 					p.fusedSDPATransposeRewrite[trStep.Index] = []int64{0, 2, 1, 3}
 					kNeedsTrans = false
+				}
+			} else if rank == 3 && slices.Equal(trStep.Permutation, []int64{0, 2, 1}) {
+				// Rank-3 [B*H, Sk, D] -> [B*H, D, Sk]: alias rawK directly into ktIdx.
+				if sdpaStaticCanBypassKTranspose(qInfo, rawKInfo, vInfo, 3, -1) {
+					kNeedsTrans = false
+					delete(p.fusedTransposeStep, trStep.Index)
+					delete(p.fusedMatMulStep, sMM1.Index)
+					p.fusedSDPATransposeSkip[trStep.Index] = sMM1.Index
 				}
 			}
 		}
@@ -882,11 +900,12 @@ func (p *metalPlan) detectFusedSDPA(
 		p.fusedSDPA[sMM1.Index] = fusedSDPAInfo{
 			mm1StepIndex: sMM1.Index,
 			mm2StepIndex: sMM2.Index,
+			rank:         rank,
 			qIndex:       qIdx,
 			kIndex:       kIndex,
 			kNeedsTrans:  kNeedsTrans,
-			maskStepIdx:  maskStepIdx,
-			maskIndex:    maskIndex,
+			maskSteps:    maskSteps,
+			reshapeSteps: reshapeSteps,
 			vIndex:       vIdx,
 			scale:        scale,
 		}
@@ -968,22 +987,156 @@ func sdpaSupportsDims(seqQ, headDim, valDim int64) bool {
 	return seqQ <= 64
 }
 
-func sdpaStaticDimsIncompatible(qInfo, vInfo graph.ValueInfo) bool {
-	if !qInfo.ShapeKnown || len(qInfo.Dimensions) != 4 {
+func sdpaMatchMaskChain(
+	values []operators.Value,
+	consumersByVal [][]operators.Step,
+	isInternal1 func(int) bool,
+	startVal int,
+) (curVal int, skipSteps []int, maskSteps []fusedSDPAMaskStep, reshapeSteps []fusedSDPAReshapeStep) {
+	curVal = startVal
+	usedDirect := false
+	usedReshaped := false
+
+	const maxMaskStages = 4
+	for stage := 0; stage < maxMaskStages; stage++ {
+		if len(consumersByVal[curVal]) != 1 {
+			break
+		}
+
+		nextStep := consumersByVal[curVal][0]
+		if nextStep.Operator == "Add" && !usedReshaped &&
+			len(nextStep.Inputs) == 2 && len(nextStep.Outputs) == 1 && isInternal1(nextStep.Outputs[0]) {
+			candMask := -1
+			if nextStep.Inputs[0] == curVal {
+				candMask = nextStep.Inputs[1]
+			} else if nextStep.Inputs[1] == curVal {
+				candMask = nextStep.Inputs[0]
+			}
+
+			if candMask < 0 || candMask == curVal {
+				break
+			}
+
+			usedDirect = true
+			maskSteps = append(maskSteps, fusedSDPAMaskStep{
+				stepIndex: nextStep.Index,
+				maskIndex: candMask,
+			})
+			skipSteps = append(skipSteps, nextStep.Index)
+			curVal = nextStep.Outputs[0]
+			continue
+		}
+
+		if nextStep.Operator == "Reshape" && !usedDirect &&
+			len(nextStep.Inputs) == 2 && nextStep.Inputs[0] == curVal && nextStep.Inputs[1] >= 0 &&
+			len(nextStep.Outputs) == 1 && isInternal1(nextStep.Outputs[0]) {
+			r4Out := nextStep.Outputs[0]
+			if info := values[r4Out].Info; info.ShapeKnown && len(info.Dimensions) != 4 {
+				break
+			}
+
+			innerVal := r4Out
+			var blockSkips []int
+			var blockMasks []fusedSDPAMaskStep
+			blockSkips = append(blockSkips, nextStep.Index)
+			for len(blockMasks) < maxMaskStages && len(consumersByVal[innerVal]) == 1 {
+				addStep := consumersByVal[innerVal][0]
+				if addStep.Operator != "Add" || len(addStep.Inputs) != 2 || len(addStep.Outputs) != 1 || !isInternal1(addStep.Outputs[0]) {
+					break
+				}
+
+				candMask := -1
+				if addStep.Inputs[0] == innerVal {
+					candMask = addStep.Inputs[1]
+				} else if addStep.Inputs[1] == innerVal {
+					candMask = addStep.Inputs[0]
+				}
+
+				if candMask < 0 || candMask == innerVal {
+					break
+				}
+
+				blockMasks = append(blockMasks, fusedSDPAMaskStep{
+					stepIndex: addStep.Index,
+					maskIndex: candMask,
+				})
+				blockSkips = append(blockSkips, addStep.Index)
+				innerVal = addStep.Outputs[0]
+			}
+
+			if len(blockMasks) == 0 || len(consumersByVal[innerVal]) != 1 {
+				break
+			}
+
+			r3Step := consumersByVal[innerVal][0]
+			if r3Step.Operator != "Reshape" || len(r3Step.Inputs) != 2 || r3Step.Inputs[0] != innerVal || r3Step.Inputs[1] < 0 ||
+				len(r3Step.Outputs) != 1 || !isInternal1(r3Step.Outputs[0]) {
+				break
+			}
+
+			r3Out := r3Step.Outputs[0]
+			if info := values[r3Out].Info; info.ShapeKnown && len(info.Dimensions) != 3 {
+				break
+			}
+
+			usedReshaped = true
+			reshapeSteps = append(reshapeSteps, fusedSDPAReshapeStep{
+				stepIndex: nextStep.Index,
+				shapeIdx:  nextStep.Inputs[1],
+				allowZero: nextStep.AllowZero,
+			})
+			maskSteps = append(maskSteps, blockMasks...)
+			skipSteps = append(skipSteps, blockSkips...)
+			skipSteps = append(skipSteps, r3Step.Index)
+			curVal = r3Out
+			continue
+		}
+
+		break
+	}
+
+	return curVal, skipSteps, maskSteps, reshapeSteps
+}
+
+func sdpaStaticMasksCompatible(values []operators.Value, maskSteps []fusedSDPAMaskStep, rank int, has4DReshape bool) bool {
+	maxMaskRank := rank
+	if has4DReshape {
+		maxMaskRank = 4
+	}
+
+	for _, ms := range maskSteps {
+		mInfo := values[ms.maskIndex].Info
+		if mInfo.DataType != Invalid && mInfo.DataType != Float32 {
+			return false
+		}
+
+		if mInfo.ShapeKnown && (len(mInfo.Dimensions) == 0 || len(mInfo.Dimensions) > maxMaskRank) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func sdpaStaticDimsIncompatible(qInfo, vInfo graph.ValueInfo, rank int) bool {
+	if !qInfo.ShapeKnown || len(qInfo.Dimensions) != rank {
 		return false
 	}
 
-	headDimDim := qInfo.Dimensions[3]
+	seqQAxis := rank - 2
+	dimAxis := rank - 1
+
+	headDimDim := qInfo.Dimensions[dimAxis]
 	if headDimDim.Kind == graph.FixedDimension && (headDimDim.Value <= 0 || headDimDim.Value > 256) {
 		return true
 	}
 
-	valDimDim := vInfo.Dimensions[3]
+	valDimDim := vInfo.Dimensions[dimAxis]
 	if valDimDim.Kind == graph.FixedDimension && (valDimDim.Value <= 0 || valDimDim.Value > 256) {
 		return true
 	}
 
-	seqQDim := qInfo.Dimensions[2]
+	seqQDim := qInfo.Dimensions[seqQAxis]
 	if seqQDim.Kind == graph.FixedDimension && seqQDim.Value > 64 {
 		if (headDimDim.Kind == graph.FixedDimension && headDimDim.Value > 128) ||
 			(valDimDim.Kind == graph.FixedDimension && valDimDim.Value > 128) {
@@ -994,30 +1147,33 @@ func sdpaStaticDimsIncompatible(qInfo, vInfo graph.ValueInfo) bool {
 	return false
 }
 
-func sdpaStaticCanBypassKTranspose(qInfo, rawKInfo, vInfo graph.ValueInfo, kHeadAxis int) bool {
-	if !rawKInfo.ShapeKnown || len(rawKInfo.Dimensions) != 4 ||
-		rawKInfo.Dimensions[3].Kind != graph.FixedDimension ||
-		!vInfo.ShapeKnown || len(vInfo.Dimensions) != 4 ||
-		vInfo.Dimensions[3].Kind != graph.FixedDimension {
+func sdpaStaticCanBypassKTranspose(qInfo, rawKInfo, vInfo graph.ValueInfo, rank, kHeadAxis int) bool {
+	seqQAxis := rank - 2
+	dimAxis := rank - 1
+	if !rawKInfo.ShapeKnown || len(rawKInfo.Dimensions) != rank ||
+		rawKInfo.Dimensions[dimAxis].Kind != graph.FixedDimension ||
+		!vInfo.ShapeKnown || len(vInfo.Dimensions) != rank ||
+		vInfo.Dimensions[dimAxis].Kind != graph.FixedDimension {
 		return false
 	}
 
-	if qInfo.ShapeKnown && len(qInfo.Dimensions) == 4 {
+	if qInfo.ShapeKnown && len(qInfo.Dimensions) == rank {
 		if qInfo.Dimensions[0].Kind == graph.FixedDimension &&
 			rawKInfo.Dimensions[0].Kind == graph.FixedDimension &&
 			qInfo.Dimensions[0].Value != rawKInfo.Dimensions[0].Value {
 			return false
 		}
 
-		if qInfo.Dimensions[1].Kind == graph.FixedDimension &&
+		if rank == 4 && kHeadAxis >= 0 &&
+			qInfo.Dimensions[1].Kind == graph.FixedDimension &&
 			rawKInfo.Dimensions[kHeadAxis].Kind == graph.FixedDimension &&
 			qInfo.Dimensions[1].Value != rawKInfo.Dimensions[kHeadAxis].Value {
 			return false
 		}
 	}
 
-	headDim := rawKInfo.Dimensions[3].Value
-	valDim := vInfo.Dimensions[3].Value
+	headDim := rawKInfo.Dimensions[dimAxis].Value
+	valDim := vInfo.Dimensions[dimAxis].Value
 	if headDim <= 0 || headDim > 256 || valDim <= 0 || valDim > 256 {
 		return false
 	}
@@ -1026,64 +1182,169 @@ func sdpaStaticCanBypassKTranspose(qInfo, rawKInfo, vInfo graph.ValueInfo, kHead
 		return true
 	}
 
-	return qInfo.ShapeKnown && len(qInfo.Dimensions) == 4 &&
-		qInfo.Dimensions[2].Kind == graph.FixedDimension &&
-		qInfo.Dimensions[2].Value > 0 && qInfo.Dimensions[2].Value <= 64
+	return qInfo.ShapeKnown && len(qInfo.Dimensions) == rank &&
+		qInfo.Dimensions[seqQAxis].Kind == graph.FixedDimension &&
+		qInfo.Dimensions[seqQAxis].Value > 0 && qInfo.Dimensions[seqQAxis].Value <= 64
 }
 
-func (m *metalEvaluation) tryFusedSDPAStart(e *evaluation, info fusedSDPAInfo) (handled bool, err error) {
-	qType, qShape := m.valueMeta(e, info.qIndex)
-	kType, kShape := m.valueMeta(e, info.kIndex)
-	if qType != Float32 || kType != Float32 || len(qShape) != 4 || len(kShape) != 4 {
-		return false, nil
+func sdpaValidateMaskShape(maskShape []int64, maxRank int) bool {
+	return len(maskShape) > 0 && len(maskShape) <= maxRank && validGPUShape(maskShape)
+}
+
+func sdpaCombinedMaskShape(a, b []int64, maxRank int) ([]int64, bool) {
+	combined, err := tensor.BroadcastShape(a, b)
+	if err != nil || !sdpaValidateMaskShape(combined, maxRank) {
+		return nil, false
+	}
+
+	return combined, true
+}
+
+func sdpaOutputShape(rank int, qShape, kShape, vShape []int64) ([]int64, bool) {
+	if len(vShape) != rank || !validGPUShape(vShape) {
+		return nil, false
+	}
+
+	if rank == 4 {
+		return []int64{qShape[0], qShape[1], qShape[2], vShape[3]}, true
+	}
+
+	if vShape[0] != qShape[0] || vShape[1] != kShape[1] {
+		return nil, false
+	}
+
+	return []int64{qShape[0], qShape[1], vShape[2]}, true
+}
+
+func sdpaValidateRuntimeShapes(rank int, kNeedsTrans bool, qShape, kShape []int64, hasV bool, vShape []int64) (expectedKShape []int64, ok bool) {
+	if (rank != 3 && rank != 4) || len(qShape) != rank || len(kShape) != rank {
+		return nil, false
 	}
 
 	if !validGPUShape(qShape) || !validGPUShape(kShape) {
-		return false, nil
+		return nil, false
 	}
 
-	if info.maskIndex >= 0 {
-		maskType, maskShape := m.valueMeta(e, info.maskIndex)
-		if maskType != Invalid && (maskType != Float32 || len(maskShape) == 0 || len(maskShape) > 4 || !validGPUShape(maskShape)) {
-			return false, nil
-		}
+	if hasV && (len(vShape) != rank || !validGPUShape(vShape)) {
+		return nil, false
 	}
 
-	vType, vShape := m.valueMeta(e, info.vIndex)
-	if vType != Invalid && (vType != Float32 || len(vShape) != 4 || !validGPUShape(vShape)) {
-		return false, nil
-	}
-
-	headDim := qShape[3]
+	seqQAxis := rank - 2
+	dimAxis := rank - 1
+	headDim := qShape[dimAxis]
 	if headDim <= 0 || headDim > 256 {
-		return false, nil
+		return nil, false
 	}
 
-	var expectedKShape []int64
-	if info.kNeedsTrans {
-		if kShape[0] != qShape[0] || kShape[1] != qShape[1] || kShape[2] != headDim {
-			return false, nil
+	for a := 0; a < seqQAxis; a++ {
+		if kShape[a] != qShape[a] {
+			return nil, false
+		}
+	}
+
+	if kNeedsTrans {
+		if kShape[seqQAxis] != headDim {
+			return nil, false
 		}
 
-		expectedKShape = []int64{kShape[0], kShape[1], kShape[3], kShape[2]}
+		expectedKShape = slices.Clone(kShape)
+		expectedKShape[seqQAxis], expectedKShape[dimAxis] = kShape[dimAxis], kShape[seqQAxis]
 	} else {
-		if kShape[0] != qShape[0] || kShape[1] != qShape[1] || kShape[3] != headDim {
-			return false, nil
+		if kShape[dimAxis] != headDim {
+			return nil, false
 		}
 
 		expectedKShape = kShape
 	}
 
 	valDim := headDim
-	if vType != Invalid {
-		if vShape[0] != qShape[0] || vShape[1] != qShape[1] || vShape[2] != expectedKShape[2] {
-			return false, nil
+	if hasV {
+		for a := 0; a < seqQAxis; a++ {
+			if vShape[a] != qShape[a] {
+				return nil, false
+			}
 		}
 
-		valDim = vShape[3]
+		if vShape[seqQAxis] != expectedKShape[seqQAxis] {
+			return nil, false
+		}
+
+		valDim = vShape[dimAxis]
 	}
 
-	if !sdpaSupportsDims(qShape[2], headDim, valDim) {
+	if !sdpaSupportsDims(qShape[seqQAxis], headDim, valDim) {
+		return nil, false
+	}
+
+	return expectedKShape, true
+}
+
+func sdpaResolveReshapeBatchHeads(qShape, kShape, targetAxes []int64, allowZero bool, prevHasBH bool, prevB, prevH int64) (batch, heads int64, ok bool) {
+	if len(qShape) != 3 || len(kShape) != 3 {
+		return 0, 0, false
+	}
+
+	scoresShape := []int64{qShape[0], qShape[1], kShape[1]}
+	shape4D, err := operators.ResolveReshapeMode(scoresShape, targetAxes, allowZero)
+	if err != nil || len(shape4D) != 4 {
+		return 0, 0, false
+	}
+
+	batch, heads = shape4D[0], shape4D[1]
+	if batch <= 0 || heads <= 0 || batch*heads != qShape[0] || shape4D[2] != qShape[1] || shape4D[3] != kShape[1] {
+		return 0, 0, false
+	}
+
+	if prevHasBH && (batch != prevB || heads != prevH) {
+		return 0, 0, false
+	}
+
+	return batch, heads, true
+}
+
+func sdpaBatchHeads(rank int, qShape []int64, hasBatchHeads bool, batch, heads int64) (b, h int64) {
+	if rank == 4 {
+		return qShape[0], qShape[1]
+	}
+
+	if hasBatchHeads {
+		return batch, heads
+	}
+
+	return 1, qShape[0]
+}
+
+func (m *metalEvaluation) tryFusedSDPAStart(e *evaluation, info fusedSDPAInfo) (handled bool, err error) {
+	rank := info.rank
+	if rank == 0 {
+		rank = 4
+	}
+
+	qType, qShape := m.valueMeta(e, info.qIndex)
+	kType, kShape := m.valueMeta(e, info.kIndex)
+	if qType != Float32 || kType != Float32 {
+		return false, nil
+	}
+
+	maxMaskRank := rank
+	if len(info.reshapeSteps) > 0 {
+		maxMaskRank = 4
+	}
+
+	for _, ms := range info.maskSteps {
+		maskType, maskShape := m.valueMeta(e, ms.maskIndex)
+		if maskType != Invalid && (maskType != Float32 || !sdpaValidateMaskShape(maskShape, maxMaskRank)) {
+			return false, nil
+		}
+	}
+
+	vType, vShape := m.valueMeta(e, info.vIndex)
+	if vType != Invalid && vType != Float32 {
+		return false, nil
+	}
+
+	expectedKShape, ok := sdpaValidateRuntimeShapes(rank, info.kNeedsTrans, qShape, kShape, vType != Invalid, vShape)
+	if !ok {
 		return false, nil
 	}
 
@@ -1127,7 +1388,12 @@ func (m *metalEvaluation) tryFusedSDPAStart(e *evaluation, info fusedSDPAInfo) (
 			return true, fmt.Errorf("allocate Metal SDPA K transpose buffer: %w", allocErr)
 		}
 
-		if err = m.scope.Transpose(k, kTrans, []int{0, 1, 3, 2}); err != nil {
+		perm := []int{0, 1, 3, 2}
+		if rank == 3 {
+			perm = []int{0, 2, 1}
+		}
+
+		if err = m.scope.Transpose(k, kTrans, perm); err != nil {
 			m.releaseBuffer(qTmpRoot)
 			m.releaseBuffer(kTmpRoot)
 			m.releaseBuffer(kTransRoot)
@@ -1172,14 +1438,66 @@ func (m *metalEvaluation) tryFusedSDPAStart(e *evaluation, info fusedSDPAInfo) (
 	return true, nil
 }
 
-func (m *metalEvaluation) holdFusedSDPAMask(e *evaluation, mm1StepIdx int, info fusedSDPAInfo) (err error) {
+func (m *metalEvaluation) handleFusedSDPASkipStep(e *evaluation, step operators.Step, mm1StepIdx int, info fusedSDPAInfo) (err error) {
+	for _, r := range info.reshapeSteps {
+		if r.stepIndex == step.Index {
+			return m.recordFusedSDPAReshape(e, mm1StepIdx, r)
+		}
+	}
+
+	for _, ms := range info.maskSteps {
+		if ms.stepIndex == step.Index {
+			maxMaskRank := info.rank
+			if maxMaskRank == 0 {
+				maxMaskRank = 4
+			}
+
+			if len(info.reshapeSteps) > 0 {
+				maxMaskRank = 4
+			}
+
+			return m.holdFusedSDPAMask(e, mm1StepIdx, ms.maskIndex, maxMaskRank)
+		}
+	}
+
+	return nil
+}
+
+func (m *metalEvaluation) recordFusedSDPAReshape(e *evaluation, mm1StepIdx int, r fusedSDPAReshapeStep) (err error) {
 	held := m.fusedSDPAHeld[mm1StepIdx]
-	if held == nil || info.maskIndex < 0 {
+	if held == nil {
 		return nil
 	}
 
-	maskType, maskShape := m.valueMeta(e, info.maskIndex)
-	if maskType != Float32 || len(maskShape) == 0 || len(maskShape) > 4 || !validGPUShape(maskShape) {
+	shapeTensor := e.storage.values[r.shapeIdx]
+	if shapeTensor == nil || shapeTensor.DataType() != Int64 || shapeTensor.Rank() != 1 {
+		return fmt.Errorf("invalid Metal SDPA 4D reshape target tensor")
+	}
+
+	axes, err := shapeTensor.Int64Values()
+	if err != nil {
+		return err
+	}
+
+	batch, heads, ok := sdpaResolveReshapeBatchHeads(held.qShape, held.kShape, axes, r.allowZero, held.hasBatchHeads, held.batch, held.heads)
+	if !ok {
+		return fmt.Errorf("incompatible Metal SDPA 4D reshape %v for Q=%v K=%v", axes, held.qShape, held.kShape)
+	}
+
+	held.batch = batch
+	held.heads = heads
+	held.hasBatchHeads = true
+	return nil
+}
+
+func (m *metalEvaluation) holdFusedSDPAMask(e *evaluation, mm1StepIdx, maskIndex, maxMaskRank int) (err error) {
+	held := m.fusedSDPAHeld[mm1StepIdx]
+	if held == nil || maskIndex < 0 {
+		return nil
+	}
+
+	maskType, maskShape := m.valueMeta(e, maskIndex)
+	if maskType != Float32 || !sdpaValidateMaskShape(maskShape, maxMaskRank) {
 		return fmt.Errorf("unsupported Metal SDPA mask shape %v", maskShape)
 	}
 
@@ -1188,7 +1506,7 @@ func (m *metalEvaluation) holdFusedSDPAMask(e *evaluation, mm1StepIdx int, info 
 		maskTmp *gpu.Tensor
 	)
 
-	if mask, err = m.ensureDeviceInput(e, info.maskIndex); err != nil {
+	if mask, err = m.ensureDeviceInput(e, maskIndex); err != nil {
 		return err
 	}
 
@@ -1196,17 +1514,57 @@ func (m *metalEvaluation) holdFusedSDPAMask(e *evaluation, mm1StepIdx int, info 
 		return err
 	}
 
-	maskRoot := m.roots[info.maskIndex]
-	if maskTmp == nil && maskRoot != nil {
-		m.refs[maskRoot]++
-	} else {
-		maskRoot = nil
+	if held.mask == nil {
+		maskRoot := m.roots[maskIndex]
+		if maskTmp == nil && maskRoot != nil {
+			m.refs[maskRoot]++
+		} else {
+			maskRoot = nil
+		}
+
+		held.mask = mask
+		held.maskRoot = maskRoot
+		held.maskTmp = maskTmp
+		held.maskShape = slices.Clone(maskShape)
+		return nil
 	}
 
-	held.mask = mask
-	held.maskRoot = maskRoot
-	held.maskTmp = maskTmp
-	held.maskShape = slices.Clone(maskShape)
+	defer m.releaseBuffer(maskTmp)
+	combinedShape, ok := sdpaCombinedMaskShape(held.maskShape, maskShape, maxMaskRank)
+	if !ok {
+		return fmt.Errorf("incompatible Metal SDPA masks %v and %v", held.maskShape, maskShape)
+	}
+
+	combined, combinedRoot, err := m.acquireBufferForDType(held.target, combinedShape)
+	if err != nil {
+		return fmt.Errorf("allocate Metal SDPA combined mask: %w", err)
+	}
+
+	if err = m.ensureScope(); err != nil {
+		m.releaseBuffer(combinedRoot)
+		return err
+	}
+
+	if slices.Equal(held.maskShape, maskShape) {
+		err = m.scope.Add(held.mask, mask, combined)
+	} else {
+		err = m.scope.AddBroadcast(held.mask, mask, combined)
+	}
+
+	if err != nil {
+		m.releaseBuffer(combinedRoot)
+		return fmt.Errorf("encode Metal SDPA mask combine: %w", err)
+	}
+
+	if held.maskRoot != nil {
+		m.releaseBuffer(held.maskRoot)
+	}
+
+	m.releaseBuffer(held.maskTmp)
+	held.mask = combined
+	held.maskRoot = nil
+	held.maskTmp = combinedRoot
+	held.maskShape = combinedShape
 	return nil
 }
 
@@ -1215,12 +1573,17 @@ func (m *metalEvaluation) finishFusedSDPA(e *evaluation, step operators.Step, mm
 	delete(m.fusedSDPAHeld, mm1StepIdx)
 	defer m.releaseFusedSDPAHeld(held)
 
+	rank := info.rank
+	if rank == 0 {
+		rank = 4
+	}
+
 	vType, vShape := m.valueMeta(e, info.vIndex)
-	if vType != Float32 || len(vShape) != 4 || !validGPUShape(vShape) {
+	outShape, ok := sdpaOutputShape(rank, held.qShape, held.kShape, vShape)
+	if vType != Float32 || !ok {
 		return fmt.Errorf("invalid Metal SDPA V shape %v", vShape)
 	}
 
-	outShape := []int64{held.qShape[0], held.qShape[1], held.qShape[2], vShape[3]}
 	if err = m.validateAndReserve(e, outShape); err != nil {
 		return err
 	}
@@ -1250,7 +1613,32 @@ func (m *metalEvaluation) finishFusedSDPA(e *evaluation, step operators.Step, mm
 		return err
 	}
 
-	if err = m.scope.ScaledDotProductAttention(held.q, held.k, v, held.mask, dst, info.scale); err != nil {
+	qIn, kIn, vIn, dstIn := held.q, held.k, v, dst
+	if rank == 3 {
+		batch, heads := sdpaBatchHeads(rank, held.qShape, held.hasBatchHeads, held.batch, held.heads)
+		specs := [4]struct {
+			dst   **gpu.Tensor
+			src   *gpu.Tensor
+			shape []int64
+		}{
+			{&qIn, held.q, []int64{batch, heads, held.qShape[1], held.qShape[2]}},
+			{&kIn, held.k, []int64{batch, heads, held.kShape[1], held.qShape[2]}},
+			{&vIn, v, []int64{batch, heads, held.kShape[1], vShape[2]}},
+			{&dstIn, dst, []int64{batch, heads, held.qShape[1], vShape[2]}},
+		}
+		for _, spec := range specs {
+			view, viewErr := spec.src.View(spec.shape)
+			if viewErr != nil {
+				m.releaseBuffer(dstRoot)
+				return fmt.Errorf("create Metal SDPA 4D view: %w", viewErr)
+			}
+
+			m.views = append(m.views, view)
+			*spec.dst = view
+		}
+	}
+
+	if err = m.scope.ScaledDotProductAttention(qIn, kIn, vIn, held.mask, dstIn, info.scale); err != nil {
 		m.releaseBuffer(dstRoot)
 		return fmt.Errorf("encode Metal ScaledDotProductAttention: %w", err)
 	}
