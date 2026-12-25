@@ -9630,3 +9630,141 @@ func TestMetalIfBranchSliceOuterGt1Parity(t *testing.T) {
 		compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-5)
 	}
 }
+
+func TestMetalFP16ExtremeAttentionMaskNoNaN(t *testing.T) {
+	requireMetal(t)
+
+	// Reproduces Whisper decoder_with_past mask: ConstantOfShape(-FLT_MAX) * Cast(bool->f32).
+	// Previously overflowed to -Inf in FP16 so (-Inf)*0.0 produced NaN logits.
+	makeDyn4DFloat := func(name string) *onnxpb.ValueInfoProto {
+		return &onnxpb.ValueInfoProto{
+			Name: proto.String(name),
+			Type: &onnxpb.TypeProto{
+				Value: &onnxpb.TypeProto_TensorType{
+					TensorType: &onnxpb.TypeProto_Tensor{
+						ElemType: proto.Int32(int32(onnxpb.TensorProto_FLOAT)),
+						Shape: &onnxpb.TensorShapeProto{
+							Dim: []*onnxpb.TensorShapeProto_Dimension{
+								{Value: &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "batch"}},
+								{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 2}},
+								{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 1}},
+								{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 4}},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+	makeFixedBool := func(name string, dims []int64) *onnxpb.ValueInfoProto {
+		shapeDims := make([]*onnxpb.TensorShapeProto_Dimension, len(dims))
+		for i, d := range dims {
+			shapeDims[i] = &onnxpb.TensorShapeProto_Dimension{
+				Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: d},
+			}
+		}
+
+		return &onnxpb.ValueInfoProto{
+			Name: proto.String(name),
+			Type: &onnxpb.TypeProto{
+				Value: &onnxpb.TypeProto_TensorType{
+					TensorType: &onnxpb.TypeProto_Tensor{
+						ElemType: proto.Int32(int32(onnxpb.TensorProto_BOOL)),
+						Shape:    &onnxpb.TensorShapeProto{Dim: shapeDims},
+					},
+				},
+			},
+		}
+	}
+
+	wire := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(14)}},
+		Graph: &onnxpb.GraphProto{
+			Name: proto.String("fp16_extreme_mask_no_nan"),
+			Input: []*onnxpb.ValueInfoProto{
+				makeDyn4DFloat("scores"),
+				makeFixedBool("mask_cond", []int64{1, 1, 1, 4}),
+			},
+			Output: []*onnxpb.ValueInfoProto{
+				makeDyn4DFloat("out"),
+			},
+			Node: []*onnxpb.NodeProto{
+				{Name: proto.String("shape"), OpType: proto.String("Shape"), Input: []string{"mask_cond"}, Output: []string{"mask_shape"}},
+				{
+					Name:   proto.String("cos"),
+					OpType: proto.String("ConstantOfShape"),
+					Input:  []string{"mask_shape"},
+					Output: []string{"neg_max"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("value"), Type: onnxpb.AttributeProto_TENSOR.Enum(), T: makeFloatInitializer("fill", []int64{1}, []float32{-math.MaxFloat32})},
+					},
+				},
+				{
+					Name:      proto.String("cast_bool"),
+					OpType:    proto.String("Cast"),
+					Input:     []string{"mask_cond"},
+					Output:    []string{"mask_f32"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)}},
+				},
+				{Name: proto.String("mul_mask"), OpType: proto.String("Mul"), Input: []string{"neg_max", "mask_f32"}, Output: []string{"add_mask"}},
+				{Name: proto.String("add_scores"), OpType: proto.String("Add"), Input: []string{"scores", "add_mask"}, Output: []string{"masked"}},
+				{
+					Name:      proto.String("sm"),
+					OpType:    proto.String("Softmax"),
+					Input:     []string{"masked"},
+					Output:    []string{"out"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(-1)}},
+				},
+			},
+		},
+	}
+
+	data := modelBytes(t, wire)
+	cpuSess := modelSession(t, loadedModel(t, data, Options{}))
+	gpuSess := modelSession(t, loadedModel(t, data, Options{
+		Execution: ExecutionOptions{
+			Device:              DeviceMetal,
+			WeightPrecision:     WeightFloat16,
+			ActivationPrecision: ActivationFloat16,
+		},
+	}))
+
+	condTensor, err := NewBool([]int64{1, 1, 1, 4}, []bool{false, false, true, true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inputs := map[string]*Tensor{
+		"scores":    floatTensor(t, []int64{1, 2, 1, 4}, []float32{0.5, 1.2, -0.3, 0.8, -0.2, 0.4, 1.5, -0.7}),
+		"mask_cond": condTensor,
+	}
+
+	cpuOut, err := cpuSess.Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gpuOut, err := gpuSess.Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vals, err := gpuOut[0].Tensor.Float32Values()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i, v := range vals {
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			t.Fatalf("output[%d] is %v (want finite)", i, v)
+		}
+	}
+
+	stats, err := gpuSess.GPUStats()
+	if err != nil || stats.ScopeSubmits != 1 {
+		t.Fatalf("unexpected FP16 mask stats: %+v err=%v", stats, err)
+	}
+
+	compareOutputsAgainstCPU(t, cpuOut, gpuOut, 5e-3, 5e-3)
+}
