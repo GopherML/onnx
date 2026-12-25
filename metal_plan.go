@@ -148,6 +148,7 @@ type metalPlan struct {
 	fusedGatherDQFinal        map[int]fusedGatherDQInfo
 	scalarFloat32Constants    map[int]float32
 	activationNeedsFloat32    []bool
+	stepNeedsFloat32          map[int]bool
 	allConsumersCPUOnly       []bool
 	stats                     GPUStats
 }
@@ -314,14 +315,16 @@ func (p *metalPlan) uploadConstants(
 			if trStepIdx, fused := p.fusedMatMulStep[step.Index]; fused {
 				if left := step.Inputs[0]; left >= 0 {
 					usedGeneral[left] = true
-					needsFloat32[left] = true
+					if p.options.ActivationPrecision != ActivationFloat16 {
+						needsFloat32[left] = true
+					}
 				}
 
 				if right := p.fusedTransposeStep[trStepIdx].inputIndex; right >= 0 {
 					usedGeneral[right] = true
 					if constants[right] != nil && constants[right].Rank() >= 2 && constants[right].Rank() <= 6 {
 						reducedEligible[right] = true
-					} else {
+					} else if p.options.ActivationPrecision != ActivationFloat16 {
 						needsFloat32[right] = true
 					}
 				}
@@ -357,7 +360,7 @@ func (p *metalPlan) uploadConstants(
 
 		if usedGeneral[index] {
 			dtype := gpu.Float32
-			if p.options.ActivationPrecision == ActivationFloat16 && !needsFloat32[index] && len(uploadShape) >= 1 && len(uploadShape) <= 6 {
+			if p.options.ActivationPrecision == ActivationFloat16 && !needsFloat32[index] && !hasFloat16OverflowValue(hostValues) && len(uploadShape) >= 1 && len(uploadShape) <= 6 {
 				dtype = gpu.Float16
 			} else if p.options.WeightPrecision != WeightFloat32 && reducedEligible[index] && !needsFloat32[index] && len(shape) >= 1 && len(shape) <= 6 {
 				dtype = p.options.WeightPrecision.gpuDType()
@@ -410,7 +413,7 @@ func (p *metalPlan) uploadConstants(
 	}
 
 	if p.options.ActivationPrecision == ActivationFloat16 {
-		p.activationNeedsFloat32 = p.computeActivationFloat32Needs(values, steps, constants)
+		p.activationNeedsFloat32, p.stepNeedsFloat32 = p.computeActivationFloat32Needs(values, steps, constants)
 	}
 
 	p.allConsumersCPUOnly = computeAllConsumersCPUOnlyWithFusions(values, steps, outputNames, p.fusedQDQSkip, p.dynQuantSteps)
@@ -1067,16 +1070,82 @@ func validGPUShape(shape []int64) (ok bool) {
 	return true
 }
 
+const float16MaxFinite = 65504.0
+
+func isFloat16OverflowFinite(v float32) (overflow bool) {
+	f := float64(v)
+	return !math.IsNaN(f) && !math.IsInf(f, 0) && math.Abs(f) > float16MaxFinite
+}
+
+func hasFloat16OverflowValue(values []float32) (overflow bool) {
+	for _, v := range values {
+		if isFloat16OverflowFinite(v) {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (p *metalPlan) computeActivationFloat32Needs(
 	values []operators.Value,
 	steps []operators.Step,
 	constants []*graph.Constant,
-) (needs []bool) {
+) (needs []bool, stepNeeds map[int]bool) {
 	needs = make([]bool, len(values))
+	extremeFloat32 := make([]bool, len(values))
+	int32Range := make([]bool, len(values))
+
+	for idx, constant := range constants {
+		if constant == nil || constant.DataType() != Float32 {
+			continue
+		}
+
+		if vals, err := constant.Float32Values(); err == nil && hasFloat16OverflowValue(vals) {
+			extremeFloat32[idx] = true
+			needs[idx] = true
+		}
+	}
+
+	markStepFloat32 := func(step operators.Step) {
+		if stepNeeds == nil {
+			stepNeeds = make(map[int]bool)
+		}
+
+		stepNeeds[step.Index] = true
+		for _, inIdx := range step.Inputs {
+			if inIdx >= 0 && inIdx < len(needs) {
+				needs[inIdx] = true
+			}
+		}
+	}
+
 	for _, step := range steps {
 		switch step.Operator {
 		case "Constant":
 			continue
+		case "ConstantOfShape":
+			if step.FillType == Float32 && isFloat16OverflowFinite(step.FillFloat32) && len(step.Outputs) > 0 && step.Outputs[0] >= 0 {
+				outIdx := step.Outputs[0]
+				extremeFloat32[outIdx] = true
+				needs[outIdx] = true
+			}
+
+			for _, idx := range step.Inputs {
+				if idx >= 0 {
+					needs[idx] = true
+				}
+			}
+		case "MatMulInteger", "ConvInteger":
+			if len(step.Outputs) > 0 && step.Outputs[0] >= 0 {
+				int32Range[step.Outputs[0]] = true
+			}
+
+			for _, idx := range step.Inputs {
+				if idx >= 0 {
+					needs[idx] = true
+				}
+			}
 		case "BatchNormalization":
 			if _, folded := p.foldedBNStep[step.Index]; folded {
 				continue
@@ -1145,10 +1214,58 @@ func (p *metalPlan) computeActivationFloat32Needs(
 					needs[idx] = true
 				}
 			}
+		case "Mul", "Div", "Sub":
+			hasExtreme := false
+			hasInt32 := false
+			for _, idx := range step.Inputs {
+				if idx >= 0 {
+					if extremeFloat32[idx] {
+						hasExtreme = true
+					}
+
+					if int32Range[idx] {
+						hasInt32 = true
+					}
+				}
+			}
+
+			if hasExtreme {
+				markStepFloat32(step)
+				if len(step.Outputs) > 0 && step.Outputs[0] >= 0 {
+					extremeFloat32[step.Outputs[0]] = true
+					needs[step.Outputs[0]] = true
+				}
+			} else if hasInt32 && (step.Operator == "Mul" || step.Operator == "Div") {
+				markStepFloat32(step)
+			}
+		case "Add":
+			if len(step.Inputs) == 2 && step.Inputs[0] >= 0 && step.Inputs[1] >= 0 &&
+				extremeFloat32[step.Inputs[0]] && extremeFloat32[step.Inputs[1]] {
+				markStepFloat32(step)
+				if len(step.Outputs) > 0 && step.Outputs[0] >= 0 {
+					extremeFloat32[step.Outputs[0]] = true
+					needs[step.Outputs[0]] = true
+				}
+			}
+		case "Identity", "Reshape", "Flatten", "Squeeze", "Unsqueeze", "Transpose", "Expand", "Slice", "Concat":
+			hasExtreme := false
+			for _, idx := range step.Inputs {
+				if idx >= 0 && extremeFloat32[idx] {
+					hasExtreme = true
+					break
+				}
+			}
+
+			if hasExtreme {
+				markStepFloat32(step)
+				if len(step.Outputs) > 0 && step.Outputs[0] >= 0 {
+					extremeFloat32[step.Outputs[0]] = true
+					needs[step.Outputs[0]] = true
+				}
+			}
 		case "Relu", "LeakyRelu", "Sigmoid", "Tanh", "Gelu", "Silu", "Sqrt", "Abs", "Exp", "Erf",
 			"Softmax", "LayerNormalization", "MaxPool", "AveragePool", "GlobalAveragePool",
-			"Concat", "Transpose", "Reshape", "Flatten", "Squeeze", "Unsqueeze", "Identity",
-			"Add", "Sub", "Mul", "Div", "Gather", "Expand", "Split", "ReduceMean", "ReduceSum", "Pow", "Resize", "Slice",
+			"Gather", "Split", "ReduceMean", "ReduceSum", "Pow", "Resize",
 			"MatMul":
 			continue
 		case "Gemm":
@@ -1168,11 +1285,36 @@ func (p *metalPlan) computeActivationFloat32Needs(
 		case "Cast":
 			if step.CastTo != Float32 && len(step.Inputs) > 0 && step.Inputs[0] >= 0 {
 				needs[step.Inputs[0]] = true
+			} else if step.CastTo == Float32 && len(step.Inputs) > 0 && step.Inputs[0] >= 0 && len(step.Outputs) > 0 && step.Outputs[0] >= 0 {
+				inIdx := step.Inputs[0]
+				outIdx := step.Outputs[0]
+				if int32Range[inIdx] {
+					int32Range[outIdx] = true
+					needs[outIdx] = true
+				}
+
+				if extremeFloat32[inIdx] {
+					extremeFloat32[outIdx] = true
+					needs[outIdx] = true
+				}
 			}
 		default:
+			hasExtreme := false
 			for _, idx := range step.Inputs {
 				if idx >= 0 {
 					needs[idx] = true
+					if extremeFloat32[idx] {
+						hasExtreme = true
+					}
+				}
+			}
+
+			if hasExtreme {
+				for _, outIdx := range step.Outputs {
+					if outIdx >= 0 {
+						extremeFloat32[outIdx] = true
+						needs[outIdx] = true
+					}
 				}
 			}
 		}
@@ -1206,7 +1348,7 @@ func (p *metalPlan) computeActivationFloat32Needs(
 		}
 	}
 
-	return needs
+	return needs, stepNeeds
 }
 
 func sameDeclaredShape(values []operators.Value, aIdx, bIdx int) (same bool) {

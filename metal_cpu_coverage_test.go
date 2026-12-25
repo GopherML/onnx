@@ -239,7 +239,7 @@ func TestMetalPlanPureGoLogicAndValidation(t *testing.T) {
 	p.classifyStepInputs(operators.Step{Operator: "ReduceMean", Inputs: []int{0}}, consts, usedG, usedT, needsF32, redElig)
 
 	p.foldedBNStep[1] = 0
-	_ = p.computeActivationFloat32Needs(values, steps, consts)
+	_, _ = p.computeActivationFloat32Needs(values, steps, consts)
 	_ = computeAllConsumersCPUOnly(values, steps, map[string]int{"mat_out": 14})
 
 	// uploadConstants on a pure integer/scalar graph (zero GPU tensor allocations).
@@ -988,7 +988,7 @@ func TestMetalPlanAndEvaluationExtraPureGoPaths(t *testing.T) {
 		{Index: 5, Operator: "Concat", Inputs: []int{6, 0}, Outputs: []int{7}},
 		{Index: 6, Operator: "Add", Inputs: []int{7, 6}, Outputs: []int{8}},
 	}
-	_ = p.computeActivationFloat32Needs(vals, actSteps, consts)
+	_, _ = p.computeActivationFloat32Needs(vals, actSteps, consts)
 
 	// materializeDeferredTranspose & materializeInputs with deferredTranspose whose srcHost is already on CPU.
 	evalPlan := &executionPlan{
@@ -1386,4 +1386,61 @@ func TestMetalGauntlet5PureGoCoverage(t *testing.T) {
 			t.Fatalf("tryStep(%s) resident nil device = (%v, %v), want (true, error)", step.Operator, handled, dErr)
 		}
 	}
+}
+
+func TestMetalPlanFP16MaskPreservation(t *testing.T) {
+	t.Run("computeActivationFloat32Needs_preserves_extreme_mask_and_int32_rescale", func(t *testing.T) {
+		extremeConst := graph.NewConstant("ext", mustTensorF32(t, []int64{1}, []float32{-math.MaxFloat32}))
+		normalConst := graph.NewConstant("norm", mustTensorF32(t, []int64{1}, []float32{0.125}))
+		if !hasFloat16OverflowValue([]float32{-math.MaxFloat32}) || hasFloat16OverflowValue([]float32{65504.0, -100.0}) {
+			t.Fatalf("hasFloat16OverflowValue boundary mismatch")
+		}
+
+		p := &metalPlan{
+			options:            ExecutionOptions{Device: DeviceMetal, ActivationPrecision: ActivationFloat16},
+			foldedBNStep:       make(map[int]int),
+			foldedConvs:        make(map[int]foldedConv),
+			fusedTransposeStep: make(map[int]fusedTransposeInfo),
+			weights:            make(map[int]*gpu.Tensor),
+		}
+		values := make([]operators.Value, 16)
+		consts := make([]*graph.Constant, 16)
+		consts[1] = extremeConst
+		consts[11] = normalConst
+
+		steps := []operators.Step{
+			{Index: 0, Operator: "ConstantOfShape", FillType: Float32, FillFloat32: -math.MaxFloat32, Inputs: []int{0}, Outputs: []int{2}},
+			{Index: 1, Operator: "Mul", Inputs: []int{2, 3}, Outputs: []int{4}},
+			{Index: 2, Operator: "Unsqueeze", Inputs: []int{4}, Outputs: []int{5}},
+			{Index: 3, Operator: "Expand", Inputs: []int{5}, Outputs: []int{6}},
+			{Index: 4, Operator: "Add", Inputs: []int{6, 1}, Outputs: []int{7}},
+			{Index: 5, Operator: "MatMulInteger", Inputs: []int{8, 9}, Outputs: []int{10}},
+			{Index: 6, Operator: "Cast", CastTo: Float32, Inputs: []int{10}, Outputs: []int{12}},
+			{Index: 7, Operator: "Mul", Inputs: []int{12, 11}, Outputs: []int{13}},
+			{Index: 8, Operator: "Where", Inputs: []int{14, 7, 11}, Outputs: []int{15}},
+		}
+
+		needs, stepNeeds := p.computeActivationFloat32Needs(values, steps, consts)
+		for _, idx := range []int{1, 2, 3, 4, 5, 6, 7, 12, 15} {
+			if !needs[idx] {
+				t.Fatalf("expected needs[%d]=true, got false", idx)
+			}
+		}
+
+		for _, sIdx := range []int{1, 2, 3, 4, 7} {
+			if !stepNeeds[sIdx] {
+				t.Fatalf("expected stepNeeds[%d]=true, got false", sIdx)
+			}
+		}
+
+		p.stepNeedsFloat32 = stepNeeds
+		m := newMetalEvaluation(context.Background(), p, newMetalCache(nil), len(values))
+		if got := m.stepActivationDType(1); got != gpu.Float32 {
+			t.Fatalf("stepActivationDType(1) = %v, want Float32", got)
+		}
+
+		if got := m.stepActivationDType(99); got != gpu.Float16 {
+			t.Fatalf("stepActivationDType(99) = %v, want Float16", got)
+		}
+	})
 }

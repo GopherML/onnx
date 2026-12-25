@@ -1098,23 +1098,26 @@ func (m *metalEvaluation) tryElementwise(e *evaluation, step operators.Step) (ha
 		return true, err
 	}
 
+	target := m.stepActivationDType(step.Index)
 	if step.Operator == "Mul" {
 		if scale, isLeftScalar := m.plan.scalarFloat32Constants[leftIdx]; isLeftScalar && slices.Equal(rightShape, outShape) {
-			return m.encodeMetalScale(e, rightIdx, step.Outputs[0], outShape, scale)
+			return m.encodeMetalScale(e, rightIdx, step.Outputs[0], outShape, scale, target)
 		}
+
 		if scale, isRightScalar := m.plan.scalarFloat32Constants[rightIdx]; isRightScalar && slices.Equal(leftShape, outShape) {
-			return m.encodeMetalScale(e, leftIdx, step.Outputs[0], outShape, scale)
+			return m.encodeMetalScale(e, leftIdx, step.Outputs[0], outShape, scale, target)
 		}
 	} else if step.Operator == "Div" {
 		if denom, isRightScalar := m.plan.scalarFloat32Constants[rightIdx]; isRightScalar && slices.Equal(leftShape, outShape) {
 			if inv, ok := exactReciprocalPowerOfTwo(denom); ok {
-				return m.encodeMetalScale(e, leftIdx, step.Outputs[0], outShape, inv)
+				return m.encodeMetalScale(e, leftIdx, step.Outputs[0], outShape, inv, target)
 			}
 		}
 	} else if step.Operator == "Add" && leftIdx != rightIdx && len(outShape) > 0 {
 		if handled, err = m.tryInPlaceAddRowVector(e, leftIdx, rightIdx, leftShape, rightShape, step.Outputs[0], outShape); handled || err != nil {
 			return handled, err
 		}
+
 		if handled, err = m.tryInPlaceAddRowVector(e, rightIdx, leftIdx, rightShape, leftShape, step.Outputs[0], outShape); handled || err != nil {
 			return handled, err
 		}
@@ -1122,7 +1125,6 @@ func (m *metalEvaluation) tryElementwise(e *evaluation, step operators.Step) (ha
 
 	var (
 		sameShape    = slices.Equal(leftShape, rightShape)
-		target       = m.activationDType()
 		left         *gpu.Tensor
 		leftTmpRoot  *gpu.Tensor
 		right        *gpu.Tensor
@@ -1194,6 +1196,7 @@ func (m *metalEvaluation) encodeMetalScale(
 	outputIdx int,
 	outShape []int64,
 	scale float32,
+	target gpu.DType,
 ) (handled bool, err error) {
 	var (
 		input        *gpu.Tensor
@@ -1202,7 +1205,6 @@ func (m *metalEvaluation) encodeMetalScale(
 		dstRoot      *gpu.Tensor
 	)
 
-	target := m.activationDType()
 	if input, err = m.ensureDeviceInput(e, inputIdx); err != nil {
 		return true, err
 	}
@@ -3064,7 +3066,7 @@ func (m *metalEvaluation) tryExpand(e *evaluation, step operators.Step) (handled
 		dstRoot     *gpu.Tensor
 	)
 
-	target := m.activationDType()
+	target := m.stepActivationDType(step.Index)
 	if data, err = m.ensureDeviceInput(e, dataIdx); err != nil {
 		return true, err
 	}
@@ -4074,7 +4076,7 @@ func (m *metalEvaluation) trySlice(e *evaluation, step operators.Step) (handled 
 		dstRoot      *gpu.Tensor
 	)
 
-	target := m.activationDType()
+	target := m.stepActivationDType(step.Index)
 	if input, err = m.ensureDeviceInput(e, dataIdx); err != nil {
 		return true, err
 	}
@@ -4382,6 +4384,14 @@ func (m *metalEvaluation) activationDType() (dtype gpu.DType) {
 	return m.plan.options.ActivationPrecision.gpuDType()
 }
 
+func (m *metalEvaluation) stepActivationDType(stepIndex int) (dtype gpu.DType) {
+	if m.plan.stepNeedsFloat32 != nil && m.plan.stepNeedsFloat32[stepIndex] {
+		return gpu.Float32
+	}
+
+	return m.activationDType()
+}
+
 func (m *metalEvaluation) ensureDType(val *gpu.Tensor, target gpu.DType) (out, tmpRoot *gpu.Tensor, err error) {
 	if val.DType() == target {
 		return val, nil, nil
@@ -4575,27 +4585,14 @@ func (m *metalEvaluation) ensureDeviceInput(e *evaluation, valueIndex int) (out 
 		target = gpu.Float16
 	}
 
-	var (
-		f32Buf  *gpu.Tensor
-		f32Root *gpu.Tensor
-	)
-
-	if f32Buf, f32Root, err = m.acquireUploadBufferForDType(gpu.Float32, uploadShape); err != nil {
+	var root *gpu.Tensor
+	if out, root, err = m.acquireUploadBufferForDType(target, uploadShape); err != nil {
 		return nil, fmt.Errorf("allocate Metal input buffer: %w", err)
 	}
 
-	if err = f32Buf.Upload(values); err != nil {
-		m.releaseBuffer(f32Root)
+	if err = out.UploadFloat32As(values); err != nil {
+		m.releaseBuffer(root)
 		return nil, fmt.Errorf("upload host input to Metal: %w", err)
-	}
-
-	var root *gpu.Tensor
-	if target == gpu.Float16 {
-		if out, root, err = m.castUploadedInputToFloat16(f32Buf, f32Root, uploadShape); err != nil {
-			return nil, err
-		}
-	} else {
-		out, root = f32Buf, f32Root
 	}
 
 	m.values[valueIndex] = out
@@ -4603,28 +4600,6 @@ func (m *metalEvaluation) ensureDeviceInput(e *evaluation, valueIndex int) (out 
 	m.shapes[valueIndex] = shape
 	m.stats.HostUploads++
 	return out, nil
-}
-
-func (m *metalEvaluation) castUploadedInputToFloat16(f32Buf, f32Root *gpu.Tensor, shape []int64) (out, root *gpu.Tensor, err error) {
-	if err = m.ensureScope(); err != nil {
-		m.releaseBuffer(f32Root)
-		return nil, nil, err
-	}
-
-	if out, root, err = m.acquireBufferForDType(gpu.Float16, shape); err != nil {
-		m.releaseBuffer(f32Root)
-		return nil, nil, fmt.Errorf("allocate Metal input cast buffer: %w", err)
-	}
-
-	if err = m.scope.Cast(f32Buf, out); err != nil {
-		m.releaseBuffer(f32Root)
-		m.releaseBuffer(root)
-		return nil, nil, fmt.Errorf("encode Metal Float32->Float16 input cast: %w", err)
-	}
-
-	// Retain f32Root in scopeLeased until m.flush() completes Wait(), then pool it.
-	m.releaseBuffer(f32Root)
-	return out, root, nil
 }
 
 func (m *metalEvaluation) prepareOutputsForDownload(e *evaluation, indices []int) (err error) {
