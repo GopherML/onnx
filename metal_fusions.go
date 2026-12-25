@@ -928,7 +928,7 @@ func (m *metalEvaluation) tryFusedLNChFirstStart(e *evaluation, step operators.S
 	}
 
 	var (
-		target       = m.activationDType()
+		target       = m.stepActivationDType(step.Index)
 		input        *gpu.Tensor
 		inputTmpRoot *gpu.Tensor
 		dst          *gpu.Tensor
@@ -1349,7 +1349,7 @@ func (m *metalEvaluation) tryFusedSDPAStart(e *evaluation, info fusedSDPAInfo) (
 	}
 
 	var (
-		target   = m.activationDType()
+		target   = m.stepActivationDType(info.mm1StepIndex)
 		q        *gpu.Tensor
 		qTmpRoot *gpu.Tensor
 		k        *gpu.Tensor

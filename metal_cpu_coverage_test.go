@@ -2141,3 +2141,161 @@ func TestMetalRank3SDPADetectionAndPureGoHelpers(t *testing.T) {
 		}
 	})
 }
+
+func TestMetalFloat32BridgeAndConstFP16Eligible(t *testing.T) {
+	t.Run("computeConstFP16Eligible", func(t *testing.T) {
+		f32Scalar := graph.NewConstant("sc", mustTensorF32(t, nil, []float32{0.5}))
+		f32Vec := graph.NewConstant("vec", mustTensorF32(t, []int64{4}, []float32{1, 2, 3, 4}))
+		f32Overflow := graph.NewConstant("ovf", mustTensorF32(t, []int64{2}, []float32{1.0, 70000.0}))
+		f32Rank7 := graph.NewConstant("r7", mustTensorF32(t, []int64{1, 1, 1, 1, 1, 1, 1}, []float32{1.0}))
+		i64Vec := graph.NewConstant("i64", mustTensorI64(t, []int64{2}, []int64{1, 2}))
+		f32Empty := graph.NewConstant("empty", mustTensorF32(t, []int64{0}, nil))
+
+		constants := []*graph.Constant{
+			nil,         // 0: nil
+			i64Vec,      // 1: non-float32
+			f32Vec,      // 2: !usedGeneral
+			f32Vec,      // 3: needsFloat32
+			f32Empty,    // 4: invalid GPU shape (0 dim)
+			f32Rank7,    // 5: rank > 6
+			f32Overflow, // 6: float16 overflow
+			f32Scalar,   // 7: valid scalar
+			f32Vec,      // 8: valid 1D
+		}
+		usedGeneral := []bool{true, true, false, true, true, true, true, true, true}
+		needsFloat32 := []bool{false, false, false, true, false, false, false, false, false}
+
+		got := computeConstFP16Eligible(constants, usedGeneral, needsFloat32)
+		want := []bool{false, false, false, false, false, false, false, true, true}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("eligible[%d] = %v, want %v", i, got[i], want[i])
+			}
+		}
+	})
+
+	t.Run("isFloat32BridgeStep", func(t *testing.T) {
+		f32Const := graph.NewConstant("w", mustTensorF32(t, []int64{2, 2}, []float32{1, 2, 3, 4}))
+		constants := []*graph.Constant{nil, nil, f32Const}
+
+		for _, op := range []string{"Add", "Mul", "Relu", "Gelu", "LayerNormalization", "BatchNormalization", "MaxPool", "Concat", "Transpose"} {
+			if !isFloat32BridgeStep(operators.Step{Operator: op}, constants) {
+				t.Fatalf("expected %s to be bridge-eligible", op)
+			}
+		}
+		if !isFloat32BridgeStep(operators.Step{Operator: "Cast", CastTo: Float32}, constants) {
+			t.Fatal("expected Cast(Float32) to be bridge-eligible")
+		}
+		if isFloat32BridgeStep(operators.Step{Operator: "Cast", CastTo: Int64}, constants) {
+			t.Fatal("expected Cast(Int64) not to be bridge-eligible")
+		}
+		if !isFloat32BridgeStep(operators.Step{Operator: "MatMul", Inputs: []int{0, 1}}, constants) {
+			t.Fatal("expected dynamic-dynamic MatMul to be bridge-eligible")
+		}
+		if isFloat32BridgeStep(operators.Step{Operator: "MatMul", Inputs: []int{0, 2}}, constants) {
+			t.Fatal("expected constant-weight MatMul not to be bridge-eligible")
+		}
+		if isFloat32BridgeStep(operators.Step{Operator: "Conv", Inputs: []int{0, 2}}, constants) {
+			t.Fatal("expected Conv not to be bridge-eligible")
+		}
+	})
+
+	t.Run("DynamicQuantBridgeAndShapeMetadata", func(t *testing.T) {
+		wScaleConst := graph.NewConstant("ws", mustTensorF32(t, []int64{1}, []float32{0.01}))
+		biasConst := graph.NewConstant("b", mustTensorF32(t, []int64{4}, []float32{0.1, 0.2, 0.3, 0.4}))
+		convWConst := graph.NewConstant("cw", mustTensorF32(t, []int64{4, 4, 1, 1}, make([]float32, 16)))
+
+		// Graph:
+		// v0: input -> DynamicQuantizeLinear (step 0) -> yq=v1, yscale=v2, yzp=v3
+		// v2, v4(wScale) -> Mul (step 1) -> v5 (scaleProd)
+		// v1, v6(wQuant) -> ConvInteger (step 2) -> v7 (int32Range)
+		// v7, v5 -> Mul (step 3) -> v8 (dequant)
+		// v8, v9(bias) -> Add (step 4) -> v10
+		// v10 -> Relu (step 5) -> v11
+		// v11 -> BatchNormalization (step 6, folded) -> v12
+		// v11 -> BatchNormalization (step 7, unfolded) -> v13
+		// v13 -> DynamicQuantizeLinear (step 8) -> v14, v15, v16
+		// v13 -> Transpose (step 9, fused into MatMul step 10) -> v17
+		// v13, v17 -> MatMul (step 10, dynamic-dynamic) -> v18 (model output)
+		// v19: normal FP16 input -> Shape (step 11) -> v20; v19, v21(convW) -> Conv (step 12) -> v22
+		// v22, v21(convW) -> ConvTranspose (step 13) -> v23
+		values := make([]operators.Value, 24)
+		constants := make([]*graph.Constant, 24)
+		constants[4] = wScaleConst
+		constants[9] = biasConst
+		constants[21] = convWConst
+
+		constFP16Eligible := make([]bool, 24)
+		constFP16Eligible[4] = true
+		constFP16Eligible[9] = true
+		constFP16Eligible[21] = true
+
+		steps := []operators.Step{
+			{Index: 0, Operator: "DynamicQuantizeLinear", Inputs: []int{0}, Outputs: []int{1, 2, 3}},
+			{Index: 1, Operator: "Mul", Inputs: []int{2, 4}, Outputs: []int{5}},
+			{Index: 2, Operator: "ConvInteger", Inputs: []int{1, 6}, Outputs: []int{7}},
+			{Index: 3, Operator: "Mul", Inputs: []int{7, 5}, Outputs: []int{8}},
+			{Index: 4, Operator: "Add", Inputs: []int{8, 9}, Outputs: []int{10}},
+			{Index: 5, Operator: "Relu", Inputs: []int{10}, Outputs: []int{11}},
+			{Index: 6, Operator: "BatchNormalization", Inputs: []int{11}, Outputs: []int{12}},
+			{Index: 7, Operator: "BatchNormalization", Inputs: []int{11}, Outputs: []int{13}},
+			{Index: 8, Operator: "DynamicQuantizeLinear", Inputs: []int{13}, Outputs: []int{14, 15, 16}},
+			{Index: 9, Operator: "Transpose", Inputs: []int{13}, Outputs: []int{17}},
+			{Index: 10, Operator: "MatMul", Inputs: []int{13, 17}, Outputs: []int{18}},
+			{Index: 11, Operator: "Shape", Inputs: []int{19}, Outputs: []int{20}},
+			{Index: 12, Operator: "Conv", Inputs: []int{19, 21}, Outputs: []int{22}},
+			{Index: 13, Operator: "ConvTranspose", Inputs: []int{22, 21}, Outputs: []int{23}},
+		}
+
+		p := &metalPlan{
+			foldedBNStep:       map[int]int{6: 12},
+			fusedTransposeStep: map[int]fusedTransposeInfo{9: {matMulStepIndex: 10, inputIndex: 13, outputIndex: 17}},
+			fusedMatMulStep:    map[int]int{10: 9},
+		}
+		outputNames := map[string]int{"out": 18}
+
+		needs, stepNeeds := p.computeActivationFloat32NeedsWithOutputs(values, steps, constants, outputNames, constFP16Eligible)
+
+		// All bridge steps (scale Mul, dequant Mul, bias Add, Relu, unfolded BN, output MatMul) stay Float32.
+		for _, stepIdx := range []int{1, 3, 4, 5, 7, 10} {
+			if !stepNeeds[stepIdx] {
+				t.Fatalf("expected stepNeeds[%d] == true", stepIdx)
+			}
+		}
+		// Folded BN, fused Transpose, and normal FP16 Conv/ConvTranspose must NOT be marked stepNeeds.
+		for _, stepIdx := range []int{6, 9, 12, 13} {
+			if stepNeeds[stepIdx] {
+				t.Fatalf("expected stepNeeds[%d] == false", stepIdx)
+			}
+		}
+		// Constants consumed by bridge steps (wScale=4, bias=9) must be marked needsFloat32.
+		if !needs[4] || !needs[9] {
+			t.Fatalf("expected bridge constants wScale(4)=%v bias(9)=%v to need Float32", needs[4], needs[9])
+		}
+		// Shape (step 11) must NOT force normal FP16 Conv input (v19) to Float32.
+		if needs[19] {
+			t.Fatal("expected Shape not to force v19 to Float32")
+		}
+	})
+
+	t.Run("NormalFP16ModelUntouched", func(t *testing.T) {
+		convWConst := graph.NewConstant("cw", mustTensorF32(t, []int64{4, 4, 1, 1}, make([]float32, 16)))
+		values := make([]operators.Value, 5)
+		constants := make([]*graph.Constant, 5)
+		constants[1] = convWConst
+		constFP16Eligible := []bool{false, true, false, false, false}
+		steps := []operators.Step{
+			{Index: 0, Operator: "Conv", Inputs: []int{0, 1}, Outputs: []int{2}},
+			{Index: 1, Operator: "Relu", Inputs: []int{2}, Outputs: []int{3}},
+			{Index: 2, Operator: "Add", Inputs: []int{3, 2}, Outputs: []int{4}},
+		}
+		p := &metalPlan{}
+		needs, stepNeeds := p.computeActivationFloat32NeedsWithOutputs(values, steps, constants, map[string]int{"y": 4}, constFP16Eligible)
+		if len(stepNeeds) != 0 {
+			t.Fatalf("expected empty stepNeeds on normal FP16 graph, got %v", stepNeeds)
+		}
+		if needs[0] || needs[2] || needs[3] || needs[4] {
+			t.Fatalf("expected no Float32 activation needs on normal FP16 graph, got %v", needs)
+		}
+	})
+}
