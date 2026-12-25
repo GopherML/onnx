@@ -850,7 +850,8 @@ func (p *metalPlan) detectFusedSDPA(
 		vInfo := values[vIdx].Info
 		if (qInfo.ShapeKnown && len(qInfo.Dimensions) != 4) ||
 			(kInfo.ShapeKnown && len(kInfo.Dimensions) != 4) ||
-			!vInfo.ShapeKnown || len(vInfo.Dimensions) != 4 {
+			!vInfo.ShapeKnown || len(vInfo.Dimensions) != 4 ||
+			sdpaStaticDimsIncompatible(qInfo, vInfo) {
 			continue
 		}
 
@@ -858,31 +859,20 @@ func (p *metalPlan) detectFusedSDPA(
 		kIndex := ktIdx
 		kNeedsTrans := true
 		if trStep, hasTr := producerByVal[ktIdx]; hasTr && trStep.Operator == "Transpose" && trStep.PermutationSet && len(trStep.Inputs) == 1 && isInternal1(ktIdx) {
+			rawKInfo := values[trStep.Inputs[0]].Info
 			if slices.Equal(trStep.Permutation, []int64{0, 1, 3, 2}) {
-				// Alias rawK directly into ktIdx (skipping the GPU Transpose while preserving lifetime).
-				// Only skip if qShape is statically known to satisfy seqQ <= 64 and headDim <= 256.
-				rawKInfo := values[trStep.Inputs[0]].Info
-				if rawKInfo.ShapeKnown && len(rawKInfo.Dimensions) == 4 &&
-					rawKInfo.Dimensions[3].Kind == graph.FixedDimension &&
-					rawKInfo.Dimensions[3].Value > 0 && rawKInfo.Dimensions[3].Value <= 256 &&
-					qInfo.ShapeKnown && len(qInfo.Dimensions) == 4 &&
-					qInfo.Dimensions[2].Kind == graph.FixedDimension &&
-					qInfo.Dimensions[2].Value > 0 && qInfo.Dimensions[2].Value <= 64 {
+				// Alias rawK directly into ktIdx (skipping the GPU Transpose while preserving lifetime)
+				// when static shapes guarantee tryFusedSDPAStart will not fall back.
+				if sdpaStaticCanBypassKTranspose(qInfo, rawKInfo, vInfo, 1) {
 					kNeedsTrans = false
 					delete(p.fusedTransposeStep, trStep.Index)
 					delete(p.fusedMatMulStep, sMM1.Index)
 					p.fusedSDPATransposeSkip[trStep.Index] = sMM1.Index
 				}
 			} else if slices.Equal(trStep.Permutation, []int64{0, 2, 3, 1}) {
-				// ViT-style pattern: rewrite Transpose(rawK, [0,2,3,1]) -> [0,2,1,3] only when
-				// seqQ is statically known <= 64 (where non-tiled SDPA beats simdgroup BatchedMatMul).
-				rawKInfo := values[trStep.Inputs[0]].Info
-				if rawKInfo.ShapeKnown && len(rawKInfo.Dimensions) == 4 &&
-					rawKInfo.Dimensions[3].Kind == graph.FixedDimension &&
-					rawKInfo.Dimensions[3].Value > 0 && rawKInfo.Dimensions[3].Value <= 256 &&
-					qInfo.ShapeKnown && len(qInfo.Dimensions) == 4 &&
-					qInfo.Dimensions[2].Kind == graph.FixedDimension &&
-					qInfo.Dimensions[2].Value > 0 && qInfo.Dimensions[2].Value <= 64 {
+				// ViT-style pattern: rewrite Transpose(rawK, [0,2,3,1]) -> [0,2,1,3] when
+				// static shapes guarantee tryFusedSDPAStart will accept the fused SDPA path.
+				if sdpaStaticCanBypassKTranspose(qInfo, rawKInfo, vInfo, 2) {
 					p.fusedSDPATransposeRewrite[trStep.Index] = []int64{0, 2, 1, 3}
 					kNeedsTrans = false
 				}
@@ -961,6 +951,86 @@ func (m *metalEvaluation) tryFusedLNChFirstStart(e *evaluation, step operators.S
 	return true, nil
 }
 
+// sdpaSupportsDims reports whether Metal SDPA should handle the given
+// dimensions. neuralnetwork v0.29.0's tiled FlashAttention-2 kernel handles
+// arbitrary seqQ efficiently when headDim <= 128 and valDim <= 128; larger
+// head/value dimensions fall back to the non-tiled kernel, which is only
+// profitable for seqQ <= 64.
+func sdpaSupportsDims(seqQ, headDim, valDim int64) bool {
+	if seqQ <= 0 || headDim <= 0 || headDim > 256 || valDim <= 0 || valDim > 256 {
+		return false
+	}
+
+	if headDim <= 128 && valDim <= 128 {
+		return true
+	}
+
+	return seqQ <= 64
+}
+
+func sdpaStaticDimsIncompatible(qInfo, vInfo graph.ValueInfo) bool {
+	if !qInfo.ShapeKnown || len(qInfo.Dimensions) != 4 {
+		return false
+	}
+
+	headDimDim := qInfo.Dimensions[3]
+	if headDimDim.Kind == graph.FixedDimension && (headDimDim.Value <= 0 || headDimDim.Value > 256) {
+		return true
+	}
+
+	valDimDim := vInfo.Dimensions[3]
+	if valDimDim.Kind == graph.FixedDimension && (valDimDim.Value <= 0 || valDimDim.Value > 256) {
+		return true
+	}
+
+	seqQDim := qInfo.Dimensions[2]
+	if seqQDim.Kind == graph.FixedDimension && seqQDim.Value > 64 {
+		if (headDimDim.Kind == graph.FixedDimension && headDimDim.Value > 128) ||
+			(valDimDim.Kind == graph.FixedDimension && valDimDim.Value > 128) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func sdpaStaticCanBypassKTranspose(qInfo, rawKInfo, vInfo graph.ValueInfo, kHeadAxis int) bool {
+	if !rawKInfo.ShapeKnown || len(rawKInfo.Dimensions) != 4 ||
+		rawKInfo.Dimensions[3].Kind != graph.FixedDimension ||
+		!vInfo.ShapeKnown || len(vInfo.Dimensions) != 4 ||
+		vInfo.Dimensions[3].Kind != graph.FixedDimension {
+		return false
+	}
+
+	if qInfo.ShapeKnown && len(qInfo.Dimensions) == 4 {
+		if qInfo.Dimensions[0].Kind == graph.FixedDimension &&
+			rawKInfo.Dimensions[0].Kind == graph.FixedDimension &&
+			qInfo.Dimensions[0].Value != rawKInfo.Dimensions[0].Value {
+			return false
+		}
+
+		if qInfo.Dimensions[1].Kind == graph.FixedDimension &&
+			rawKInfo.Dimensions[kHeadAxis].Kind == graph.FixedDimension &&
+			qInfo.Dimensions[1].Value != rawKInfo.Dimensions[kHeadAxis].Value {
+			return false
+		}
+	}
+
+	headDim := rawKInfo.Dimensions[3].Value
+	valDim := vInfo.Dimensions[3].Value
+	if headDim <= 0 || headDim > 256 || valDim <= 0 || valDim > 256 {
+		return false
+	}
+
+	if headDim <= 128 && valDim <= 128 {
+		return true
+	}
+
+	return qInfo.ShapeKnown && len(qInfo.Dimensions) == 4 &&
+		qInfo.Dimensions[2].Kind == graph.FixedDimension &&
+		qInfo.Dimensions[2].Value > 0 && qInfo.Dimensions[2].Value <= 64
+}
+
 func (m *metalEvaluation) tryFusedSDPAStart(e *evaluation, info fusedSDPAInfo) (handled bool, err error) {
 	qType, qShape := m.valueMeta(e, info.qIndex)
 	kType, kShape := m.valueMeta(e, info.kIndex)
@@ -985,7 +1055,7 @@ func (m *metalEvaluation) tryFusedSDPAStart(e *evaluation, info fusedSDPAInfo) (
 	}
 
 	headDim := qShape[3]
-	if headDim <= 0 || headDim > 256 || qShape[2] > 64 {
+	if headDim <= 0 || headDim > 256 {
 		return false, nil
 	}
 
@@ -1002,6 +1072,19 @@ func (m *metalEvaluation) tryFusedSDPAStart(e *evaluation, info fusedSDPAInfo) (
 		}
 
 		expectedKShape = kShape
+	}
+
+	valDim := headDim
+	if vType != Invalid {
+		if vShape[0] != qShape[0] || vShape[1] != qShape[1] || vShape[2] != expectedKShape[2] {
+			return false, nil
+		}
+
+		valDim = vShape[3]
+	}
+
+	if !sdpaSupportsDims(qShape[2], headDim, valDim) {
+		return false, nil
 	}
 
 	var (

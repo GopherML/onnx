@@ -1444,3 +1444,230 @@ func TestMetalPlanFP16MaskPreservation(t *testing.T) {
 		}
 	})
 }
+
+func TestMetalPlanSDPAFusionLongSequenceAndHeadDimLimits(t *testing.T) {
+	fixed := func(v int64) graph.Dimension {
+		return graph.Dimension{Kind: graph.FixedDimension, Value: v}
+	}
+	sym := func(name string) graph.Dimension {
+		return graph.Dimension{Kind: graph.SymbolicDimension, Symbol: name}
+	}
+	f32Info := func(dims ...graph.Dimension) graph.ValueInfo {
+		return graph.ValueInfo{DataType: Float32, ShapeKnown: true, Dimensions: dims}
+	}
+
+	if !sdpaSupportsDims(197, 64, 64) || !sdpaSupportsDims(1500, 128, 128) || !sdpaSupportsDims(64, 192, 192) {
+		t.Fatal("sdpaSupportsDims rejected supported dimensions")
+	}
+	if sdpaSupportsDims(0, 64, 64) || sdpaSupportsDims(65, 129, 64) || sdpaSupportsDims(65, 64, 192) || sdpaSupportsDims(32, 257, 64) || sdpaSupportsDims(32, 64, 257) {
+		t.Fatal("sdpaSupportsDims accepted unsupported dimensions")
+	}
+
+	makePlan := func() *metalPlan {
+		return &metalPlan{
+			options:                   ExecutionOptions{Device: DeviceMetal},
+			weights:                   make(map[int]*gpu.Tensor),
+			transposedWeights:         make(map[int]*gpu.Tensor),
+			foldedConvs:               make(map[int]foldedConv),
+			foldedBNStep:              make(map[int]int),
+			fusedTransposeStep:        make(map[int]fusedTransposeInfo),
+			fusedMatMulStep:           make(map[int]int),
+			fusedSDPA:                 make(map[int]fusedSDPAInfo),
+			fusedSDPASkip:             make(map[int]int),
+			fusedSDPAFinal:            make(map[int]int),
+			fusedSDPATransposeSkip:    make(map[int]int),
+			fusedSDPATransposeRewrite: make(map[int][]int64),
+			scalarFloat32Constants:    map[int]float32{3: 8.0},
+		}
+	}
+
+	runDetect := func(qInfo, rawKInfo, ktInfo, vInfo graph.ValueInfo, perm []int64) *metalPlan {
+		p := makePlan()
+		values := []operators.Value{
+			{Name: "q", Input: true, Info: qInfo},
+			{Name: "raw_k", Input: true, Info: rawKInfo},
+			{Name: "v", Input: true, Info: vInfo},
+			{Name: "scale", Default: graph.NewConstant("scale", mustTensorF32(t, nil, []float32{8.0}))},
+			{Name: "kt", Producer: 0, Info: ktInfo},
+			{Name: "scores", Producer: 1},
+			{Name: "scaled", Producer: 2},
+			{Name: "probs", Producer: 3},
+			{Name: "out", Producer: 4},
+		}
+		steps := []operators.Step{
+			{Index: 0, Operator: "Transpose", Inputs: []int{1}, Outputs: []int{4}, Permutation: perm, PermutationSet: true},
+			{Index: 1, Operator: "MatMul", Inputs: []int{0, 4}, Outputs: []int{5}},
+			{Index: 2, Operator: "Div", Inputs: []int{5, 3}, Outputs: []int{6}},
+			{Index: 3, Operator: "Softmax", Axis: -1, Inputs: []int{6}, Outputs: []int{7}},
+			{Index: 4, Operator: "MatMul", Inputs: []int{7, 2}, Outputs: []int{8}},
+		}
+		lifetimes := &valueLifetimes{
+			owners:    []int{0, 1, 2, 3, 4, 5, 6, 7, 8},
+			consumers: []int{1, 1, 1, 1, 1, 1, 1, 1, 0},
+			pinned:    make([]bool, 9),
+		}
+		p.detectFusedSDPA(values, steps, lifetimes, map[string]int{"out": 8})
+		return p
+	}
+
+	t.Run("seqQ_197_headDim_64_rewrites_vit_transpose", func(t *testing.T) {
+		p := runDetect(
+			f32Info(fixed(1), fixed(12), fixed(197), fixed(64)),
+			f32Info(fixed(1), fixed(197), fixed(12), fixed(64)),
+			f32Info(fixed(1), fixed(12), fixed(64), fixed(197)),
+			f32Info(fixed(1), fixed(12), fixed(197), fixed(64)),
+			[]int64{0, 2, 3, 1},
+		)
+		info, ok := p.fusedSDPA[1]
+		if !ok || info.kNeedsTrans {
+			t.Fatalf("expected fused SDPA with kNeedsTrans=false, got ok=%v info=%+v", ok, info)
+		}
+		if got := p.fusedSDPATransposeRewrite[0]; !slices.Equal(got, []int64{0, 2, 1, 3}) {
+			t.Fatalf("fusedSDPATransposeRewrite[0] = %v, want [0 2 1 3]", got)
+		}
+	})
+
+	t.Run("dynamic_seqQ_headDim_64_skips_0132_transpose", func(t *testing.T) {
+		p := runDetect(
+			f32Info(sym("B"), fixed(6), sym("S"), fixed(64)),
+			f32Info(sym("B"), fixed(6), sym("S"), fixed(64)),
+			f32Info(sym("B"), fixed(6), fixed(64), sym("S")),
+			f32Info(sym("B"), fixed(6), sym("S"), fixed(64)),
+			[]int64{0, 1, 3, 2},
+		)
+		info, ok := p.fusedSDPA[1]
+		if !ok || info.kNeedsTrans {
+			t.Fatalf("expected fused SDPA with kNeedsTrans=false, got ok=%v info=%+v", ok, info)
+		}
+		if _, skipped := p.fusedSDPATransposeSkip[0]; !skipped {
+			t.Fatal("expected fusedSDPATransposeSkip for dynamic seqQ with headDim <= 128")
+		}
+	})
+
+	t.Run("seqQ_gt_64_and_headDim_gt_128_falls_back", func(t *testing.T) {
+		p := runDetect(
+			f32Info(fixed(1), fixed(4), fixed(128), fixed(192)),
+			f32Info(fixed(1), fixed(4), fixed(128), fixed(192)),
+			f32Info(fixed(1), fixed(4), fixed(192), fixed(128)),
+			f32Info(fixed(1), fixed(4), fixed(128), fixed(192)),
+			[]int64{0, 1, 3, 2},
+		)
+		if len(p.fusedSDPA) != 0 || len(p.fusedSDPATransposeSkip) != 0 {
+			t.Fatalf("expected fallback for seqQ>64 && headDim>128, got fusedSDPA=%d trSkip=%d", len(p.fusedSDPA), len(p.fusedSDPATransposeSkip))
+		}
+	})
+
+	t.Run("seqQ_le_64_and_headDim_gt_128_fuses", func(t *testing.T) {
+		p := runDetect(
+			f32Info(fixed(1), fixed(4), fixed(32), fixed(192)),
+			f32Info(fixed(1), fixed(4), fixed(32), fixed(192)),
+			f32Info(fixed(1), fixed(4), fixed(192), fixed(32)),
+			f32Info(fixed(1), fixed(4), fixed(32), fixed(192)),
+			[]int64{0, 1, 3, 2},
+		)
+		info, ok := p.fusedSDPA[1]
+		if !ok || info.kNeedsTrans {
+			t.Fatalf("expected fused SDPA for seqQ<=64 && headDim<=256, got ok=%v info=%+v", ok, info)
+		}
+	})
+
+	t.Run("headDim_gt_256_or_mismatched_heads_guards", func(t *testing.T) {
+		pTooBig := runDetect(
+			f32Info(fixed(1), fixed(4), fixed(16), fixed(260)),
+			f32Info(fixed(1), fixed(4), fixed(16), fixed(260)),
+			f32Info(fixed(1), fixed(4), fixed(260), fixed(16)),
+			f32Info(fixed(1), fixed(4), fixed(16), fixed(260)),
+			[]int64{0, 1, 3, 2},
+		)
+		if len(pTooBig.fusedSDPA) != 0 {
+			t.Fatalf("expected no SDPA fusion for headDim=260, got %d", len(pTooBig.fusedSDPA))
+		}
+
+		pValTooBig := runDetect(
+			f32Info(fixed(1), fixed(4), fixed(16), fixed(64)),
+			f32Info(fixed(1), fixed(4), fixed(16), fixed(64)),
+			f32Info(fixed(1), fixed(4), fixed(64), fixed(16)),
+			f32Info(fixed(1), fixed(4), fixed(16), fixed(260)),
+			[]int64{0, 1, 3, 2},
+		)
+		if len(pValTooBig.fusedSDPA) != 0 {
+			t.Fatalf("expected no SDPA fusion for valDim=260, got %d", len(pValTooBig.fusedSDPA))
+		}
+
+		pMismatch := runDetect(
+			f32Info(fixed(1), fixed(8), fixed(128), fixed(64)),
+			f32Info(fixed(1), fixed(2), fixed(128), fixed(64)),
+			f32Info(fixed(1), fixed(2), fixed(64), fixed(128)),
+			f32Info(fixed(1), fixed(8), fixed(128), fixed(64)),
+			[]int64{0, 1, 3, 2},
+		)
+		if info, ok := pMismatch.fusedSDPA[1]; !ok || !info.kNeedsTrans || len(pMismatch.fusedSDPATransposeSkip) != 0 {
+			t.Fatalf("expected mismatched heads not to skip K transpose, got ok=%v info=%+v trSkip=%d", ok, info, len(pMismatch.fusedSDPATransposeSkip))
+		}
+
+		pBatchMismatch := runDetect(
+			f32Info(fixed(2), fixed(4), fixed(128), fixed(64)),
+			f32Info(fixed(1), fixed(4), fixed(128), fixed(64)),
+			f32Info(fixed(1), fixed(4), fixed(64), fixed(128)),
+			f32Info(fixed(2), fixed(4), fixed(128), fixed(64)),
+			[]int64{0, 1, 3, 2},
+		)
+		if info, ok := pBatchMismatch.fusedSDPA[1]; !ok || !info.kNeedsTrans || len(pBatchMismatch.fusedSDPATransposeSkip) != 0 {
+			t.Fatalf("expected mismatched batch not to skip K transpose, got ok=%v info=%+v trSkip=%d", ok, info, len(pBatchMismatch.fusedSDPATransposeSkip))
+		}
+	})
+
+	t.Run("tryFusedSDPAStart_runtime_dim_guards_and_accept", func(t *testing.T) {
+		p := makePlan()
+		limits, err := (Limits{}).normalized()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		values := make([]operators.Value, 4)
+		ep := &executionPlan{
+			limits: limits,
+			values: values,
+			lifetimes: &valueLifetimes{
+				owners:  []int{0, 1, 2, 3},
+				pinned:  make([]bool, 4),
+				members: [][]int{{0}, {1}, {2}, {3}},
+			},
+		}
+		eval, err := newEvaluation(context.Background(), ep)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		m := newMetalEvaluation(context.Background(), p, newMetalCache(nil), len(values))
+		dummy := &gpu.Tensor{}
+		m.values[0], m.values[1], m.values[2] = dummy, dummy, dummy
+
+		info := fusedSDPAInfo{mm1StepIndex: 1, qIndex: 0, kIndex: 1, vIndex: 2, maskIndex: -1, scale: 0.125}
+
+		// Runtime fallback when seqQ > 64 and headDim > 128.
+		m.shapes[0] = []int64{1, 4, 128, 192}
+		m.shapes[1] = []int64{1, 4, 128, 192}
+		m.shapes[2] = []int64{1, 4, 128, 192}
+		if handled, err := m.tryFusedSDPAStart(eval, info); handled || err != nil {
+			t.Fatalf("tryFusedSDPAStart(seqQ=128,D=192) = (%v, %v), want (false, nil)", handled, err)
+		}
+
+		// Runtime fallback when V seqK mismatches K seqK.
+		m.shapes[0] = []int64{1, 4, 128, 64}
+		m.shapes[1] = []int64{1, 4, 128, 64}
+		m.shapes[2] = []int64{1, 4, 64, 64}
+		if handled, err := m.tryFusedSDPAStart(eval, info); handled || err != nil {
+			t.Fatalf("tryFusedSDPAStart(V seqK mismatch) = (%v, %v), want (false, nil)", handled, err)
+		}
+
+		// Runtime accept passes sdpaSupportsDims when seqQ > 64 and headDim <= 128, valDim <= 128,
+		// reaching Metal dispatch (which errors on nil device in CPU-only test runs).
+		m.shapes[0] = []int64{1, 4, 197, 64}
+		m.shapes[1] = []int64{1, 4, 197, 64}
+		m.shapes[2] = []int64{1, 4, 197, 64}
+		if handled, err := m.tryFusedSDPAStart(eval, info); !handled || err == nil {
+			t.Fatalf("tryFusedSDPAStart(seqQ=197,D=64) = (%v, %v), want (true, nil-device error)", handled, err)
+		}
+	})
+}
