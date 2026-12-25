@@ -1848,6 +1848,60 @@ func (o *graphOptimizer) fuseLayerNorm() (err error) {
 	return nil
 }
 
+type layerNormTail struct {
+	scalePos       int
+	anchorPos      int
+	anchorStep     operators.Step
+	inputs         []int
+	eliminateScale bool
+}
+
+func (o *graphOptimizer) resolveLayerNormTail(
+	scalePos int,
+	xIdx int,
+	scaleIdx int,
+	widthDim graph.Dimension,
+	xInfo graph.ValueInfo,
+	coreValues [7]int,
+	consumers []int,
+	singleConsumerPos []int,
+) (tail layerNormTail, ok bool) {
+	if !o.isLayerNormParam(scaleIdx, widthDim) || slices.Contains(coreValues[:], scaleIdx) {
+		return tail, false
+	}
+
+	scaleStep := o.plan.steps[scalePos]
+	scaledIdx := scaleStep.Outputs[0]
+	tail = layerNormTail{
+		scalePos:   scalePos,
+		anchorPos:  scalePos,
+		anchorStep: scaleStep,
+		inputs:     []int{xIdx, scaleIdx},
+	}
+
+	if !o.isOutput[scaledIdx] && !o.plan.values[scaledIdx].Input && o.aliases[scaledIdx] == scaledIdx && consumers[scaledIdx] == 1 && o.intermediateDeclarationsSafe(scaledIdx, Float32, xInfo) {
+		addPos := singleConsumerPos[scaledIdx]
+		if addPos >= 0 && !o.eliminated[addPos] {
+			addStep := o.plan.steps[addPos]
+			if addStep.Operator == "Add" && len(addStep.Inputs) == 2 && len(addStep.Outputs) == 1 && addStep.Outputs[0] >= 0 && addStep.Inputs[0] != addStep.Inputs[1] {
+				biasIdx := addStep.Inputs[0]
+				if biasIdx == scaledIdx {
+					biasIdx = addStep.Inputs[1]
+				}
+
+				if o.isLayerNormParam(biasIdx, widthDim) && !slices.Contains(coreValues[:], biasIdx) {
+					tail.anchorPos = addPos
+					tail.anchorStep = addStep
+					tail.inputs = append(tail.inputs, biasIdx)
+					tail.eliminateScale = true
+				}
+			}
+		}
+	}
+
+	return tail, true
+}
+
 func (o *graphOptimizer) tryFuseLayerNormSlot(
 	scalePos int,
 	normIdx int,
@@ -1856,7 +1910,11 @@ func (o *graphOptimizer) tryFuseLayerNormSlot(
 	producerPos []int,
 	singleConsumerPos []int,
 ) (fused bool) {
-	normPos, ok := o.canEliminateIntermediate(normIdx, 1, consumers, producerPos)
+	if normIdx < 0 || normIdx >= len(o.plan.values) || consumers[normIdx] < 1 {
+		return false
+	}
+
+	normPos, ok := o.canEliminateIntermediate(normIdx, consumers[normIdx], consumers, producerPos)
 	if !ok {
 		return false
 	}
@@ -1959,13 +2017,7 @@ func (o *graphOptimizer) tryFuseLayerNormSlot(
 	}
 
 	widthDim := xInfo.Dimensions[rank-1]
-	if !o.isLayerNormParam(scaleIdx, widthDim) {
-		return false
-	}
-
-	if scaleIdx == meanIdx || scaleIdx == diffIdx || scaleIdx == sqIdx || scaleIdx == varIdx || scaleIdx == varEpsIdx || scaleIdx == stdIdx || scaleIdx == normIdx {
-		return false
-	}
+	coreValues := [7]int{meanIdx, diffIdx, sqIdx, varIdx, varEpsIdx, stdIdx, normIdx}
 
 	reducedInfo := xInfo
 	reducedInfo.Dimensions = slices.Clone(xInfo.Dimensions)
@@ -1980,32 +2032,60 @@ func (o *graphOptimizer) tryFuseLayerNormSlot(
 		return false
 	}
 
-	scaleStep := o.plan.steps[scalePos]
-	scaledIdx := scaleStep.Outputs[0]
-	anchorPos := scalePos
-	anchorStep := scaleStep
-	lnInputs := []int{xIdx, scaleIdx}
-	eliminateScale := false
+	var tails []layerNormTail
+	if consumers[normIdx] == 1 {
+		tail, valid := o.resolveLayerNormTail(scalePos, xIdx, scaleIdx, widthDim, xInfo, coreValues, consumers, singleConsumerPos)
+		if !valid {
+			return false
+		}
 
-	if !o.isOutput[scaledIdx] && !o.plan.values[scaledIdx].Input && o.aliases[scaledIdx] == scaledIdx && consumers[scaledIdx] == 1 && o.intermediateDeclarationsSafe(scaledIdx, Float32, xInfo) {
-		addPos := singleConsumerPos[scaledIdx]
-		if addPos >= 0 && !o.eliminated[addPos] {
-			addStep := o.plan.steps[addPos]
-			if addStep.Operator == "Add" && len(addStep.Inputs) == 2 && len(addStep.Outputs) == 1 && addStep.Outputs[0] >= 0 && addStep.Inputs[0] != addStep.Inputs[1] {
-				biasIdx := addStep.Inputs[0]
-				if biasIdx == scaledIdx {
-					biasIdx = addStep.Inputs[1]
-				}
+		tails = []layerNormTail{tail}
+	} else {
+		tails = make([]layerNormTail, 0, consumers[normIdx])
+		usedAnchors := make(map[int]struct{}, consumers[normIdx])
+		for cPos := normPos + 1; cPos < len(o.plan.steps); cPos++ {
+			if o.eliminated[cPos] {
+				continue
+			}
 
-				if o.isLayerNormParam(biasIdx, widthDim) &&
-					biasIdx != meanIdx && biasIdx != diffIdx && biasIdx != sqIdx &&
-					biasIdx != varIdx && biasIdx != varEpsIdx && biasIdx != stdIdx && biasIdx != normIdx {
-					anchorPos = addPos
-					anchorStep = addStep
-					lnInputs = append(lnInputs, biasIdx)
-					eliminateScale = true
+			cStep := o.plan.steps[cPos]
+			usesNorm := false
+			for _, inIdx := range cStep.Inputs {
+				if inIdx == normIdx {
+					usesNorm = true
+					break
 				}
 			}
+
+			if !usesNorm {
+				continue
+			}
+
+			if cStep.Operator != "Mul" || len(cStep.Inputs) != 2 || cStep.Inputs[0] < 0 || cStep.Inputs[1] < 0 ||
+				cStep.Inputs[0] == cStep.Inputs[1] || len(cStep.Outputs) != 1 || cStep.Outputs[0] < 0 {
+				return false
+			}
+
+			cScaleIdx := cStep.Inputs[0]
+			if cScaleIdx == normIdx {
+				cScaleIdx = cStep.Inputs[1]
+			}
+
+			tail, valid := o.resolveLayerNormTail(cPos, xIdx, cScaleIdx, widthDim, xInfo, coreValues, consumers, singleConsumerPos)
+			if !valid {
+				return false
+			}
+
+			if _, dup := usedAnchors[tail.anchorPos]; dup {
+				return false
+			}
+
+			usedAnchors[tail.anchorPos] = struct{}{}
+			tails = append(tails, tail)
+		}
+
+		if len(tails) != consumers[normIdx] {
+			return false
 		}
 	}
 
@@ -2016,22 +2096,26 @@ func (o *graphOptimizer) tryFuseLayerNormSlot(
 	o.eliminated[varEpsPos] = true
 	o.eliminated[stdPos] = true
 	o.eliminated[normPos] = true
-	if eliminateScale {
-		o.eliminated[scalePos] = true
+
+	for _, tail := range tails {
+		if tail.eliminateScale {
+			o.eliminated[tail.scalePos] = true
+		}
+
+		o.plan.steps[tail.anchorPos] = operators.Step{
+			Index:         tail.anchorStep.Index,
+			Name:          tail.anchorStep.Name,
+			Domain:        tail.anchorStep.Domain,
+			Operator:      "LayerNormalization",
+			Opset:         tail.anchorStep.Opset,
+			SchemaVersion: 17,
+			Inputs:        tail.inputs,
+			Outputs:       tail.anchorStep.Outputs,
+			Axis:          -1,
+			Epsilon:       eps,
+		}
 	}
 
-	o.plan.steps[anchorPos] = operators.Step{
-		Index:         anchorStep.Index,
-		Name:          anchorStep.Name,
-		Domain:        anchorStep.Domain,
-		Operator:      "LayerNormalization",
-		Opset:         anchorStep.Opset,
-		SchemaVersion: 17,
-		Inputs:        lnInputs,
-		Outputs:       anchorStep.Outputs,
-		Axis:          -1,
-		Epsilon:       eps,
-	}
 	return true
 }
 

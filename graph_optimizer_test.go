@@ -2738,3 +2738,103 @@ func TestGraphOptimizerFuseSilu(t *testing.T) {
 		}
 	})
 }
+
+func TestGraphOptimizerMultiConsumerLayerNormFusion(t *testing.T) {
+	buildGraph := func(secondConsumerRelu bool) *onnxpb.ModelProto {
+		nodes := []*onnxpb.NodeProto{
+			{
+				Name:      proto.String("mean"),
+				OpType:    proto.String("ReduceMean"),
+				Input:     []string{"x"},
+				Output:    []string{"mu"},
+				Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axes"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{-1}}, {Name: proto.String("keepdims"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)}},
+			},
+			{Name: proto.String("sub"), OpType: proto.String("Sub"), Input: []string{"x", "mu"}, Output: []string{"diff"}},
+			{Name: proto.String("pow"), OpType: proto.String("Pow"), Input: []string{"diff", "two"}, Output: []string{"sq"}},
+			{
+				Name:      proto.String("var"),
+				OpType:    proto.String("ReduceMean"),
+				Input:     []string{"sq"},
+				Output:    []string{"v"},
+				Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axes"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{-1}}, {Name: proto.String("keepdims"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)}},
+			},
+			{Name: proto.String("add_eps"), OpType: proto.String("Add"), Input: []string{"v", "eps"}, Output: []string{"ve"}},
+			{Name: proto.String("sqrt"), OpType: proto.String("Sqrt"), Input: []string{"ve"}, Output: []string{"std"}},
+			{Name: proto.String("div"), OpType: proto.String("Div"), Input: []string{"diff", "std"}, Output: []string{"norm"}},
+			{Name: proto.String("mul1"), OpType: proto.String("Mul"), Input: []string{"norm", "gamma1"}, Output: []string{"s1"}},
+			{Name: proto.String("add1"), OpType: proto.String("Add"), Input: []string{"s1", "beta1"}, Output: []string{"y1"}},
+		}
+
+		if secondConsumerRelu {
+			nodes = append(nodes, &onnxpb.NodeProto{
+				Name:   proto.String("relu2"),
+				OpType: proto.String("Relu"),
+				Input:  []string{"norm"},
+				Output: []string{"y2"},
+			})
+		} else {
+			nodes = append(nodes,
+				&onnxpb.NodeProto{Name: proto.String("mul2"), OpType: proto.String("Mul"), Input: []string{"gamma2", "norm"}, Output: []string{"s2"}},
+				&onnxpb.NodeProto{Name: proto.String("add2"), OpType: proto.String("Add"), Input: []string{"s2", "beta2"}, Output: []string{"y2"}},
+			)
+		}
+
+		return &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name:  proto.String("multi_consumer_ln"),
+				Input: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{2, 4})},
+				Output: []*onnxpb.ValueInfoProto{
+					makeFixedFloatValueInfo("y1", []int64{2, 4}),
+					makeFixedFloatValueInfo("y2", []int64{2, 4}),
+				},
+				Initializer: []*onnxpb.TensorProto{
+					makeFloatInitializer("two", []int64{}, []float32{2.0}),
+					makeFloatInitializer("eps", []int64{}, []float32{1e-5}),
+					makeFloatInitializer("gamma1", []int64{4}, []float32{1.2, 0.8, 1.5, 0.5}),
+					makeFloatInitializer("beta1", []int64{4}, []float32{0.1, -0.2, 0.3, -0.4}),
+					makeFloatInitializer("gamma2", []int64{4}, []float32{0.5, 1.1, 0.9, 1.4}),
+					makeFloatInitializer("beta2", []int64{4}, []float32{-0.3, 0.2, -0.1, 0.5}),
+				},
+				Node: nodes,
+			},
+		}
+	}
+
+	t.Run("fuses_two_mul_add_consumers_with_exact_outputs", func(t *testing.T) {
+		data := modelBytes(t, buildGraph(false))
+		unoptModel := loadUnoptimizedModel(t, data, Options{})
+		optModel := loadedModel(t, data, Options{})
+
+		if len(optModel.plan.steps) != 2 ||
+			optModel.plan.steps[0].Operator != "LayerNormalization" ||
+			optModel.plan.steps[1].Operator != "LayerNormalization" {
+			t.Fatalf("expected 2 fused LayerNormalization steps, got %+v", optModel.plan.steps)
+		}
+
+		inputs := map[string]*Tensor{"x": floatTensor(t, []int64{2, 4}, deterministicFloats(8, 9701))}
+		unoptOut, err := modelSession(t, unoptModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		optOut, err := modelSession(t, optModel).Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		compareOutputsAgainstCPU(t, unoptOut, optOut, 1e-5, 1e-5)
+	})
+
+	t.Run("does_not_fuse_when_one_consumer_is_not_mul", func(t *testing.T) {
+		data := modelBytes(t, buildGraph(true))
+		optModel := loadedModel(t, data, Options{})
+
+		for _, step := range optModel.plan.steps {
+			if step.Operator == "LayerNormalization" {
+				t.Fatalf("expected no LayerNormalization fusion with non-Mul consumer, got %+v", optModel.plan.steps)
+			}
+		}
+	})
+}
