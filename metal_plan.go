@@ -1355,6 +1355,8 @@ func (p *metalPlan) computeActivationFloat32NeedsWithOutputs(
 		}
 	}
 
+	p.markCoordDecodeTailFloat32(values, steps, constants, outputNames, markStepFloat32)
+	p.markDynamicQuantProducersFloat32(values, steps, markStepFloat32)
 	p.propagateFloat32Bridge(values, steps, constants, outputNames, &stepNeeds, markStepFloat32)
 
 	for i := len(steps) - 1; i >= 0; i-- {
@@ -1442,6 +1444,186 @@ func isFloat32BridgeStep(step operators.Step, constants []*graph.Constant) (ok b
 
 func isConstantAt(constants []*graph.Constant, idx int) (ok bool) {
 	return idx >= 0 && idx < len(constants) && constants[idx] != nil
+}
+
+func isCoordDecodeOp(op string) (ok bool) {
+	switch op {
+	case "Add", "Sub", "Mul", "Div",
+		"Concat", "Slice", "Reshape", "Transpose",
+		"Unsqueeze", "Squeeze", "Identity", "Flatten":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasHighMagnitudeValue(values []float32, threshold float64) (high bool) {
+	if len(values) <= 1 {
+		return false
+	}
+
+	for _, v := range values {
+		f := math.Abs(float64(v))
+		if !math.IsNaN(f) && !math.IsInf(f, 0) && f >= threshold {
+			return true
+		}
+	}
+
+	return false
+}
+
+// markCoordDecodeTailFloat32 keeps terminal coordinate-decode tails in FP32
+// when they combine dynamic tensors with high-magnitude grid/anchor constants.
+func (p *metalPlan) markCoordDecodeTailFloat32(
+	values []operators.Value,
+	steps []operators.Step,
+	constants []*graph.Constant,
+	outputNames map[string]int,
+	markStepFloat32 func(step operators.Step),
+) {
+	if len(outputNames) == 0 || len(steps) == 0 {
+		return
+	}
+
+	reachesOutput := make([]bool, len(values))
+	for _, outIdx := range outputNames {
+		if outIdx >= 0 && outIdx < len(reachesOutput) {
+			reachesOutput[outIdx] = true
+		}
+	}
+
+	for i := len(steps) - 1; i >= 0; i-- {
+		step := steps[i]
+		if !isCoordDecodeOp(step.Operator) {
+			continue
+		}
+
+		feedsOut := false
+		for _, outIdx := range step.Outputs {
+			if outIdx >= 0 && outIdx < len(reachesOutput) && reachesOutput[outIdx] {
+				feedsOut = true
+				break
+			}
+		}
+
+		if !feedsOut {
+			continue
+		}
+
+		for _, inIdx := range step.Inputs {
+			if inIdx >= 0 && inIdx < len(reachesOutput) && !isConstantAt(constants, inIdx) {
+				reachesOutput[inIdx] = true
+			}
+		}
+	}
+
+	const coordGridThreshold = 64.0
+	highMagConst := make([]bool, len(constants))
+	for idx, constant := range constants {
+		if constant == nil || constant.DataType() != Float32 || constant.Rank() == 0 || constant.Len() <= 1 {
+			continue
+		}
+
+		if vals, err := constant.Float32Values(); err == nil && hasHighMagnitudeValue(vals, coordGridThreshold) {
+			highMagConst[idx] = true
+		}
+	}
+
+	inDecodeTail := make([]bool, len(values))
+	for _, step := range steps {
+		if !isCoordDecodeOp(step.Operator) {
+			continue
+		}
+
+		feedsOut := false
+		for _, outIdx := range step.Outputs {
+			if outIdx >= 0 && outIdx < len(reachesOutput) && reachesOutput[outIdx] {
+				feedsOut = true
+				break
+			}
+		}
+
+		if !feedsOut {
+			continue
+		}
+
+		seeded := false
+		for _, inIdx := range step.Inputs {
+			if inIdx >= 0 && inIdx < len(inDecodeTail) && inDecodeTail[inIdx] {
+				seeded = true
+				break
+			}
+		}
+
+		if !seeded && (step.Operator == "Add" || step.Operator == "Sub") {
+			hasDynamic := false
+			hasHighMag := false
+			for _, inIdx := range step.Inputs {
+				if inIdx < 0 || inIdx >= len(values) {
+					continue
+				}
+
+				if isConstantAt(constants, inIdx) {
+					if highMagConst[inIdx] {
+						hasHighMag = true
+					}
+				} else {
+					hasDynamic = true
+				}
+			}
+
+			seeded = hasDynamic && hasHighMag
+		}
+
+		if !seeded {
+			continue
+		}
+
+		markStepFloat32(step)
+		for _, outIdx := range step.Outputs {
+			if outIdx >= 0 && outIdx < len(inDecodeTail) {
+				inDecodeTail[outIdx] = true
+			}
+		}
+	}
+}
+
+// markDynamicQuantProducersFloat32 avoids FP16 rounding right before
+// DynamicQuantizeLinear, where small shifts flip discrete uint8 buckets.
+func (p *metalPlan) markDynamicQuantProducersFloat32(
+	values []operators.Value,
+	steps []operators.Step,
+	markStepFloat32 func(step operators.Step),
+) {
+	if len(steps) == 0 {
+		return
+	}
+
+	dynQuantInput := make([]bool, len(values))
+	hasDynQuant := false
+	for _, step := range steps {
+		if step.Operator == "DynamicQuantizeLinear" && len(step.Inputs) > 0 && step.Inputs[0] >= 0 && step.Inputs[0] < len(dynQuantInput) {
+			dynQuantInput[step.Inputs[0]] = true
+			hasDynQuant = true
+		}
+	}
+
+	if !hasDynQuant {
+		return
+	}
+
+	for _, step := range steps {
+		if step.Operator != "LayerNormalization" {
+			continue
+		}
+
+		for _, outIdx := range step.Outputs {
+			if outIdx >= 0 && outIdx < len(dynQuantInput) && dynQuantInput[outIdx] {
+				markStepFloat32(step)
+				break
+			}
+		}
+	}
 }
 
 func (p *metalPlan) propagateFloat32Bridge(

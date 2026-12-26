@@ -2299,3 +2299,132 @@ func TestMetalFloat32BridgeAndConstFP16Eligible(t *testing.T) {
 		}
 	})
 }
+
+func TestCoordDecodeTailAndDynQuantProducerFP32(t *testing.T) {
+	t.Run("isCoordDecodeOp", func(t *testing.T) {
+		for _, op := range []string{"Add", "Sub", "Mul", "Div", "Concat", "Slice", "Reshape", "Transpose", "Unsqueeze", "Squeeze", "Identity", "Flatten"} {
+			if !isCoordDecodeOp(op) {
+				t.Fatalf("expected isCoordDecodeOp(%q) == true", op)
+			}
+		}
+
+		for _, op := range []string{"Conv", "MatMul", "Sigmoid", "Softmax", "LayerNormalization"} {
+			if isCoordDecodeOp(op) {
+				t.Fatalf("expected isCoordDecodeOp(%q) == false", op)
+			}
+		}
+	})
+
+	t.Run("hasHighMagnitudeValue", func(t *testing.T) {
+		if hasHighMagnitudeValue(nil, 64) {
+			t.Fatal("expected nil slice false")
+		}
+
+		if hasHighMagnitudeValue([]float32{100}, 64) {
+			t.Fatal("expected scalar slice false")
+		}
+
+		if hasHighMagnitudeValue([]float32{1, 10, 63.9}, 64) {
+			t.Fatal("expected values below threshold false")
+		}
+
+		if hasHighMagnitudeValue([]float32{float32(math.NaN()), float32(math.Inf(1))}, 64) {
+			t.Fatal("expected NaN/Inf false")
+		}
+
+		if !hasHighMagnitudeValue([]float32{0.5, 79.5}, 64) {
+			t.Fatal("expected anchor grid true")
+		}
+	})
+
+	t.Run("CoordDecodeTailPositiveAndNegative", func(t *testing.T) {
+		gridConst := graph.NewConstant("grid", mustTensorF32(t, []int64{2}, []float32{0.5, 79.5}))
+		strideConst := graph.NewConstant("stride", mustTensorF32(t, []int64{2}, []float32{8, 32}))
+		smallConst := graph.NewConstant("small", mustTensorF32(t, []int64{2}, []float32{0.5, 1.5}))
+		scalarConst := graph.NewConstant("scalar", mustTensorF32(t, nil, []float32{128}))
+
+		values := make([]operators.Value, 12)
+		constants := make([]*graph.Constant, 12)
+		constants[1] = gridConst
+		constants[2] = strideConst
+		constants[3] = smallConst
+		constants[4] = scalarConst
+
+		steps := []operators.Step{
+			{Index: 0, Operator: "Conv", Inputs: []int{0, 3}, Outputs: []int{5}},
+			{Index: 1, Operator: "Sigmoid", Inputs: []int{5}, Outputs: []int{6}},
+			{Index: 2, Operator: "Sub", Inputs: []int{1, 5}, Outputs: []int{7}},      // seeded by gridConst
+			{Index: 3, Operator: "Add", Inputs: []int{3, 5}, Outputs: []int{8}},      // smallConst only (not seeded)
+			{Index: 4, Operator: "Add", Inputs: []int{4, 5}, Outputs: []int{9}},      // scalarConst only (not seeded)
+			{Index: 5, Operator: "Mul", Inputs: []int{7, 2}, Outputs: []int{10}},     // downstream of seeded 7
+			{Index: 6, Operator: "Concat", Inputs: []int{10, 6}, Outputs: []int{11}}, // final output concat
+		}
+
+		p := &metalPlan{}
+		needs, stepNeeds := p.computeActivationFloat32NeedsWithOutputs(values, steps, constants, map[string]int{"out": 11}, nil)
+
+		for _, idx := range []int{2, 5, 6} {
+			if !stepNeeds[idx] {
+				t.Fatalf("expected stepNeeds[%d] == true", idx)
+			}
+		}
+
+		for _, idx := range []int{1, 3, 4} {
+			if stepNeeds[idx] {
+				t.Fatalf("expected stepNeeds[%d] == false", idx)
+			}
+		}
+
+		if !needs[1] || !needs[2] || !needs[5] || !needs[6] || !needs[7] || !needs[10] {
+			t.Fatalf("expected decode tail inputs/outputs to need Float32, got needs=%v", needs)
+		}
+	})
+
+	t.Run("CoordDecodeTailEmptyOutputsAndUnrelatedBranch", func(t *testing.T) {
+		p := &metalPlan{}
+		called := false
+		mark := func(step operators.Step) { called = true }
+
+		p.markCoordDecodeTailFloat32(nil, nil, nil, nil, mark)
+		if called {
+			t.Fatal("expected no-op on empty outputs")
+		}
+
+		gridConst := graph.NewConstant("grid", mustTensorF32(t, []int64{2}, []float32{0.5, 79.5}))
+		values := make([]operators.Value, 5)
+		constants := make([]*graph.Constant, 5)
+		constants[1] = gridConst
+		steps := []operators.Step{
+			{Index: 0, Operator: "Sub", Inputs: []int{1, 0}, Outputs: []int{2}}, // dead branch not reaching output
+			{Index: 1, Operator: "Relu", Inputs: []int{3}, Outputs: []int{4}},   // output branch
+		}
+
+		p.markCoordDecodeTailFloat32(values, steps, constants, map[string]int{"out": 4}, mark)
+		if called {
+			t.Fatal("expected dead branch not to be marked")
+		}
+	})
+
+	t.Run("DynamicQuantProducerLayerNorm", func(t *testing.T) {
+		values := make([]operators.Value, 8)
+		steps := []operators.Step{
+			{Index: 0, Operator: "LayerNormalization", Inputs: []int{0, 1, 2}, Outputs: []int{3}},
+			{Index: 1, Operator: "DynamicQuantizeLinear", Inputs: []int{3}, Outputs: []int{4, 5, 6}},
+			{Index: 2, Operator: "LayerNormalization", Inputs: []int{0, 1, 2}, Outputs: []int{7}}, // not feeding DynQuant
+		}
+
+		p := &metalPlan{}
+		marked := make(map[int]bool)
+		p.markDynamicQuantProducersFloat32(values, steps, func(step operators.Step) { marked[step.Index] = true })
+		if !marked[0] || marked[2] {
+			t.Fatalf("unexpected marked steps: %v (want only 0)", marked)
+		}
+
+		// No DynamicQuantizeLinear -> no-op.
+		marked = make(map[int]bool)
+		p.markDynamicQuantProducersFloat32(values, steps[:1], func(step operators.Step) { marked[step.Index] = true })
+		if len(marked) != 0 {
+			t.Fatalf("expected no-op without DynamicQuantizeLinear, got %v", marked)
+		}
+	})
+}
