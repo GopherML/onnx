@@ -55,6 +55,10 @@ func (e *evaluation) run(inputs map[string]*Tensor, options RunOptions) (outputs
 		return nil, err
 	}
 
+	if e.metal != nil {
+		e.metal.beginShapeMemo(e)
+	}
+
 	for position, step := range e.plan.steps {
 		if err = e.ctx.Err(); err != nil {
 			return nil, e.nodeError(step, err)
@@ -62,6 +66,10 @@ func (e *evaluation) run(inputs map[string]*Tensor, options RunOptions) (outputs
 
 		if err = e.execute(position, step); err != nil {
 			return nil, e.nodeError(step, err)
+		}
+
+		if e.metal != nil && e.metal.shapeMemoRecording {
+			e.metal.captureShapeMemoBoundaries(e, step)
 		}
 
 		if err = e.ctx.Err(); err != nil {
@@ -72,6 +80,9 @@ func (e *evaluation) run(inputs map[string]*Tensor, options RunOptions) (outputs
 		if e.metal != nil {
 			e.metal.after(position, e.plan.lifetimes)
 		}
+	}
+	if e.metal != nil && e.metal.shapeMemoRecording {
+		e.metal.commitShapeMemo()
 	}
 	e.storage.trim()
 	outputs, err = e.publish(requested)

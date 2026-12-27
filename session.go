@@ -27,6 +27,7 @@ type Session struct {
 	mu           sync.Mutex
 	destinations destinationStorage
 	shapeCache   shapeVectorCache
+	shapeMemo    shapeMemoCache
 	metalCache   *metalCache
 	gpuStats     SessionGPUStats
 	plan         *executionPlan
@@ -96,11 +97,13 @@ func (s *Session) Run(ctx context.Context, inputs map[string]*Tensor, options Ru
 	if s.plan.metal != nil {
 		s.metalCache.beginRun()
 		run.metal = newMetalEvaluation(ctx, s.plan.metal, s.metalCache, len(s.plan.values))
+		run.metal.shapeMemoCache = &s.shapeMemo
 	}
 
 	if s.plan.limits.MaxLiveBytes < s.destinations.minimumLive {
 		s.destinations = destinationStorage{}
 		s.shapeCache = shapeVectorCache{}
+		s.shapeMemo.reset()
 	}
 
 	run.storage.destinations = &s.destinations
@@ -158,6 +161,7 @@ func (s *Session) Close() (err error) {
 
 	s.destinations = destinationStorage{}
 	s.shapeCache = shapeVectorCache{}
+	s.shapeMemo.reset()
 	if s.metalCache != nil {
 		err = errors.Join(err, s.metalCache.close())
 		s.metalCache = nil

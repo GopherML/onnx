@@ -230,10 +230,11 @@ func TestProductionMiniLMEncoderMetal(t *testing.T) {
 				t.Fatalf("GPUStats failed: %v", statsErr)
 			}
 
-			// After ONNX-08 constant folding (3 nodes), partial Shape-15 folding
-			// With Phase B fused SDPA (collapsing 4 attention ops into 1), the 51-node
-			// graph compiles to 36 DeviceOps and 5 HostFallbackOps in 1 ScopeSubmit.
-			if stats.DeviceOps != 36 || stats.HostFallbackOps != 5 || stats.ScopeSubmits != 1 || stats.ActivationBuffers == 0 {
+			// After ONNX-08 constant folding (3 nodes), partial Shape-15 folding,
+			// Phase B fused SDPA (collapsing 4 attention ops into 1), and shape-only
+			// subgraph memoization (dropping 3 pure shape fallbacks on repeat runs),
+			// the 51-node graph compiles to 36 DeviceOps and 2 HostFallbackOps in 1 ScopeSubmit.
+			if stats.DeviceOps != 36 || stats.HostFallbackOps != 2 || stats.ScopeSubmits != 1 || stats.ActivationBuffers == 0 {
 				t.Fatalf("unexpected MiniLMEncoder Metal stats (%s): %+v", prec.name, stats)
 			}
 		})
