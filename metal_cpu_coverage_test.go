@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/GopherML/neuralnetwork/gpu"
@@ -2426,5 +2427,304 @@ func TestCoordDecodeTailAndDynQuantProducerFP32(t *testing.T) {
 		if len(marked) != 0 {
 			t.Fatalf("expected no-op without DynamicQuantizeLinear, got %v", marked)
 		}
+	})
+}
+
+func TestShapeMemoPlanAndCache(t *testing.T) {
+	t.Run("PositiveShapeOnlyChain", func(t *testing.T) {
+		values := []operators.Value{
+			{Name: "x", Input: true, Info: graph.ValueInfo{DataType: Float32}},
+			{Name: "axis", Info: graph.ValueInfo{DataType: Int64}},
+			{Name: "shape_x", Info: graph.ValueInfo{DataType: Int64}},
+			{Name: "dim0", Info: graph.ValueInfo{DataType: Int64}},
+			{Name: "unsq", Info: graph.ValueInfo{DataType: Int64}},
+			{Name: "cat", Info: graph.ValueInfo{DataType: Int64}},
+			{Name: "cat_id", Info: graph.ValueInfo{DataType: Int64}},
+			{Name: "y", Info: graph.ValueInfo{DataType: Float32}},
+			{Name: "standalone_id", Info: graph.ValueInfo{DataType: Int64}},
+		}
+		steps := []operators.Step{
+			{Index: 0, Operator: "Constant", Outputs: []int{1}},
+			{Index: 1, Operator: "Shape", Inputs: []int{0}, Outputs: []int{2}},
+			{Index: 2, Operator: "Gather", Inputs: []int{2, 1}, Outputs: []int{3}},
+			{Index: 3, Operator: "Unsqueeze", Inputs: []int{3, 1}, Outputs: []int{4}},
+			{Index: 4, Operator: "Concat", Inputs: []int{4, 1}, Outputs: []int{5}},
+			{Index: 5, Operator: "Identity", Inputs: []int{5}, Outputs: []int{6}},
+			{Index: 6, Operator: "Identity", Inputs: []int{1}, Outputs: []int{8}},
+			{Index: 7, Operator: "Reshape", Inputs: []int{0, 6}, Outputs: []int{7}},
+		}
+
+		plan := computeShapeMemoPlan(values, steps, map[string]int{"y": 7}, nil)
+		if !plan.active || plan.memoizedStepCnt != 5 {
+			t.Fatalf("unexpected plan: active=%v count=%d steps=%v", plan.active, plan.memoizedStepCnt, plan.stepMemoized)
+		}
+
+		for _, pos := range []int{1, 2, 3, 4, 5} {
+			if !plan.isStepMemoized(pos) {
+				t.Fatalf("expected step %d to be memoized", pos)
+			}
+		}
+
+		if plan.isStepMemoized(0) || plan.isStepMemoized(6) || plan.isStepMemoized(7) {
+			t.Fatalf("unexpected memoized non-shape step: %v", plan.stepMemoized)
+		}
+
+		if !plan.isBoundary(6) || plan.isBoundary(2) || plan.isBoundary(3) || plan.isBoundary(4) || plan.isBoundary(5) {
+			t.Fatalf("unexpected boundary set: values=%v", plan.boundaryValues)
+		}
+
+		var nilPlan *shapeMemoPlan
+		if nilPlan.isStepMemoized(0) || nilPlan.isBoundary(0) || plan.isStepMemoized(-1) || plan.isStepMemoized(99) || plan.isBoundary(-1) || plan.isBoundary(99) {
+			t.Fatal("expected out-of-range/nil guards to return false")
+		}
+
+		if empty := computeShapeMemoPlan(nil, nil, nil, nil); empty.active {
+			t.Fatal("expected empty plan to be inactive")
+		}
+
+		// No memoizable steps -> inactive plan.
+		noMemo := computeShapeMemoPlan(
+			[]operators.Value{{Name: "x", Input: true, Info: graph.ValueInfo{DataType: Float32}}, {Name: "y", Info: graph.ValueInfo{DataType: Float32}}},
+			[]operators.Step{{Index: 0, Operator: "Relu", Inputs: []int{0}, Outputs: []int{1}}},
+			map[string]int{"y": 1},
+			nil,
+		)
+		if noMemo.active {
+			t.Fatal("expected value-dependent Relu plan to be inactive")
+		}
+	})
+
+	t.Run("RejectValueDependentAndDataDependentShapes", func(t *testing.T) {
+		// Runtime input values flowing into Gather/Unsqueeze/Concat/Add must NOT be memoized.
+		values := []operators.Value{
+			{Name: "ids", Input: true, Info: graph.ValueInfo{DataType: Int64}},
+			{Name: "c", Info: graph.ValueInfo{DataType: Int64}},
+			{Name: "g", Info: graph.ValueInfo{DataType: Int64}},
+			{Name: "u", Info: graph.ValueInfo{DataType: Int64}},
+			{Name: "s_bad", Info: graph.ValueInfo{DataType: Int64}},
+			{Name: "nz", Info: graph.ValueInfo{DataType: Int64}},
+			{Name: "s_nz", Info: graph.ValueInfo{DataType: Int64}},
+			{Name: "f32_out", Info: graph.ValueInfo{DataType: Float32}},
+			{Name: "gdq_out", Info: graph.ValueInfo{DataType: Int64}},
+			{Name: "rsh_dyn", Info: graph.ValueInfo{DataType: Float32}},
+			{Name: "s_rsh_dyn", Info: graph.ValueInfo{DataType: Int64}},
+		}
+		fusedGDQ := map[int]fusedGatherDQInfo{7: {}}
+		steps := []operators.Step{
+			{Index: 0, Operator: "Constant", Outputs: []int{1}},
+			{Index: 1, Operator: "Gather", Inputs: []int{0, 1}, Outputs: []int{2}},
+			{Index: 2, Operator: "Unsqueeze", Inputs: []int{2, 1}, Outputs: []int{3}},
+			{Index: 3, Operator: "Shape", Inputs: []int{-1}, Outputs: []int{4}},
+			{Index: 4, Operator: "NonZero", Inputs: []int{0}, Outputs: []int{5}},
+			{Index: 5, Operator: "Shape", Inputs: []int{5}, Outputs: []int{6}},
+			{Index: 6, Operator: "Add", Inputs: []int{1, 1}, Outputs: []int{7}},     // Float32 output stays on Metal
+			{Index: 7, Operator: "Gather", Inputs: []int{1, 1}, Outputs: []int{8}},  // Fused Gather+DQ stays on Metal
+			{Index: 8, Operator: "Reshape", Inputs: []int{0, 2}, Outputs: []int{9}}, // Shape input is value-dependent
+			{Index: 9, Operator: "Shape", Inputs: []int{9}, Outputs: []int{10}},
+		}
+
+		plan := computeShapeMemoPlan(values, steps, map[string]int{"u": 3}, fusedGDQ)
+		if plan.active {
+			t.Fatalf("expected all value-dependent / data-dependent / Float32 / fusedGDQ steps to be rejected, got steps=%v", plan.stepMemoized)
+		}
+	})
+
+	t.Run("IsShapePreservingValueOp", func(t *testing.T) {
+		valDep := []bool{true, false, true}
+		cases := []struct {
+			step operators.Step
+			want bool
+		}{
+			{operators.Step{Operator: "MatMul", Inputs: []int{0, 0}}, true},
+			{operators.Step{Operator: "Reshape", Inputs: []int{0, 1}}, true},
+			{operators.Step{Operator: "Reshape", Inputs: []int{0, 2}}, false},
+			{operators.Step{Operator: "Reshape", Inputs: []int{0}}, true},
+			{operators.Step{Operator: "Tile", Inputs: []int{0, 1}}, true},
+			{operators.Step{Operator: "Tile", Inputs: []int{0, 2}}, false},
+			{operators.Step{Operator: "Slice", Inputs: []int{0, 1, 1}}, true},
+			{operators.Step{Operator: "Slice", Inputs: []int{0, 1, 2}}, false},
+			{operators.Step{Operator: "Resize", Inputs: []int{0, 1, 1}}, true},
+			{operators.Step{Operator: "Resize", Inputs: []int{0, 1, 2}}, false},
+			{operators.Step{Operator: "Pad", Inputs: []int{0, 1}}, true},
+			{operators.Step{Operator: "Pad", Inputs: []int{0, 2}}, false},
+			{operators.Step{Operator: "Range", Inputs: []int{1, 1, 1}}, true},
+			{operators.Step{Operator: "Range", Inputs: []int{1, 2, 1}}, false},
+			{operators.Step{Operator: "ConstantOfShape", Inputs: []int{1}}, true},
+			{operators.Step{Operator: "ConstantOfShape", Inputs: []int{2}}, false},
+			{operators.Step{Operator: "NonZero", Inputs: []int{0}}, false},
+		}
+		for _, tc := range cases {
+			if got := isShapePreservingValueOp(tc.step, valDep); got != tc.want {
+				t.Fatalf("isShapePreservingValueOp(%s, %v) = %v, want %v", tc.step.Operator, tc.step.Inputs, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("CacheLookupStoreEvictReset", func(t *testing.T) {
+		var nilCache *shapeMemoCache
+		if _, ok := nilCache.lookup("k"); ok {
+			t.Fatal("nil lookup should miss")
+		}
+
+		nilCache.store("k", &shapeMemoEntry{})
+		nilCache.reset()
+
+		var cache shapeMemoCache
+		// Oversized entry must be ignored.
+		cache.store("big", &shapeMemoEntry{bytes: shapeMemoMaxBytes + 1})
+		if _, ok := cache.lookup("big"); ok {
+			t.Fatal("oversized entry must not be stored")
+		}
+
+		// Store > shapeMemoMaxEntries to exercise FIFO eviction.
+		for i := 0; i < shapeMemoMaxEntries+2; i++ {
+			k := string(rune('a' + i))
+			cache.store(k, &shapeMemoEntry{values: map[int]shapeMemoValue{0: {bytes: 8}}, bytes: 8})
+		}
+
+		if _, ok := cache.lookup("a"); ok {
+			t.Fatal("expected oldest entry 'a' to be evicted")
+		}
+
+		if _, ok := cache.lookup(string(rune('a' + shapeMemoMaxEntries + 1))); !ok {
+			t.Fatal("expected newest entry to remain cached")
+		}
+
+		// Overwrite existing key.
+		lastKey := string(rune('a' + shapeMemoMaxEntries + 1))
+		replacement := &shapeMemoEntry{values: map[int]shapeMemoValue{1: {bytes: 16}}, bytes: 16}
+		cache.store(lastKey, replacement)
+		got, ok := cache.lookup(lastKey)
+		if !ok || got != replacement {
+			t.Fatal("expected overwritten entry to be returned")
+		}
+
+		cache.reset()
+		if _, ok := cache.lookup(lastKey); ok {
+			t.Fatal("expected reset cache to be empty")
+		}
+	})
+
+	t.Run("EncodeInputShapeKeyAndMetalEvalLifecycle", func(t *testing.T) {
+		t1, err := tensor.FromInt64([]int64{2, 3}, []int64{1, 2, 3, 4, 5, 6})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		t2, err := tensor.FromInt64([]int64{3, 2}, []int64{1, 2, 3, 4, 5, 6})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		extB := extValue{bools: &boolTensor{shape: []int64{1, 4}, values: []bool{true, false, true, false}}}
+		st1 := runStorage{values: []*tensor.Tensor{t1, nil, nil}, ext: []extValue{{}, extB, {}}}
+		st2 := runStorage{values: []*tensor.Tensor{t2, nil, nil}, ext: []extValue{{}, extB, {}}}
+		k1 := encodeInputShapeKey(&st1, []int{0, 1, 2})
+		k1b := encodeInputShapeKey(&st1, []int{0, 1, 2})
+		k2 := encodeInputShapeKey(&st2, []int{0, 1, 2})
+		if k1 != k1b || k1 == k2 {
+			t.Fatalf("unexpected shape keys: k1==k1b:%v k1==k2:%v", k1 == k1b, k1 == k2)
+		}
+
+		// Exercise beginShapeMemo -> captureShapeMemoBoundaries -> commitShapeMemo -> hit.
+		plan := &metalPlan{
+			shapeMemo: shapeMemoPlan{
+				active:          true,
+				inputIndices:    []int{0},
+				stepMemoized:    []bool{true, true},
+				boundaryValues:  []int{1, 2},
+				boundarySet:     []bool{false, true, true},
+				memoizedStepCnt: 2,
+			},
+		}
+		var cache shapeMemoCache
+		budget, err := newRunBudget(Limits{MaxLiveBytes: 1 << 20, MaxTensorBytes: 1 << 20, MaxWorkspaceBytes: 1 << 20}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		lt := &valueLifetimes{owners: []int{0, 1, 2}}
+		ev := &evaluation{storage: newRunStorage(lt, budget)}
+		ev.storage.values[0] = t1
+
+		// Run 1: miss -> record both tensor and extValue boundary values -> commit.
+		m1 := newMetalEvaluation(context.Background(), plan, nil, 3)
+		m1.shapeMemoCache = &cache
+		m1.beginShapeMemo(ev)
+		if !m1.shapeMemoRecording || m1.shapeMemoHit {
+			t.Fatal("expected first run to miss and record")
+		}
+
+		ev.storage.values[1] = t2
+		ev.storage.setExt(2, extB)
+		m1.stepPosition = 0
+		m1.captureShapeMemoBoundaries(ev, operators.Step{Outputs: []int{1}})
+		m1.stepPosition = 1
+		m1.captureShapeMemoBoundaries(ev, operators.Step{Outputs: []int{2}})
+		m1.commitShapeMemo()
+
+		// Run 2: hit -> populates both boundary values and marks shared; tryStep skips.
+		ev2 := &evaluation{storage: newRunStorage(lt, budget)}
+		ev2.storage.values[0] = t1
+		m2 := newMetalEvaluation(context.Background(), plan, nil, 3)
+		m2.shapeMemoCache = &cache
+		m2.beginShapeMemo(ev2)
+		if !m2.shapeMemoHit || m2.shapeMemoRecording {
+			t.Fatal("expected second run to hit cache")
+		}
+
+		if ev2.storage.values[1] != t2 || ev2.storage.ext == nil || ev2.storage.ext[2].isZero() {
+			t.Fatal("expected cached boundary values to be restored")
+		}
+
+		m2.stepPosition = 0
+		if handled, stepErr := m2.tryStep(ev2, operators.Step{Operator: "Gather"}); !handled || stepErr != nil {
+			t.Fatalf("expected memo hit tryStep to skip, got handled=%v err=%v", handled, stepErr)
+		}
+
+		// Run 3: missing boundary value aborts recording safely.
+		ev3 := &evaluation{storage: newRunStorage(lt, budget)}
+		ev3.storage.values[0] = t2
+		m3 := newMetalEvaluation(context.Background(), plan, nil, 3)
+		m3.shapeMemoCache = &cache
+		m3.beginShapeMemo(ev3)
+		m3.stepPosition = 0
+		m3.captureShapeMemoBoundaries(ev3, operators.Step{Outputs: []int{1}})
+		if m3.shapeMemoRecording {
+			t.Fatal("expected missing boundary value to abort recording")
+		}
+
+		// Oversized boundary value aborts recording safely.
+		ev4 := &evaluation{storage: newRunStorage(lt, budget)}
+		ev4.storage.values[0] = t2
+		m4 := newMetalEvaluation(context.Background(), plan, nil, 3)
+		m4.shapeMemoCache = &cache
+		m4.beginShapeMemo(ev4)
+		m4.shapeMemoPending.bytes = shapeMemoMaxBytes
+		ev4.storage.values[1] = t2
+		m4.stepPosition = 0
+		m4.captureShapeMemoBoundaries(ev4, operators.Step{Outputs: []int{1}})
+		if m4.shapeMemoRecording {
+			t.Fatal("expected oversized boundary value to abort recording")
+		}
+
+		// Concurrent isolated caches under -race.
+		var wg sync.WaitGroup
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				var local shapeMemoCache
+				key := encodeInputShapeKey(&st1, []int{0})
+				for i := 0; i < 20; i++ {
+					local.store(key, &shapeMemoEntry{values: map[int]shapeMemoValue{id: {tensor: t1, bytes: 48}}, bytes: 48})
+					if _, ok := local.lookup(key); !ok {
+						t.Errorf("goroutine %d missed just-stored key", id)
+					}
+				}
+				local.reset()
+			}(g)
+		}
+		wg.Wait()
 	})
 }

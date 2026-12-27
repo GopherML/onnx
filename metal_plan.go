@@ -95,6 +95,7 @@ func newMetalPlanWithDevice(
 		return nil, err
 	}
 
+	p.shapeMemo = computeShapeMemoPlan(values, steps, outputNames, p.fusedGatherDQSkip)
 	return &p, nil
 }
 
@@ -150,6 +151,7 @@ type metalPlan struct {
 	activationNeedsFloat32    []bool
 	stepNeedsFloat32          map[int]bool
 	allConsumersCPUOnly       []bool
+	shapeMemo                 shapeMemoPlan
 	stats                     GPUStats
 }
 

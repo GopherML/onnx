@@ -59,11 +59,104 @@ type metalEvaluation struct {
 	fusedQDQActive     map[int]bool
 	fusedGatherDQOut   map[int]fusedGatherDQResult
 	deferredTransposes map[int]deferredTranspose
+	shapeMemoCache     *shapeMemoCache
+	shapeMemoKey       string
+	shapeMemoHit       bool
+	shapeMemoRecording bool
+	shapeMemoPending   *shapeMemoEntry
 	stepPosition       int
 	stats              SessionGPUStats
 }
 
+func (m *metalEvaluation) beginShapeMemo(e *evaluation) {
+	if m == nil || m.shapeMemoCache == nil || !m.plan.shapeMemo.active {
+		return
+	}
+
+	key := encodeInputShapeKey(&e.storage, m.plan.shapeMemo.inputIndices)
+	m.shapeMemoKey = key
+	if entry, ok := m.shapeMemoCache.lookup(key); ok && entry != nil {
+		// Check live budget headroom for all cached boundary values before
+		// committing to a hit; fall back to normal execution if tight.
+		if err := e.storage.reserve(entry.bytes, 0); err != nil {
+			return
+		}
+
+		for valIdx, bv := range entry.values {
+			if bv.tensor != nil {
+				e.storage.values[valIdx] = bv.tensor
+			} else if !bv.ext.isZero() {
+				e.storage.setExt(valIdx, bv.ext)
+			}
+
+			e.storage.markShared(valIdx)
+		}
+
+		m.shapeMemoHit = true
+		return
+	}
+
+	m.shapeMemoRecording = true
+	m.shapeMemoPending = &shapeMemoEntry{
+		values: make(map[int]shapeMemoValue, len(m.plan.shapeMemo.boundaryValues)),
+	}
+}
+
+func (m *metalEvaluation) captureShapeMemoBoundaries(e *evaluation, step operators.Step) {
+	if !m.shapeMemoRecording || m.shapeMemoPending == nil || !m.plan.shapeMemo.isStepMemoized(m.stepPosition) {
+		return
+	}
+
+	for _, outIdx := range step.Outputs {
+		if !m.plan.shapeMemo.isBoundary(outIdx) {
+			continue
+		}
+
+		// If the boundary value stayed GPU-only (not materialized on host),
+		// abort memo recording for this shape signature so we never serve nil.
+		var bv shapeMemoValue
+		if e.storage.values[outIdx] != nil {
+			bv.tensor = e.storage.values[outIdx]
+			bv.bytes = bv.tensor.ByteSize()
+		} else if e.storage.ext != nil && !e.storage.ext[outIdx].isZero() {
+			bv.ext = e.storage.ext[outIdx]
+			bv.bytes = bv.ext.byteSize()
+		} else {
+			m.shapeMemoRecording = false
+			m.shapeMemoPending = nil
+			return
+		}
+
+		if m.shapeMemoPending.bytes+bv.bytes > shapeMemoMaxBytes {
+			m.shapeMemoRecording = false
+			m.shapeMemoPending = nil
+			return
+		}
+
+		e.storage.markShared(outIdx)
+		m.shapeMemoPending.values[outIdx] = bv
+		m.shapeMemoPending.bytes += bv.bytes
+	}
+}
+
+func (m *metalEvaluation) commitShapeMemo() {
+	if !m.shapeMemoRecording || m.shapeMemoPending == nil || m.shapeMemoCache == nil {
+		return
+	}
+
+	if len(m.shapeMemoPending.values) == len(m.plan.shapeMemo.boundaryValues) {
+		m.shapeMemoCache.store(m.shapeMemoKey, m.shapeMemoPending)
+	}
+
+	m.shapeMemoRecording = false
+	m.shapeMemoPending = nil
+}
+
 func (m *metalEvaluation) tryStep(e *evaluation, step operators.Step) (handled bool, err error) {
+	if m.shapeMemoHit && m.plan.shapeMemo.isStepMemoized(m.stepPosition) {
+		return true, nil
+	}
+
 	// Phase B fused channel-first LayerNorm dispatch.
 	if info, ok := m.plan.fusedLNChFirst[step.Index]; ok {
 		if handled, err = m.tryFusedLNChFirstStart(e, step, info); handled || err != nil {
