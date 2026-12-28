@@ -3808,6 +3808,8 @@ func TestMetalNewLoweringsPureGoCoverage(t *testing.T) {
 		{Operator: "Pad", PadMode: "constant", Inputs: []int{0, 0}, Outputs: []int{9}},
 		{Operator: "Pad", PadMode: "constant", Inputs: []int{0, 1, 0}, Outputs: []int{9}},
 		{Operator: "Pad", PadMode: "constant", Inputs: []int{0, 1, 2, 0}, Outputs: []int{9}},
+		{Operator: "Pad", PadMode: "constant", Inputs: []int{0, 1, 2, 3}, Outputs: []int{9}},
+		{Operator: "Pad", PadMode: "constant", Inputs: []int{0, 3}, Outputs: []int{9}},
 		{Operator: "Tile", Inputs: []int{0}, Outputs: []int{9}},
 		{Operator: "Tile", Inputs: []int{0, 0}, Outputs: []int{9}},
 		{Operator: "Tile", Inputs: []int{0, 1}, Outputs: []int{9}},
@@ -3848,5 +3850,37 @@ func TestMetalNewLoweringsPureGoCoverage(t *testing.T) {
 		if !handled || dErr == nil {
 			t.Fatalf("tryStep(%s) nil device = (%v, %v), want (true, error)", step.Operator, handled, dErr)
 		}
+	}
+
+	// Resident dummy GPU tensor paths exercise ensureDType / acquireBufferForDType / all-one Tile fast path.
+	dummyGPU := &gpu.Tensor{}
+	m.values[0] = dummyGPU
+	m.shapes[0] = []int64{2, 2}
+	m.roots[0] = dummyGPU
+	m.values[6] = dummyGPU
+	m.shapes[6] = []int64{1, 2, 2, 2}
+	m.values[7] = dummyGPU
+	m.shapes[7] = []int64{1, 3, 2}
+	for _, step := range validOps {
+		handled, dErr := m.tryStep(eval, step)
+		if !handled {
+			t.Fatalf("tryStep(%s) resident dummy = (%v, %v), want handled=true", step.Operator, handled, dErr)
+		}
+	}
+
+	// tryPad with Float16 constant value and negative/overflow pad amounts.
+	eval.storage.values[2] = nil
+	eval.storage.setExt(2, extValue{float16s: newOwnedScalarTensor(Float16, []int64{1}, []uint16{float32ToFloat16(0.5)})})
+	if handled, pErr := m.tryStep(eval, operators.Step{Operator: "Pad", PadMode: "constant", Inputs: []int{0, 1, 2}, Outputs: []int{9}}); !handled || pErr == nil {
+		t.Fatalf("tryPad fp16 const = (%v, %v), want (true, error)", handled, pErr)
+	}
+	eval.storage.values[1] = mustTensorI64(t, []int64{4}, []int64{-5, -5, -5, -5})
+	if handled, pErr := m.tryStep(eval, operators.Step{Operator: "Pad", PadMode: "constant", Inputs: []int{0, 1}, Outputs: []int{9}}); handled || pErr != nil {
+		t.Fatalf("tryPad negative overflow = (%v, %v), want (false, nil)", handled, pErr)
+	}
+	// tryTile with repeat > 256 falls back to CPU.
+	eval.storage.values[4] = mustTensorI64(t, []int64{2}, []int64{1, 300})
+	if handled, tErr := m.tryStep(eval, operators.Step{Operator: "Tile", Inputs: []int{0, 4}, Outputs: []int{9}}); handled || tErr != nil {
+		t.Fatalf("tryTile repeat>256 = (%v, %v), want (false, nil)", handled, tErr)
 	}
 }
