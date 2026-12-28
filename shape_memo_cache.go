@@ -145,6 +145,7 @@ func computeShapeMemoPlan(
 
 	stepMemoized := make([]bool, len(steps))
 	producedByMemo := make([]bool, len(values))
+	pureFloat32ConstOfShape := make([]bool, len(steps))
 	memoCount := 0
 
 	for pos, step := range steps {
@@ -201,16 +202,23 @@ func computeShapeMemoPlan(
 			continue
 		}
 
-		// Keep Float32 ops (e.g. position_embeddings Gather, CLS Expand/Concat)
-		// and fused Gather+DQ steps on Metal instead of memoizing them on host.
-		if step.Operator != "Shape" && step.Operator != "Size" && values[step.Outputs[0]].Info.DataType == Float32 {
-			continue
-		}
-
 		if fusedGatherDQSkip != nil {
 			if _, fused := fusedGatherDQSkip[step.Index]; fused {
 				continue
 			}
+		}
+
+		// Keep Float32 ops (e.g. position_embeddings Gather, CLS Expand/Concat)
+		// and fused Gather+DQ steps on Metal instead of memoizing them on host.
+		// Trilu has no Metal kernel, so memoize it regardless of dtype, and
+		// record pure Float32 ConstantOfShape steps so the backward pass below
+		// can memoize them when all their consumers are already memoized.
+		if step.Operator != "Shape" && step.Operator != "Size" && step.Operator != "Trilu" && values[step.Outputs[0]].Info.DataType == Float32 {
+			if step.Operator == "ConstantOfShape" {
+				pureFloat32ConstOfShape[pos] = true
+			}
+
+			continue
 		}
 
 		// Do not count standalone Identity as a memoized step unless one of its
@@ -230,6 +238,55 @@ func computeShapeMemoPlan(
 
 	if memoCount == 0 {
 		return plan
+	}
+
+	outputSet := make([]bool, len(values))
+	for _, outIdx := range outputNames {
+		if outIdx >= 0 && outIdx < len(outputSet) {
+			outputSet[outIdx] = true
+		}
+	}
+
+	consumers := make([][]int, len(values))
+	for pos, step := range steps {
+		for _, inIdx := range step.Inputs {
+			if inIdx >= 0 && inIdx < len(consumers) {
+				consumers[inIdx] = append(consumers[inIdx], pos)
+			}
+		}
+	}
+
+	for pos := len(steps) - 1; pos >= 0; pos-- {
+		if stepMemoized[pos] || !pureFloat32ConstOfShape[pos] {
+			continue
+		}
+
+		allMemoConsumers := true
+		for _, outIdx := range steps[pos].Outputs {
+			if outputSet[outIdx] || len(consumers[outIdx]) == 0 {
+				allMemoConsumers = false
+				break
+			}
+
+			for _, cPos := range consumers[outIdx] {
+				if !stepMemoized[cPos] {
+					allMemoConsumers = false
+					break
+				}
+			}
+
+			if !allMemoConsumers {
+				break
+			}
+		}
+
+		if allMemoConsumers {
+			stepMemoized[pos] = true
+			memoCount++
+			for _, outIdx := range steps[pos].Outputs {
+				producedByMemo[outIdx] = true
+			}
+		}
 	}
 
 	boundarySet := make([]bool, len(values))

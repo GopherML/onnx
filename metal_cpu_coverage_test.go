@@ -2534,6 +2534,59 @@ func TestShapeMemoPlanAndCache(t *testing.T) {
 		}
 	})
 
+	t.Run("Float32TriluAndConstOfShape", func(t *testing.T) {
+		values := []operators.Value{
+			{Name: "x", Input: true, Info: graph.ValueInfo{DataType: Float32}},
+			{Name: "k", Info: graph.ValueInfo{DataType: Int64}},
+			{Name: "s0", Info: graph.ValueInfo{DataType: Int64}},
+			{Name: "c0", Info: graph.ValueInfo{DataType: Float32}},
+			{Name: "s1", Info: graph.ValueInfo{DataType: Int64}},
+			{Name: "c1", Info: graph.ValueInfo{DataType: Float32}},
+			{Name: "tri", Info: graph.ValueInfo{DataType: Float32}},
+			{Name: "c_shared", Info: graph.ValueInfo{DataType: Float32}},
+			{Name: "add_out", Info: graph.ValueInfo{DataType: Float32}},
+			{Name: "c_graph_out", Info: graph.ValueInfo{DataType: Float32}},
+			{Name: "c_dead", Info: graph.ValueInfo{DataType: Float32}},
+		}
+		steps := []operators.Step{
+			{Index: 0, Operator: "Constant", Outputs: []int{1}},
+			{Index: 1, Operator: "Shape", Inputs: []int{0}, Outputs: []int{2}},
+			{Index: 2, Operator: "ConstantOfShape", Inputs: []int{2}, Outputs: []int{3}},
+			{Index: 3, Operator: "Shape", Inputs: []int{3}, Outputs: []int{4}},
+			{Index: 4, Operator: "ConstantOfShape", Inputs: []int{4}, Outputs: []int{5}},
+			{Index: 5, Operator: "Trilu", Inputs: []int{5, 1}, Outputs: []int{6}},
+			{Index: 6, Operator: "ConstantOfShape", Inputs: []int{2}, Outputs: []int{7}},
+			{Index: 7, Operator: "Add", Inputs: []int{0, 7}, Outputs: []int{8}},
+			{Index: 8, Operator: "ConstantOfShape", Inputs: []int{2}, Outputs: []int{9}},
+			{Index: 9, Operator: "ConstantOfShape", Inputs: []int{2}, Outputs: []int{10}},
+		}
+
+		plan := computeShapeMemoPlan(values, steps, map[string]int{"tri": 6, "c_graph_out": 9, "add_out": 8}, nil)
+		if !plan.active {
+			t.Fatal("expected shapeMemoPlan to be active")
+		}
+
+		for _, pos := range []int{1, 2, 3, 4, 5} {
+			if !plan.isStepMemoized(pos) {
+				t.Fatalf("expected step pos=%d (%s) to be memoized", pos, steps[pos].Operator)
+			}
+		}
+
+		for _, pos := range []int{6, 7, 8, 9} {
+			if plan.isStepMemoized(pos) {
+				t.Fatalf("expected step pos=%d (%s) NOT to be memoized", pos, steps[pos].Operator)
+			}
+		}
+
+		if !plan.isBoundary(6) {
+			t.Fatalf("expected Trilu output (6) to be a shape-memo boundary")
+		}
+
+		if plan.isBoundary(3) || plan.isBoundary(5) {
+			t.Fatalf("expected internal ConstantOfShape outputs (3, 5) not to be boundaries")
+		}
+	})
+
 	t.Run("IsShapePreservingValueOp", func(t *testing.T) {
 		valDep := []bool{true, false, true}
 		cases := []struct {
