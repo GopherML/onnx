@@ -4503,10 +4503,10 @@ func TestMetalONNX15HybridInterop(t *testing.T) {
 			}
 
 			stats, statsErr := gpuSess.GPUStats()
-			// DeviceOps: mm_in, split, slice_a, slice_b, b_shift, mm_a, mm_b, merge, act = 9.
-			// HostFallbackOps: cos_offset = 1 (b_shape uses Metal metadata with zero download).
+			// DeviceOps: mm_in, split, slice_a, slice_b, cos_offset, b_shift, mm_a, mm_b, merge, act = 10.
+			// HostFallbackOps: 0 (ConstantOfShape lowered to GPU Fill; b_shape uses Metal metadata).
 			// ScopeSubmits: 1 (single-scope execution across Slice(outer>1) -> Shape -> ConstantOfShape -> Add).
-			if statsErr != nil || stats.DeviceOps != 9 || stats.HostFallbackOps != 1 || stats.ScopeSubmits != 1 {
+			if statsErr != nil || stats.DeviceOps != 10 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
 				t.Fatalf("unexpected Metal ONNX-15 hybrid stats (%s): %+v err=%v", prec.name, stats, statsErr)
 			}
 		})
@@ -4629,10 +4629,10 @@ func TestMetalONNX16HybridInterop(t *testing.T) {
 			}
 
 			stats, statsErr := gpuSess.GPUStats()
-			// DeviceOps: mm_in, h_shift, expand_bias, add_cast, add_bias, mm_out, act = 7.
-			// HostFallbackOps: cast_i64, cast_f32, pad_reflect, pad_crop = 4 (h_shape reads GPU metadata directly).
-			// ScopeSubmits: mm_in..expand_bias (1) -> host fallback -> add_cast..act (2).
-			if statsErr != nil || stats.DeviceOps != 7 || stats.HostFallbackOps != 4 || stats.ScopeSubmits != 2 {
+			// DeviceOps: mm_in, h_shift, expand_bias, cast_f32, add_cast, add_bias, mm_out, act = 8.
+			// HostFallbackOps: cast_i64, pad_reflect, pad_crop = 3 (cast_f32 lowered to GPU; h_shape reads GPU metadata).
+			// ScopeSubmits: mm_in..expand_bias (1) -> host fallback -> cast_f32..act (2).
+			if statsErr != nil || stats.DeviceOps != 8 || stats.HostFallbackOps != 3 || stats.ScopeSubmits != 2 {
 				t.Fatalf("unexpected Metal ONNX-16 hybrid stats (%s): %+v err=%v", prec.name, stats, statsErr)
 			}
 		})
@@ -5327,9 +5327,9 @@ func TestMetalExpandParity(t *testing.T) {
 			outShape:     []int64{3, 4},
 			int64Vals:    []int64{1, -2, 3, 4},
 			isInt64:      true,
-			wantDevice:   0,
-			wantFallback: 1,
-			wantSubmits:  0,
+			wantDevice:   1,
+			wantFallback: 0,
+			wantSubmits:  1,
 		},
 		{
 			name:         "fallback_rank0",
@@ -6785,8 +6785,8 @@ func TestMetalMaskCPUAffinity(t *testing.T) {
 
 	compareOutputsAgainstCPU(t, cpuOut, gpuOut, 1e-5, 1e-5)
 	stats, err := gpuSess.GPUStats()
-	if err != nil || stats.DeviceOps != 2 || stats.ScopeSubmits != 1 || stats.HostDownloads != 1 || stats.HostUploads != 2 {
-		t.Fatalf("expected single-scope mask affinity (DeviceOps=2 ScopeSubmits=1 HostDownloads=1 HostUploads=2), got %+v err=%v", stats, err)
+	if err != nil || stats.DeviceOps != 6 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 || stats.HostDownloads != 1 || stats.HostUploads != 3 {
+		t.Fatalf("expected single-scope mask affinity (DeviceOps=6 HostFallbackOps=0 ScopeSubmits=1 HostDownloads=1 HostUploads=3), got %+v err=%v", stats, err)
 	}
 }
 

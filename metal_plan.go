@@ -1430,6 +1430,7 @@ func isFloat32BridgeStep(step operators.Step, constants []*graph.Constant) (ok b
 		"Softmax", "LayerNormalization", "BatchNormalization",
 		"MaxPool", "AveragePool", "GlobalAveragePool",
 		"Concat", "Split", "Slice", "Expand", "ReduceMean", "ReduceSum", "Pow", "Resize",
+		"Where", "ConstantOfShape",
 		"Identity", "Reshape", "Flatten", "Squeeze", "Unsqueeze", "Transpose":
 		return true
 	case "Cast":
@@ -1894,7 +1895,7 @@ func isGuaranteedCPUOnlyConsumerSlot(
 	case "Identity":
 		return false
 	case "Cast":
-		return step.CastTo != Float32
+		return step.CastTo != Float32 && step.CastTo != Bool
 	case "QuantizeLinear":
 		if fusedQDQSkip != nil && slot == 0 {
 			if _, fused := fusedQDQSkip[step.Index]; fused {
@@ -1909,7 +1910,27 @@ func isGuaranteedCPUOnlyConsumerSlot(
 		}
 
 		return true
-	case "Gather", "Slice", "Reshape", "Squeeze", "Unsqueeze", "Expand", "ReduceSum":
+	case "Reshape", "Squeeze", "Unsqueeze":
+		if slot != 0 {
+			return true
+		}
+
+		dt := values[step.Inputs[0]].Info.DataType
+		return dt != Float32 && dt != Int64 && dt != Bool
+	case "Expand":
+		if slot != 0 {
+			return true
+		}
+
+		dt := values[step.Inputs[0]].Info.DataType
+		return dt != Float32 && dt != Int64
+	case "Where":
+		if slot == 0 {
+			return values[step.Inputs[0]].Info.DataType != Bool
+		}
+
+		return values[step.Inputs[slot]].Info.DataType != Float32
+	case "Gather", "Slice", "ReduceSum":
 		if slot != 0 {
 			return true
 		}
