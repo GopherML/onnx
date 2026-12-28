@@ -764,3 +764,56 @@ func ResolveArgMaxShape(input []int64, axis int64, keepDims bool) (shape []int64
 
 	return shape, normAxis, nil
 }
+
+// ResolveTopKShape validates axis and k and computes the TopK output shape and normalized axis.
+func ResolveTopKShape(input []int64, axis int64, k int64) (shape []int64, normAxis int, err error) {
+	if len(input) < 1 {
+		return nil, 0, fmt.Errorf("%w: TopK input rank must be at least 1", graph.ErrInvalidModel)
+	}
+
+	if normAxis, err = tensor.NormalizeAxis(axis, len(input)); err != nil {
+		return nil, 0, fmt.Errorf("%w: TopK axis: %w", graph.ErrInvalidModel, err)
+	}
+
+	if k < 0 || k > input[normAxis] {
+		return nil, 0, fmt.Errorf("%w: TopK k=%d out of range [0, %d]", graph.ErrInvalidModel, k, input[normAxis])
+	}
+
+	shape = slices.Clone(input)
+	shape[normAxis] = k
+	return shape, normAxis, nil
+}
+
+// ResolveGatherElementsShape validates ranks and axis for GatherElements.
+func ResolveGatherElementsShape(dataShape, indicesShape []int64, axis int64) (outShape []int64, normAxis int, err error) {
+	if len(dataShape) < 1 {
+		return nil, 0, fmt.Errorf("%w: GatherElements data rank must be at least 1", graph.ErrInvalidModel)
+	}
+
+	if len(dataShape) != len(indicesShape) {
+		return nil, 0, fmt.Errorf("%w: GatherElements data rank %d differs from indices rank %d", graph.ErrInvalidModel, len(dataShape), len(indicesShape))
+	}
+
+	if normAxis, err = tensor.NormalizeAxis(axis, len(dataShape)); err != nil {
+		return nil, 0, fmt.Errorf("%w: GatherElements axis: %w", graph.ErrInvalidModel, err)
+	}
+
+	return slices.Clone(indicesShape), normAxis, nil
+}
+
+// ResolveGridSampleShape validates 4D input and grid shapes for GridSample.
+func ResolveGridSampleShape(xShape, gridShape []int64) (outShape []int64, err error) {
+	if len(xShape) != 4 {
+		return nil, fmt.Errorf("%w: GridSample input must be 4D [N, C, H_in, W_in], got rank %d", graph.ErrInvalidModel, len(xShape))
+	}
+
+	if len(gridShape) != 4 || gridShape[3] != 2 {
+		return nil, fmt.Errorf("%w: GridSample grid must be 4D [N, H_out, W_out, 2], got %v", graph.ErrInvalidModel, gridShape)
+	}
+
+	if xShape[0] != gridShape[0] {
+		return nil, fmt.Errorf("%w: GridSample batch mismatch (%d vs %d)", graph.ErrInvalidModel, xShape[0], gridShape[0])
+	}
+
+	return []int64{xShape[0], xShape[1], gridShape[1], gridShape[2]}, nil
+}

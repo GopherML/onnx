@@ -223,7 +223,7 @@ func (c *compiler) node(node graph.Node) (err error) {
 		return err
 	}
 
-	if node.Operator == "If" {
+	if node.Operator == "If" || node.Operator == "TopK" {
 		for _, outInfo := range inferredOutputs {
 			if !acceptsOutputType(node.Operator, record.DataTypes, outInfo.DataType) {
 				return fmt.Errorf("%w: output type %v", graph.ErrUnsupported, outInfo.DataType)
@@ -261,7 +261,7 @@ func (c *compiler) node(node graph.Node) (err error) {
 }
 
 func (c *compiler) infer(node graph.Node, step *Step) (outputs []graph.ValueInfo, constant *graph.Constant, err error) {
-	if (len(step.Outputs) != 1 && node.Operator != "MaxPool" && node.Operator != "LayerNormalization" && node.Operator != "Split" && node.Operator != "DynamicQuantizeLinear" && node.Operator != "If") || step.Outputs[0] < 0 {
+	if (len(step.Outputs) != 1 && node.Operator != "MaxPool" && node.Operator != "LayerNormalization" && node.Operator != "Split" && node.Operator != "DynamicQuantizeLinear" && node.Operator != "If" && node.Operator != "TopK") || step.Outputs[0] < 0 {
 		return nil, nil, fmt.Errorf("%w: planner requires one named output", graph.ErrUnsupported)
 	}
 
@@ -343,6 +343,29 @@ func (c *compiler) infer(node graph.Node, step *Step) (outputs []graph.ValueInfo
 			info, err = inferConvInteger(node, step, inputs)
 		case node.Operator == "ArgMax":
 			info, err = inferArgMax(node, step, inputs)
+		case node.Operator == "TopK":
+			var (
+				kValues []int64
+				kKnown  bool
+			)
+			if len(step.Inputs) > 1 && step.Inputs[1] >= 0 {
+				if constantInput := c.constants[step.Inputs[1]]; constantInput != nil && constantInput.DataType() == tensor.Int64 {
+					if kValues, err = constantInput.Int64Values(); err != nil {
+						return nil, nil, err
+					}
+
+					kKnown = true
+				}
+			}
+
+			outputs, err = inferTopK(node, step, inputs, kValues, kKnown)
+			return outputs, nil, err
+		case node.Operator == "GatherElements":
+			info, err = inferGatherElements(node, step, inputs)
+		case node.Operator == "GridSample":
+			info, err = inferGridSample(node, step, inputs)
+		case node.Operator == "Einsum":
+			info, err = inferEinsum(node, step, inputs)
 		case node.Operator == "ConvTranspose":
 			info, err = inferConvTranspose(node, step, inputs, c.limits.MaxDimension)
 		case IsCNNOperator(node.Operator):
@@ -1190,6 +1213,14 @@ func acceptsInputType(operator string, schemaVersion int64, slot int, names []st
 		return dataType == tensor.Invalid || dataType == tensor.Int64
 	}
 
+	if operator == "TopK" && slot == 1 {
+		return dataType == tensor.Invalid || dataType == tensor.Int64
+	}
+
+	if operator == "GatherElements" && slot == 1 {
+		return dataType == tensor.Invalid || dataType == tensor.Int64 || dataType == Int32
+	}
+
 	if (operator == "Reshape" || operator == "Squeeze" || operator == "Unsqueeze" || operator == "Gather") && slot == 1 {
 		return dataType == tensor.Invalid || dataType == tensor.Int64
 	}
@@ -1251,6 +1282,8 @@ func acceptsOutputType(operator string, names []string, dataType tensor.DataType
 		return dataType == tensor.Invalid || dataType == Int32
 	case "ArgMax":
 		return dataType == tensor.Invalid || dataType == tensor.Int64
+	case "TopK":
+		return acceptsType(names, dataType) || dataType == tensor.Int64
 	}
 
 	return acceptsType(names, dataType)

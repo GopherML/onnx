@@ -331,6 +331,22 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 		return e.evalArgMax(step)
 	}
 
+	if step.Operator == "TopK" {
+		return e.evalTopK(step)
+	}
+
+	if step.Operator == "GatherElements" {
+		return e.evalGatherElements(step)
+	}
+
+	if step.Operator == "GridSample" {
+		return e.evalGridSample(step)
+	}
+
+	if step.Operator == "Einsum" {
+		return e.evalEinsum(step)
+	}
+
 	if step.Operator == "If" {
 		return e.evalIf(position, step)
 	}
@@ -1135,6 +1151,190 @@ func (e *evaluation) evalArgMax(step operators.Step) (err error) {
 	}
 
 	e.storage.values[index] = outTensor
+	return nil
+}
+
+func (e *evaluation) evalTopK(step operators.Step) (err error) {
+	inputs, extInputs := e.nodeSlotArguments(step.Inputs)
+	var call *topKCall
+	if call, err = newTopKCall(step, inputs, extInputs, e.plan.limits); err != nil {
+		return err
+	}
+
+	if err = e.storage.reserve(0, call.workspace); err != nil {
+		return err
+	}
+
+	defer e.budget.releaseWorkspace()
+	var totalBytes int64
+	if totalBytes, err = sumScratch(call.valBytes, call.idxBytes); err != nil {
+		return err
+	}
+
+	if err = e.storage.reserve(totalBytes, 0); err != nil {
+		return err
+	}
+
+	var (
+		valOut    *tensor.Tensor
+		extValOut extValue
+		idxOut    *tensor.Tensor
+	)
+
+	if valOut, extValOut, idxOut, err = call.run(e.ctx); err != nil {
+		return err
+	}
+
+	valIdx := step.Outputs[0]
+	if !extValOut.isZero() {
+		if err = e.checkValueShape(e.plan.values[valIdx], extValOut.dataType(), extValOut.shape(), ErrInvalidModel); err != nil {
+			return operationError("run", err, e.plan.values[valIdx].Name)
+		}
+
+		e.storage.setExt(valIdx, extValOut)
+	} else {
+		if err = e.checkValue(e.plan.values[valIdx], valOut, ErrInvalidModel); err != nil {
+			return operationError("run", err, e.plan.values[valIdx].Name)
+		}
+
+		e.storage.values[valIdx] = valOut
+	}
+
+	idxIdx := step.Outputs[1]
+	if err = e.checkValue(e.plan.values[idxIdx], idxOut, ErrInvalidModel); err != nil {
+		return operationError("run", err, e.plan.values[idxIdx].Name)
+	}
+
+	e.storage.values[idxIdx] = idxOut
+	return nil
+}
+
+func (e *evaluation) evalGatherElements(step operators.Step) (err error) {
+	inputs, extInputs := e.nodeSlotArguments(step.Inputs)
+	var call *gatherElementsCall
+	if call, err = newGatherElementsCall(step, inputs, extInputs, e.plan.limits); err != nil {
+		return err
+	}
+
+	if err = e.storage.reserve(0, call.workspace); err != nil {
+		return err
+	}
+
+	defer e.budget.releaseWorkspace()
+	if err = e.storage.reserve(call.bytes, 0); err != nil {
+		return err
+	}
+
+	var (
+		outNumeric *tensor.Tensor
+		outExt     extValue
+	)
+
+	if outNumeric, outExt, err = call.run(e.ctx); err != nil {
+		return err
+	}
+
+	index := step.Outputs[0]
+	if !outExt.isZero() {
+		if err = e.checkValueShape(e.plan.values[index], outExt.dataType(), outExt.shape(), ErrInvalidModel); err != nil {
+			return operationError("run", err, e.plan.values[index].Name)
+		}
+
+		e.storage.setExt(index, outExt)
+		return nil
+	}
+
+	if err = e.checkValue(e.plan.values[index], outNumeric, ErrInvalidModel); err != nil {
+		return operationError("run", err, e.plan.values[index].Name)
+	}
+
+	e.storage.values[index] = outNumeric
+	return nil
+}
+
+func (e *evaluation) evalGridSample(step operators.Step) (err error) {
+	inputs, extInputs := e.nodeSlotArguments(step.Inputs)
+	var call *gridSampleCall
+	if call, err = newGridSampleCall(step, inputs, extInputs, e.plan.limits); err != nil {
+		return err
+	}
+
+	if err = e.storage.reserve(0, call.workspace); err != nil {
+		return err
+	}
+
+	defer e.budget.releaseWorkspace()
+	if err = e.storage.reserve(call.bytes, 0); err != nil {
+		return err
+	}
+
+	var (
+		outNumeric *tensor.Tensor
+		outExt     extValue
+	)
+
+	if outNumeric, outExt, err = call.run(e.ctx); err != nil {
+		return err
+	}
+
+	index := step.Outputs[0]
+	if !outExt.isZero() {
+		if err = e.checkValueShape(e.plan.values[index], outExt.dataType(), outExt.shape(), ErrInvalidModel); err != nil {
+			return operationError("run", err, e.plan.values[index].Name)
+		}
+
+		e.storage.setExt(index, outExt)
+		return nil
+	}
+
+	if err = e.checkValue(e.plan.values[index], outNumeric, ErrInvalidModel); err != nil {
+		return operationError("run", err, e.plan.values[index].Name)
+	}
+
+	e.storage.values[index] = outNumeric
+	return nil
+}
+
+func (e *evaluation) evalEinsum(step operators.Step) (err error) {
+	inputs, extInputs := e.nodeSlotArguments(step.Inputs)
+	var call *einsumCall
+	if call, err = newEinsumCall(step, inputs, extInputs, e.plan.limits); err != nil {
+		return err
+	}
+
+	if err = e.storage.reserve(0, call.workspace); err != nil {
+		return err
+	}
+
+	defer e.budget.releaseWorkspace()
+	if err = e.storage.reserve(call.bytes, 0); err != nil {
+		return err
+	}
+
+	var (
+		outNumeric *tensor.Tensor
+		outExt     extValue
+	)
+
+	if outNumeric, outExt, err = call.run(e.ctx); err != nil {
+		return err
+	}
+
+	index := step.Outputs[0]
+	if !outExt.isZero() {
+		if err = e.checkValueShape(e.plan.values[index], outExt.dataType(), outExt.shape(), ErrInvalidModel); err != nil {
+			return operationError("run", err, e.plan.values[index].Name)
+		}
+
+		e.storage.setExt(index, outExt)
+		return nil
+	}
+
+	if err = e.checkValue(e.plan.values[index], outNumeric, ErrInvalidModel); err != nil {
+		return operationError("run", err, e.plan.values[index].Name)
+	}
+
+	e.storage.values[index] = outNumeric
 	return nil
 }
 

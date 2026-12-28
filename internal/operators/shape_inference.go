@@ -1320,3 +1320,267 @@ func inferArgMax(node graph.Node, step *Step, inputs []graph.ValueInfo) (info gr
 
 	return info, nil
 }
+
+func inferTopK(node graph.Node, step *Step, inputs []graph.ValueInfo, kValues []int64, kKnown bool) (outputs []graph.ValueInfo, err error) {
+	if len(inputs) != 2 || len(step.Outputs) != 2 || step.Outputs[0] < 0 || step.Outputs[1] < 0 {
+		return nil, fmt.Errorf("%w: TopK requires two inputs and two named outputs", graph.ErrInvalidModel)
+	}
+
+	step.Axis = -1
+	step.TopKLargest = true
+	step.TopKSorted = true
+	for _, attribute := range node.Attributes {
+		switch attribute.Name {
+		case "axis":
+			step.Axis = attribute.Int
+		case "largest":
+			if attribute.Int != 0 && attribute.Int != 1 {
+				return nil, fmt.Errorf("%w: TopK largest must be 0 or 1", graph.ErrInvalidModel)
+			}
+
+			step.TopKLargest = attribute.Int == 1
+		case "sorted":
+			if attribute.Int != 0 && attribute.Int != 1 {
+				return nil, fmt.Errorf("%w: TopK sorted must be 0 or 1", graph.ErrInvalidModel)
+			}
+
+			step.TopKSorted = attribute.Int == 1
+		}
+	}
+
+	if inputs[1].ShapeKnown {
+		if len(inputs[1].Dimensions) > 1 {
+			return nil, fmt.Errorf("%w: TopK k input must be scalar or 1D, got rank %d", graph.ErrInvalidModel, len(inputs[1].Dimensions))
+		}
+
+		if len(inputs[1].Dimensions) == 1 && inputs[1].Dimensions[0].Kind == graph.FixedDimension && inputs[1].Dimensions[0].Value != 1 {
+			return nil, fmt.Errorf("%w: TopK k input must have 1 element, got %d", graph.ErrInvalidModel, inputs[1].Dimensions[0].Value)
+		}
+	}
+
+	var valInfo, idxInfo graph.ValueInfo
+	valInfo.DataType = inputs[0].DataType
+	idxInfo.DataType = tensor.Int64
+	if !inputs[0].ShapeKnown {
+		return []graph.ValueInfo{valInfo, idxInfo}, nil
+	}
+
+	rank := len(inputs[0].Dimensions)
+	if rank < 1 {
+		return nil, fmt.Errorf("%w: TopK input rank must be at least 1", graph.ErrInvalidModel)
+	}
+
+	var normAxis int
+	if normAxis, err = tensor.NormalizeAxis(step.Axis, rank); err != nil {
+		return nil, fmt.Errorf("%w: TopK axis: %w", graph.ErrInvalidModel, err)
+	}
+
+	valInfo.ShapeKnown = true
+	idxInfo.ShapeKnown = true
+	valInfo.Dimensions = slices.Clone(inputs[0].Dimensions)
+	idxInfo.Dimensions = slices.Clone(inputs[0].Dimensions)
+	if kKnown {
+		if len(kValues) != 1 {
+			return nil, fmt.Errorf("%w: TopK k must have 1 element, got %d", graph.ErrInvalidModel, len(kValues))
+		}
+
+		k := kValues[0]
+		if k < 0 {
+			return nil, fmt.Errorf("%w: TopK k=%d must be nonnegative", graph.ErrInvalidModel, k)
+		}
+
+		if dim := inputs[0].Dimensions[normAxis]; dim.Kind == graph.FixedDimension && k > dim.Value {
+			return nil, fmt.Errorf("%w: TopK k=%d exceeds axis size %d", graph.ErrInvalidModel, k, dim.Value)
+		}
+
+		valInfo.Dimensions[normAxis] = fixed(k)
+		idxInfo.Dimensions[normAxis] = fixed(k)
+	} else {
+		valInfo.Dimensions[normAxis] = graph.Dimension{Kind: graph.UnknownDimension}
+		idxInfo.Dimensions[normAxis] = graph.Dimension{Kind: graph.UnknownDimension}
+	}
+
+	return []graph.ValueInfo{valInfo, idxInfo}, nil
+}
+
+func inferGatherElements(node graph.Node, step *Step, inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
+	if len(inputs) != 2 {
+		return info, fmt.Errorf("%w: GatherElements requires data and indices inputs", graph.ErrInvalidModel)
+	}
+
+	step.Axis = 0
+	for _, attribute := range node.Attributes {
+		if attribute.Name == "axis" {
+			step.Axis = attribute.Int
+		}
+	}
+
+	info.DataType = inputs[0].DataType
+	if inputs[0].ShapeKnown {
+		rank := len(inputs[0].Dimensions)
+		if rank < 1 {
+			return info, fmt.Errorf("%w: GatherElements data rank must be at least 1", graph.ErrInvalidModel)
+		}
+
+		if _, err = tensor.NormalizeAxis(step.Axis, rank); err != nil {
+			return info, fmt.Errorf("%w: GatherElements axis: %w", graph.ErrInvalidModel, err)
+		}
+
+		if inputs[1].ShapeKnown && len(inputs[1].Dimensions) != rank {
+			return info, fmt.Errorf("%w: GatherElements data rank %d differs from indices rank %d", graph.ErrInvalidModel, rank, len(inputs[1].Dimensions))
+		}
+	}
+
+	if inputs[1].ShapeKnown {
+		info.ShapeKnown = true
+		info.Dimensions = slices.Clone(inputs[1].Dimensions)
+	}
+
+	return info, nil
+}
+
+func inferGridSample(node graph.Node, step *Step, inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
+	if len(inputs) != 2 {
+		return info, fmt.Errorf("%w: GridSample requires X and grid inputs", graph.ErrInvalidModel)
+	}
+
+	step.GridSampleAlignCorners = false
+	step.GridSamplePaddingMode = "zeros"
+	if step.SchemaVersion >= 20 {
+		step.GridSampleMode = "linear"
+	} else {
+		step.GridSampleMode = "bilinear"
+	}
+
+	for _, attribute := range node.Attributes {
+		switch attribute.Name {
+		case "align_corners":
+			if attribute.Int != 0 && attribute.Int != 1 {
+				return info, fmt.Errorf("%w: GridSample align_corners must be 0 or 1", graph.ErrInvalidModel)
+			}
+
+			step.GridSampleAlignCorners = attribute.Int == 1
+		case "mode":
+			step.GridSampleMode = string(attribute.String)
+		case "padding_mode":
+			step.GridSamplePaddingMode = string(attribute.String)
+		}
+	}
+
+	switch step.GridSampleMode {
+	case "bilinear", "linear", "nearest", "bicubic":
+	default:
+		return info, fmt.Errorf("%w: GridSample unsupported mode %q", graph.ErrInvalidModel, step.GridSampleMode)
+	}
+
+	switch step.GridSamplePaddingMode {
+	case "zeros", "border", "reflection":
+	default:
+		return info, fmt.Errorf("%w: GridSample unsupported padding_mode %q", graph.ErrInvalidModel, step.GridSamplePaddingMode)
+	}
+
+	info.DataType = inputs[0].DataType
+	if inputs[0].ShapeKnown && len(inputs[0].Dimensions) != 4 {
+		return info, fmt.Errorf("%w: GridSample input must be 4D", graph.ErrInvalidModel)
+	}
+
+	if inputs[1].ShapeKnown {
+		if len(inputs[1].Dimensions) != 4 {
+			return info, fmt.Errorf("%w: GridSample grid must be 4D", graph.ErrInvalidModel)
+		}
+
+		if last := inputs[1].Dimensions[3]; last.Kind == graph.FixedDimension && last.Value != 2 {
+			return info, fmt.Errorf("%w: GridSample grid last dimension must be 2, got %d", graph.ErrInvalidModel, last.Value)
+		}
+	}
+
+	if inputs[0].ShapeKnown && inputs[1].ShapeKnown {
+		info.ShapeKnown = true
+		info.Dimensions = []graph.Dimension{
+			inputs[0].Dimensions[0],
+			inputs[0].Dimensions[1],
+			inputs[1].Dimensions[1],
+			inputs[1].Dimensions[2],
+		}
+	}
+
+	return info, nil
+}
+
+func inferEinsum(node graph.Node, step *Step, inputs []graph.ValueInfo) (info graph.ValueInfo, err error) {
+	if len(inputs) < 1 {
+		return info, fmt.Errorf("%w: Einsum requires at least one input", graph.ErrInvalidModel)
+	}
+
+	equationFound := false
+	for _, attribute := range node.Attributes {
+		if attribute.Name == "equation" {
+			step.EinsumEquation = string(attribute.String)
+			equationFound = true
+		}
+	}
+
+	if !equationFound {
+		return info, fmt.Errorf("%w: Einsum requires equation attribute", graph.ErrInvalidModel)
+	}
+
+	var spec EinsumSpec
+	if spec, err = ParseEinsumEquation(step.EinsumEquation); err != nil {
+		return info, err
+	}
+
+	if len(spec.Inputs) != len(inputs) {
+		return info, fmt.Errorf("%w: Einsum equation expects %d inputs, got %d", graph.ErrInvalidModel, len(spec.Inputs), len(inputs))
+	}
+
+	for _, in := range inputs {
+		if in.DataType != tensor.Invalid {
+			if info.DataType == tensor.Invalid {
+				info.DataType = in.DataType
+			} else if info.DataType != in.DataType {
+				return info, fmt.Errorf("%w: Einsum input dtypes differ (%v vs %v)", graph.ErrInvalidModel, info.DataType, in.DataType)
+			}
+		}
+	}
+
+	// Only resolve concrete output shape when every input shape is fully fixed.
+	shapes := make([][]int64, len(inputs))
+	allFixed := true
+	for i, in := range inputs {
+		if !in.ShapeKnown {
+			allFixed = false
+			break
+		}
+
+		shape := make([]int64, len(in.Dimensions))
+		for j, dim := range in.Dimensions {
+			if dim.Kind != graph.FixedDimension {
+				allFixed = false
+				break
+			}
+
+			shape[j] = dim.Value
+		}
+
+		if !allFixed {
+			break
+		}
+
+		shapes[i] = shape
+	}
+
+	if allFixed {
+		var resolved ResolvedEinsum
+		if resolved, err = ResolveEinsum(step.EinsumEquation, shapes); err != nil {
+			return info, err
+		}
+
+		info.ShapeKnown = true
+		info.Dimensions = make([]graph.Dimension, len(resolved.OutShape))
+		for i, dim := range resolved.OutShape {
+			info.Dimensions[i] = fixed(dim)
+		}
+	}
+
+	return info, nil
+}

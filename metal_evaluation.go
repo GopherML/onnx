@@ -369,8 +369,20 @@ func (m *metalEvaluation) tryStep(e *evaluation, step operators.Step) (handled b
 		return m.tryGemm(e, step)
 	case "Add", "Sub", "Mul", "Div":
 		return m.tryElementwise(e, step)
-	case "Relu", "Sigmoid", "Tanh", "Gelu", "Silu", "Sqrt", "Abs", "Exp", "Erf":
+	case "Relu", "Sigmoid", "Tanh", "Gelu", "Silu", "Sqrt", "Abs", "Exp", "Erf", "Neg":
 		return m.tryActivation(e, step)
+	case "Reciprocal":
+		return m.tryReciprocal(e, step)
+	case "HardSigmoid":
+		return m.tryHardSigmoid(e, step)
+	case "HardSwish":
+		return m.tryHardSwish(e, step)
+	case "Pad":
+		return m.tryPad(e, step)
+	case "Tile":
+		return m.tryTile(e, step)
+	case "Einsum":
+		return m.tryEinsum(e, step)
 	case "Clip":
 		return m.tryClip(e, step)
 	case "LeakyRelu":
@@ -524,6 +536,8 @@ func (m *metalEvaluation) tryActivation(e *evaluation, step operators.Step) (han
 		err = m.scope.Exp(input, dst)
 	case "Erf":
 		err = m.scope.Erf(input, dst)
+	case "Neg":
+		err = m.scope.Scale(input, dst, -1)
 	}
 
 	if err != nil {
@@ -532,6 +546,782 @@ func (m *metalEvaluation) tryActivation(e *evaluation, step operators.Step) (han
 	}
 
 	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, inShape)
+}
+
+func (m *metalEvaluation) tryReciprocal(e *evaluation, step operators.Step) (handled bool, err error) {
+	inIdx := step.Inputs[0]
+	inShape, ok := m.float32InputShape(e, inIdx)
+	if !ok || !validGPUShape(inShape) {
+		return false, nil
+	}
+
+	if err = m.validateAndReserve(e, inShape); err != nil {
+		return true, err
+	}
+
+	target := m.stepActivationDType(step.Index)
+	gpuOutShape := nonEmptyGPUShape(inShape)
+
+	var (
+		input        *gpu.Tensor
+		inputTmpRoot *gpu.Tensor
+		ones         *gpu.Tensor
+		onesRoot     *gpu.Tensor
+		dst          *gpu.Tensor
+		dstRoot      *gpu.Tensor
+	)
+
+	if input, err = m.ensureDeviceInput(e, inIdx); err != nil {
+		return true, err
+	}
+
+	if input, inputTmpRoot, err = m.ensureDType(input, target); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(inputTmpRoot)
+	if ones, onesRoot, err = m.acquireBufferForDType(target, gpuOutShape); err != nil {
+		return true, fmt.Errorf("allocate Metal Reciprocal ones: %w", err)
+	}
+
+	defer m.releaseBuffer(onesRoot)
+	if dst, dstRoot, err = m.acquireBufferForDType(target, gpuOutShape); err != nil {
+		return true, fmt.Errorf("allocate Metal Reciprocal destination: %w", err)
+	}
+
+	if err = m.ensureScope(); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, err
+	}
+
+	if err = m.scope.Fill(ones, 1); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, fmt.Errorf("encode Metal Reciprocal fill: %w", err)
+	}
+
+	if err = m.scope.Div(ones, input, dst); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, fmt.Errorf("encode Metal Reciprocal div: %w", err)
+	}
+
+	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, inShape)
+}
+
+func (m *metalEvaluation) tryHardSigmoid(e *evaluation, step operators.Step) (handled bool, err error) {
+	inIdx := step.Inputs[0]
+	inShape, ok := m.float32InputShape(e, inIdx)
+	if !ok || !validGPUShape(inShape) {
+		return false, nil
+	}
+
+	if err = m.validateAndReserve(e, inShape); err != nil {
+		return true, err
+	}
+
+	alpha := step.Alpha
+	beta := step.Beta
+	target := m.stepActivationDType(step.Index)
+	gpuOutShape := nonEmptyGPUShape(inShape)
+
+	var (
+		input        *gpu.Tensor
+		inputTmpRoot *gpu.Tensor
+		scaled       *gpu.Tensor
+		scaledRoot   *gpu.Tensor
+		betaBuf      *gpu.Tensor
+		betaRoot     *gpu.Tensor
+		sumBuf       *gpu.Tensor
+		sumRoot      *gpu.Tensor
+		dst          *gpu.Tensor
+		dstRoot      *gpu.Tensor
+	)
+
+	if input, err = m.ensureDeviceInput(e, inIdx); err != nil {
+		return true, err
+	}
+
+	if input, inputTmpRoot, err = m.ensureDType(input, target); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(inputTmpRoot)
+	if scaled, scaledRoot, err = m.acquireBufferForDType(target, gpuOutShape); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(scaledRoot)
+	if betaBuf, betaRoot, err = m.acquireBufferForDType(target, gpuOutShape); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(betaRoot)
+	if sumBuf, sumRoot, err = m.acquireBufferForDType(target, gpuOutShape); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(sumRoot)
+	if dst, dstRoot, err = m.acquireBufferForDType(target, gpuOutShape); err != nil {
+		return true, err
+	}
+
+	if err = m.ensureScope(); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, err
+	}
+
+	if err = m.scope.Scale(input, scaled, alpha); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, fmt.Errorf("encode Metal HardSigmoid scale: %w", err)
+	}
+
+	if err = m.scope.Fill(betaBuf, beta); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, fmt.Errorf("encode Metal HardSigmoid beta fill: %w", err)
+	}
+
+	if err = m.scope.Add(scaled, betaBuf, sumBuf); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, fmt.Errorf("encode Metal HardSigmoid add: %w", err)
+	}
+
+	if err = m.scope.Clip(sumBuf, dst, 0, 1); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, fmt.Errorf("encode Metal HardSigmoid clip: %w", err)
+	}
+
+	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, inShape)
+}
+
+func (m *metalEvaluation) tryHardSwish(e *evaluation, step operators.Step) (handled bool, err error) {
+	inIdx := step.Inputs[0]
+	inShape, ok := m.float32InputShape(e, inIdx)
+	if !ok || !validGPUShape(inShape) {
+		return false, nil
+	}
+
+	if err = m.validateAndReserve(e, inShape); err != nil {
+		return true, err
+	}
+
+	target := m.stepActivationDType(step.Index)
+	gpuOutShape := nonEmptyGPUShape(inShape)
+
+	var (
+		input        *gpu.Tensor
+		inputTmpRoot *gpu.Tensor
+		scaled       *gpu.Tensor
+		scaledRoot   *gpu.Tensor
+		halfBuf      *gpu.Tensor
+		halfRoot     *gpu.Tensor
+		sumBuf       *gpu.Tensor
+		sumRoot      *gpu.Tensor
+		clipped      *gpu.Tensor
+		clippedRoot  *gpu.Tensor
+		dst          *gpu.Tensor
+		dstRoot      *gpu.Tensor
+	)
+
+	if input, err = m.ensureDeviceInput(e, inIdx); err != nil {
+		return true, err
+	}
+
+	if input, inputTmpRoot, err = m.ensureDType(input, target); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(inputTmpRoot)
+	if scaled, scaledRoot, err = m.acquireBufferForDType(target, gpuOutShape); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(scaledRoot)
+	if halfBuf, halfRoot, err = m.acquireBufferForDType(target, gpuOutShape); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(halfRoot)
+	if sumBuf, sumRoot, err = m.acquireBufferForDType(target, gpuOutShape); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(sumRoot)
+	if clipped, clippedRoot, err = m.acquireBufferForDType(target, gpuOutShape); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(clippedRoot)
+	if dst, dstRoot, err = m.acquireBufferForDType(target, gpuOutShape); err != nil {
+		return true, err
+	}
+
+	if err = m.ensureScope(); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, err
+	}
+
+	if err = m.scope.Scale(input, scaled, float32(1.0/6.0)); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, fmt.Errorf("encode Metal HardSwish scale: %w", err)
+	}
+
+	if err = m.scope.Fill(halfBuf, 0.5); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, fmt.Errorf("encode Metal HardSwish fill: %w", err)
+	}
+
+	if err = m.scope.Add(scaled, halfBuf, sumBuf); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, fmt.Errorf("encode Metal HardSwish add: %w", err)
+	}
+
+	if err = m.scope.Clip(sumBuf, clipped, 0, 1); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, fmt.Errorf("encode Metal HardSwish clip: %w", err)
+	}
+
+	if err = m.scope.Mul(input, clipped, dst); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, fmt.Errorf("encode Metal HardSwish mul: %w", err)
+	}
+
+	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, inShape)
+}
+
+func (m *metalEvaluation) tryPad(e *evaluation, step operators.Step) (handled bool, err error) {
+	if len(step.Inputs) < 2 || step.Inputs[0] < 0 || step.Inputs[1] < 0 || len(step.Outputs) == 0 || step.Outputs[0] < 0 {
+		return false, nil
+	}
+
+	inIdx := step.Inputs[0]
+	inType, inShape := m.valueMeta(e, inIdx)
+	if (inType != Float32 && inType != Float16) || len(inShape) == 0 || len(inShape) > 6 || !validGPUShape(inShape) {
+		return false, nil
+	}
+
+	padsTensor := e.storage.values[step.Inputs[1]]
+	if padsTensor == nil || padsTensor.DataType() != Int64 || padsTensor.Rank() != 1 {
+		return false, nil
+	}
+
+	var rawPads []int64
+	if rawPads, err = padsTensor.Int64Values(); err != nil {
+		return false, nil
+	}
+
+	var (
+		axes    []int64
+		hasAxes bool
+	)
+
+	if len(step.Inputs) > 3 && step.Inputs[3] >= 0 {
+		axesTensor := e.storage.values[step.Inputs[3]]
+		if axesTensor == nil || axesTensor.DataType() != Int64 || axesTensor.Rank() != 1 {
+			return false, nil
+		}
+
+		if axes, err = axesTensor.Int64Values(); err != nil {
+			return false, nil
+		}
+
+		hasAxes = true
+	}
+
+	var begins, ends []int64
+	if begins, ends, err = operators.ResolvePadAxesAndAmounts(len(inShape), rawPads, axes, hasAxes); err != nil {
+		return false, nil
+	}
+
+	mode := gpu.PadModeConstant
+	padModeName := step.PadMode
+	if padModeName == "" {
+		padModeName = "constant"
+	}
+
+	switch padModeName {
+	case "constant":
+		mode = gpu.PadModeConstant
+	case "reflect":
+		mode = gpu.PadModeReflect
+	case "edge":
+		mode = gpu.PadModeEdge
+	default:
+		return false, nil
+	}
+
+	var constVal float32
+	if mode == gpu.PadModeConstant && len(step.Inputs) > 2 && step.Inputs[2] >= 0 {
+		if cvTensor := e.storage.values[step.Inputs[2]]; cvTensor != nil && cvTensor.DataType() == Float32 && cvTensor.Len() == 1 {
+			vals, cvErr := cvTensor.Float32Values()
+			if cvErr != nil {
+				return false, nil
+			}
+
+			constVal = vals[0]
+		} else if ext := extAt(e.storage.ext, step.Inputs[2]); !ext.isZero() && ext.dataType() == Float16 && len(ext.float16s.values) == 1 {
+			constVal = float16ToFloat32(ext.float16s.values[0])
+		} else {
+			return false, nil
+		}
+	}
+
+	rank := len(inShape)
+	fullPads := make([]int64, rank*2)
+	outShape := make([]int64, rank)
+	for axis := 0; axis < rank; axis++ {
+		outDim, axisErr := operators.ResolvePadAxis(inShape[axis], begins[axis], ends[axis], padModeName)
+		if axisErr != nil {
+			return false, nil
+		}
+
+		fullPads[axis] = begins[axis]
+		fullPads[rank+axis] = ends[axis]
+		outShape[axis] = outDim
+	}
+
+	if !validGPUShape(outShape) {
+		return false, nil
+	}
+
+	if err = m.validateAndReserve(e, outShape); err != nil {
+		return true, err
+	}
+
+	target := m.stepActivationDType(step.Index)
+	if inType == Float16 {
+		target = gpu.Float16
+	}
+
+	var (
+		src        *gpu.Tensor
+		srcTmpRoot *gpu.Tensor
+		dst        *gpu.Tensor
+		dstRoot    *gpu.Tensor
+	)
+
+	if src, err = m.ensureDeviceInput(e, inIdx); err != nil {
+		return true, err
+	}
+
+	if src, srcTmpRoot, err = m.ensureDType(src, target); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(srcTmpRoot)
+	if dst, dstRoot, err = m.acquireBufferForDType(target, outShape); err != nil {
+		return true, fmt.Errorf("allocate Metal Pad destination: %w", err)
+	}
+
+	if err = m.ensureScope(); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, err
+	}
+
+	if err = m.scope.Pad(dst, src, fullPads, mode, constVal); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, fmt.Errorf("encode Metal Pad: %w", err)
+	}
+
+	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
+}
+
+func (m *metalEvaluation) tryTile(e *evaluation, step operators.Step) (handled bool, err error) {
+	if len(step.Inputs) < 2 || step.Inputs[0] < 0 || step.Inputs[1] < 0 || len(step.Outputs) == 0 || step.Outputs[0] < 0 {
+		return false, nil
+	}
+
+	inIdx := step.Inputs[0]
+	inType, inShape := m.valueMeta(e, inIdx)
+	if inType != Float32 || len(inShape) == 0 || !validGPUShape(inShape) {
+		return false, nil
+	}
+
+	repTensor := e.storage.values[step.Inputs[1]]
+	if repTensor == nil || repTensor.DataType() != Int64 || repTensor.Rank() != 1 {
+		return false, nil
+	}
+
+	var repeats []int64
+	if repeats, err = repTensor.Int64Values(); err != nil {
+		return false, nil
+	}
+
+	var outShape []int64
+	if outShape, err = operators.ResolveTileShape(inShape, repeats); err != nil {
+		return false, nil
+	}
+
+	if !validGPUShape(outShape) {
+		return false, nil
+	}
+
+	for _, r := range repeats {
+		if r > 256 {
+			return false, nil
+		}
+	}
+
+	if err = m.validateAndReserve(e, outShape); err != nil {
+		return true, err
+	}
+
+	var src *gpu.Tensor
+	if src, err = m.ensureDeviceInput(e, inIdx); err != nil {
+		return true, err
+	}
+
+	allOne := true
+	for _, r := range repeats {
+		if r != 1 {
+			allOne = false
+			break
+		}
+	}
+
+	if allOne {
+		root := m.roots[inIdx]
+		if root != nil {
+			m.refs[root]++
+		}
+
+		return true, m.publishGPUValue(e, step.Outputs[0], src, root, outShape)
+	}
+
+	if err = m.ensureScope(); err != nil {
+		return true, err
+	}
+
+	cur := src
+	curShape := slices.Clone(inShape)
+	var curRoot *gpu.Tensor
+	target := cur.DType()
+
+	for axis, rep := range repeats {
+		if rep <= 1 {
+			continue
+		}
+
+		nextShape := slices.Clone(curShape)
+		nextShape[axis] *= rep
+		var (
+			next     *gpu.Tensor
+			nextRoot *gpu.Tensor
+		)
+
+		if next, nextRoot, err = m.acquireBufferForDType(target, nextShape); err != nil {
+			if curRoot != nil {
+				m.releaseBuffer(curRoot)
+			}
+
+			return true, fmt.Errorf("allocate Metal Tile axis %d buffer: %w", axis, err)
+		}
+
+		copies := make([]*gpu.Tensor, int(rep))
+		for i := range copies {
+			copies[i] = cur
+		}
+
+		if err = m.scope.Concat(copies, next, axis); err != nil {
+			m.releaseBuffer(nextRoot)
+			if curRoot != nil {
+				m.releaseBuffer(curRoot)
+			}
+
+			return true, fmt.Errorf("encode Metal Tile concat axis %d: %w", axis, err)
+		}
+
+		if curRoot != nil {
+			m.releaseBuffer(curRoot)
+		}
+
+		cur = next
+		curRoot = nextRoot
+		curShape = nextShape
+	}
+
+	return true, m.publishGPUValue(e, step.Outputs[0], cur, curRoot, outShape)
+}
+
+func (m *metalEvaluation) tryEinsum(e *evaluation, step operators.Step) (handled bool, err error) {
+	if len(step.Inputs) != 2 || step.Inputs[0] < 0 || step.Inputs[1] < 0 || len(step.Outputs) == 0 || step.Outputs[0] < 0 {
+		return false, nil
+	}
+
+	aIdx := step.Inputs[0]
+	bIdx := step.Inputs[1]
+	aType, aShape := m.valueMeta(e, aIdx)
+	bType, bShape := m.valueMeta(e, bIdx)
+	if aType != Float32 || bType != Float32 || !validGPUShape(aShape) || !validGPUShape(bShape) {
+		return false, nil
+	}
+
+	var resolved operators.ResolvedEinsum
+	if resolved, err = operators.ResolveEinsum(step.EinsumEquation, [][]int64{aShape, bShape}); err != nil {
+		return false, nil
+	}
+
+	if !validGPUShape(resolved.OutShape) {
+		return false, nil
+	}
+
+	aLabels := resolved.Inputs[0]
+	bLabels := resolved.Inputs[1]
+	outLabels := resolved.Output
+	numLabels := len(resolved.Sizes)
+
+	aPos := make([]int, numLabels)
+	bPos := make([]int, numLabels)
+	oPos := make([]int, numLabels)
+	for i := range aPos {
+		aPos[i] = -1
+		bPos[i] = -1
+		oPos[i] = -1
+	}
+
+	for i, l := range aLabels {
+		if aPos[l] >= 0 {
+			return false, nil
+		}
+
+		aPos[l] = i
+	}
+
+	for i, l := range bLabels {
+		if bPos[l] >= 0 {
+			return false, nil
+		}
+
+		bPos[l] = i
+	}
+
+	for i, l := range outLabels {
+		oPos[l] = i
+	}
+
+	var batchLabels, mLabels, nLabels, kLabels []int
+	for l := 0; l < numLabels; l++ {
+		inA := aPos[l] >= 0
+		inB := bPos[l] >= 0
+		inO := oPos[l] >= 0
+		switch {
+		case inA && inB && inO:
+			batchLabels = append(batchLabels, l)
+		case inA && !inB && inO:
+			mLabels = append(mLabels, l)
+		case !inA && inB && inO:
+			nLabels = append(nLabels, l)
+		case inA && inB && !inO:
+			kLabels = append(kLabels, l)
+		default:
+			return false, nil
+		}
+	}
+
+	if len(kLabels) == 0 || len(mLabels) == 0 || len(nLabels) == 0 {
+		return false, nil
+	}
+
+	aTarget := make([]int, 0, len(aLabels))
+	aTarget = append(aTarget, batchLabels...)
+	aTarget = append(aTarget, mLabels...)
+	aTarget = append(aTarget, kLabels...)
+	aPerm := make([]int, len(aTarget))
+	aPermShape := make([]int64, len(aTarget))
+	for i, l := range aTarget {
+		aPerm[i] = aPos[l]
+		aPermShape[i] = resolved.Sizes[l]
+	}
+
+	bTarget := make([]int, 0, len(bLabels))
+	bTarget = append(bTarget, batchLabels...)
+	bTarget = append(bTarget, kLabels...)
+	bTarget = append(bTarget, nLabels...)
+	bPerm := make([]int, len(bTarget))
+	bPermShape := make([]int64, len(bTarget))
+	for i, l := range bTarget {
+		bPerm[i] = bPos[l]
+		bPermShape[i] = resolved.Sizes[l]
+	}
+
+	cLabels := make([]int, 0, len(outLabels))
+	cLabels = append(cLabels, batchLabels...)
+	cLabels = append(cLabels, mLabels...)
+	cLabels = append(cLabels, nLabels...)
+	cPos := make([]int, numLabels)
+	cShape := make([]int64, len(cLabels))
+	for i, l := range cLabels {
+		cPos[l] = i
+		cShape[i] = resolved.Sizes[l]
+	}
+
+	outPerm := make([]int, len(outLabels))
+	for i, l := range outLabels {
+		outPerm[i] = cPos[l]
+	}
+
+	isIdentityPerm := func(perm []int) bool {
+		for i, p := range perm {
+			if p != i {
+				return false
+			}
+		}
+
+		return true
+	}
+
+	bProd := int64(1)
+	for _, l := range batchLabels {
+		bProd *= resolved.Sizes[l]
+	}
+
+	mProd := int64(1)
+	for _, l := range mLabels {
+		mProd *= resolved.Sizes[l]
+	}
+
+	nProd := int64(1)
+	for _, l := range nLabels {
+		nProd *= resolved.Sizes[l]
+	}
+
+	kProd := int64(1)
+	for _, l := range kLabels {
+		kProd *= resolved.Sizes[l]
+	}
+
+	if err = m.validateAndReserve(e, resolved.OutShape); err != nil {
+		return true, err
+	}
+
+	target := m.stepActivationDType(step.Index)
+	var (
+		aDev     *gpu.Tensor
+		aTmpRoot *gpu.Tensor
+		bDev     *gpu.Tensor
+		bTmpRoot *gpu.Tensor
+	)
+
+	if aDev, err = m.ensureDeviceInput(e, aIdx); err != nil {
+		return true, err
+	}
+
+	if bDev, err = m.ensureDeviceInput(e, bIdx); err != nil {
+		return true, err
+	}
+
+	if aDev, aTmpRoot, err = m.ensureDType(aDev, target); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(aTmpRoot)
+	if bDev, bTmpRoot, err = m.ensureDType(bDev, target); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(bTmpRoot)
+	if err = m.ensureScope(); err != nil {
+		return true, err
+	}
+
+	var (
+		aReady     = aDev
+		aReadyRoot *gpu.Tensor
+		bReady     = bDev
+		bReadyRoot *gpu.Tensor
+	)
+
+	if !isIdentityPerm(aPerm) {
+		if aReady, aReadyRoot, err = m.acquireBufferForDType(target, aPermShape); err != nil {
+			return true, err
+		}
+
+		defer m.releaseBuffer(aReadyRoot)
+		if err = m.scope.Transpose(aDev, aReady, aPerm); err != nil {
+			return true, fmt.Errorf("encode Metal Einsum transpose A: %w", err)
+		}
+	}
+
+	if !isIdentityPerm(bPerm) {
+		if bReady, bReadyRoot, err = m.acquireBufferForDType(target, bPermShape); err != nil {
+			return true, err
+		}
+
+		defer m.releaseBuffer(bReadyRoot)
+		if err = m.scope.Transpose(bDev, bReady, bPerm); err != nil {
+			return true, fmt.Errorf("encode Metal Einsum transpose B: %w", err)
+		}
+	}
+
+	var (
+		cBuf  *gpu.Tensor
+		cRoot *gpu.Tensor
+	)
+
+	if bProd == 1 {
+		a2D, vErr := aReady.View([]int64{mProd, kProd})
+		if vErr != nil {
+			return true, vErr
+		}
+
+		b2D, vErr := bReady.View([]int64{kProd, nProd})
+		if vErr != nil {
+			return true, vErr
+		}
+
+		if cBuf, cRoot, err = m.acquireBufferForDType(target, []int64{mProd, nProd}); err != nil {
+			return true, err
+		}
+
+		if err = m.scope.MatMul(a2D, b2D, cBuf); err != nil {
+			m.releaseBuffer(cRoot)
+			return true, fmt.Errorf("encode Metal Einsum MatMul: %w", err)
+		}
+	} else {
+		a3D, vErr := aReady.View([]int64{bProd, mProd, kProd})
+		if vErr != nil {
+			return true, vErr
+		}
+
+		b3D, vErr := bReady.View([]int64{bProd, kProd, nProd})
+		if vErr != nil {
+			return true, vErr
+		}
+
+		if cBuf, cRoot, err = m.acquireBufferForDType(target, []int64{bProd, mProd, nProd}); err != nil {
+			return true, err
+		}
+
+		if err = m.scope.BatchedMatMul(a3D, b3D, cBuf); err != nil {
+			m.releaseBuffer(cRoot)
+			return true, fmt.Errorf("encode Metal Einsum BatchedMatMul: %w", err)
+		}
+	}
+
+	cView, vErr := cBuf.View(cShape)
+	if vErr != nil {
+		m.releaseBuffer(cRoot)
+		return true, vErr
+	}
+
+	if isIdentityPerm(outPerm) {
+		return true, m.publishGPUValue(e, step.Outputs[0], cView, cRoot, resolved.OutShape)
+	}
+
+	defer m.releaseBuffer(cRoot)
+	var (
+		outBuf  *gpu.Tensor
+		outRoot *gpu.Tensor
+	)
+
+	if outBuf, outRoot, err = m.acquireBufferForDType(target, resolved.OutShape); err != nil {
+		return true, err
+	}
+
+	if err = m.scope.Transpose(cView, outBuf, outPerm); err != nil {
+		m.releaseBuffer(outRoot)
+		return true, fmt.Errorf("encode Metal Einsum transpose out: %w", err)
+	}
+
+	return true, m.publishGPUValue(e, step.Outputs[0], outBuf, outRoot, resolved.OutShape)
 }
 
 func (m *metalEvaluation) tryClip(e *evaluation, step operators.Step) (handled bool, err error) {
