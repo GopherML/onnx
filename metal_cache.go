@@ -12,6 +12,7 @@ func newMetalCache(device *gpu.Device) (out *metalCache) {
 	c.device = device
 	c.free = make(map[metalCacheKey][]*gpu.Tensor)
 	c.all = make(map[*gpu.Tensor]metalCacheKey)
+	c.shapes = make(map[*gpu.Tensor][]int64)
 	c.used = make(map[*gpu.Tensor]bool)
 	return &c
 }
@@ -29,8 +30,21 @@ type metalCache struct {
 	device *gpu.Device
 	free   map[metalCacheKey][]*gpu.Tensor
 	all    map[*gpu.Tensor]metalCacheKey
+	shapes map[*gpu.Tensor][]int64
 	used   map[*gpu.Tensor]bool
 	bytes  uint64
+}
+
+func (c *metalCache) rootShape(buf *gpu.Tensor) []int64 {
+	if c == nil || buf == nil {
+		return nil
+	}
+
+	if s, ok := c.shapes[buf]; ok {
+		return s
+	}
+
+	return buf.Shape()
 }
 
 func (c *metalCache) beginRun() {
@@ -71,7 +85,7 @@ func (c *metalCache) acquireFiltered(dtype gpu.DType, shape []int64, skip map[*g
 				continue
 			}
 
-			if slices.Equal(candidate.Shape(), shape) {
+			if slices.Equal(c.rootShape(candidate), shape) {
 				match = i
 				break
 			}
@@ -103,6 +117,7 @@ func (c *metalCache) acquireFiltered(dtype gpu.DType, shape []int64, skip map[*g
 	}
 
 	c.all[out] = key
+	c.shapes[out] = slices.Clone(shape)
 	c.used[out] = true
 	c.bytes += out.Bytes()
 	return out, nil
@@ -136,6 +151,7 @@ func (c *metalCache) trimUnused() (err error) {
 
 			c.bytes -= buf.Bytes()
 			delete(c.all, buf)
+			delete(c.shapes, buf)
 			err = errors.Join(err, buf.Close())
 		}
 
@@ -169,6 +185,7 @@ func (c *metalCache) close() (err error) {
 		}
 
 		delete(c.all, buf)
+		delete(c.shapes, buf)
 	}
 
 	clear(c.free)

@@ -12,18 +12,36 @@ import (
 
 func newEvaluation(ctx context.Context, plan *executionPlan) (out *evaluation, err error) {
 	var e evaluation
-	if err = ctx.Err(); err != nil {
+	if err = e.reset(ctx, plan); err != nil {
 		return nil, err
+	}
+	return &e, nil
+}
+
+func (e *evaluation) reset(ctx context.Context, plan *executionPlan) (err error) {
+	if err = ctx.Err(); err != nil {
+		return err
 	}
 
 	if e.budget, err = newRunBudget(plan.limits, plan.residentBytes); err != nil {
-		return nil, err
+		return err
 	}
 
 	e.ctx, e.plan = ctx, plan
-	e.storage = newRunStorage(plan.lifetimes, e.budget)
-	e.symbols = make(map[string]int64)
-	return &e, nil
+	e.storage.reset(plan.lifetimes, e.budget)
+	e.shapeCache = nil
+	e.metal = nil
+	if len(e.deferredTransposes) > 0 {
+		clear(e.deferredTransposes)
+	}
+	e.bypassQuantEpilogue = false
+	if e.symbols == nil {
+		e.symbols = make(map[string]int64)
+	} else {
+		clear(e.symbols)
+	}
+	e.arguments = [3]*tensor.Tensor{}
+	return nil
 }
 
 // evaluation owns call-local values and symbols. Static alias/consumer groups

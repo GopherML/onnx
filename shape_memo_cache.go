@@ -68,7 +68,7 @@ func isShapePreservingValueOp(step operators.Step, valDep []bool) bool {
 		"Softmax", "LayerNormalization", "BatchNormalization",
 		"MaxPool", "AveragePool", "GlobalAveragePool",
 		"Transpose", "Flatten", "Concat", "Split",
-		"ReduceMean", "ReduceSum", "ReduceProd",
+		"ReduceMean", "ReduceSum", "ReduceProd", "ArgMax",
 		"Gather", "Where", "Equal", "Greater", "GreaterOrEqual", "Less", "LessOrEqual",
 		"QuantizeLinear", "DequantizeLinear", "DynamicQuantizeLinear",
 		"MatMulInteger", "ConvInteger", "Identity", "Trilu":
@@ -129,6 +129,16 @@ func computeShapeMemoPlan(
 	outputNames map[string]int,
 	fusedGatherDQSkip map[int]fusedGatherDQInfo,
 ) shapeMemoPlan {
+	return computeShapeMemoPlanWithInputs(values, steps, outputNames, fusedGatherDQSkip, nil)
+}
+
+func computeShapeMemoPlanWithInputs(
+	values []operators.Value,
+	steps []operators.Step,
+	outputNames map[string]int,
+	fusedGatherDQSkip map[int]fusedGatherDQInfo,
+	extraInputIndices []int,
+) shapeMemoPlan {
 	var plan shapeMemoPlan
 	if len(steps) == 0 || len(values) == 0 {
 		return plan
@@ -138,6 +148,13 @@ func computeShapeMemoPlan(
 	shapeDataDep := make([]bool, len(values))
 	for i, v := range values {
 		if v.Input {
+			valDep[i] = true
+			plan.inputIndices = append(plan.inputIndices, i)
+		}
+	}
+
+	for _, i := range extraInputIndices {
+		if i >= 0 && i < len(values) && !valDep[i] {
 			valDep[i] = true
 			plan.inputIndices = append(plan.inputIndices, i)
 		}
@@ -335,8 +352,27 @@ type shapeMemoEntry struct {
 // stores immutable boundary tensors for pure shape-derived subgraphs keyed by
 // the runtime input tensor shapes signature.
 type shapeMemoCache struct {
-	entries map[string]*shapeMemoEntry
-	order   []string
+	entries  map[string]*shapeMemoEntry
+	order    []string
+	children map[*metalPlan]*shapeMemoCache
+}
+
+func (c *shapeMemoCache) child(plan *metalPlan) *shapeMemoCache {
+	if c == nil || plan == nil {
+		return nil
+	}
+
+	if c.children == nil {
+		c.children = make(map[*metalPlan]*shapeMemoCache)
+	}
+
+	if ch, ok := c.children[plan]; ok {
+		return ch
+	}
+
+	ch := &shapeMemoCache{}
+	c.children[plan] = ch
+	return ch
 }
 
 func (c *shapeMemoCache) lookup(key string) (entry *shapeMemoEntry, ok bool) {
@@ -379,11 +415,16 @@ func (c *shapeMemoCache) reset() {
 
 	c.entries = nil
 	c.order = nil
+	c.children = nil
 }
 
 // encodeInputShapeKey encodes the runtime shapes of inputIndices into a
 // collision-free binary key.
 func encodeInputShapeKey(storage *runStorage, inputIndices []int) string {
+	return encodeInputShapeKeyWithGPU(storage, nil, inputIndices)
+}
+
+func encodeInputShapeKeyWithGPU(storage *runStorage, gpuShapes [][]int64, inputIndices []int) string {
 	var stack [128]byte
 	buf := stack[:0]
 	var tmp [8]byte
@@ -393,6 +434,8 @@ func encodeInputShapeKey(storage *runStorage, inputIndices []int) string {
 			shape = storage.values[idx].Shape()
 		} else if storage.ext != nil && idx >= 0 && idx < len(storage.ext) && !storage.ext[idx].isZero() {
 			shape = storage.ext[idx].shape()
+		} else if idx >= 0 && idx < len(gpuShapes) && gpuShapes[idx] != nil {
+			shape = gpuShapes[idx]
 		} else {
 			// Sentinel for missing optional input.
 			binary.LittleEndian.PutUint64(tmp[:], ^uint64(0))

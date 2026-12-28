@@ -29,6 +29,8 @@ type Session struct {
 	shapeCache   shapeVectorCache
 	shapeMemo    shapeMemoCache
 	metalCache   *metalCache
+	evalScratch  evaluation
+	metalScratch metalEvaluation
 	gpuStats     SessionGPUStats
 	plan         *executionPlan
 	initialized  bool
@@ -87,16 +89,21 @@ func (s *Session) Run(ctx context.Context, inputs map[string]*Tensor, options Ru
 		return nil, ErrInvalidArgument
 	}
 
-	var run *evaluation
-	if run, err = newEvaluation(ctx, s.plan); err != nil {
+	run := &s.evalScratch
+	if err = run.reset(ctx, s.plan); err != nil {
 		return nil, operationError("run", err, "")
 	}
+	defer func() {
+		run.ctx = nil
+		s.metalScratch.ctx = nil
+	}()
 
 	run.shapeCache = &s.shapeCache
 
 	if s.plan.metal != nil {
 		s.metalCache.beginRun()
-		run.metal = newMetalEvaluation(ctx, s.plan.metal, s.metalCache, len(s.plan.values))
+		s.metalScratch.reset(ctx, s.plan.metal, s.metalCache, len(s.plan.values))
+		run.metal = &s.metalScratch
 		run.metal.shapeMemoCache = &s.shapeMemo
 	}
 
@@ -162,6 +169,8 @@ func (s *Session) Close() (err error) {
 	s.destinations = destinationStorage{}
 	s.shapeCache = shapeVectorCache{}
 	s.shapeMemo.reset()
+	s.evalScratch = evaluation{}
+	s.metalScratch = metalEvaluation{}
 	if s.metalCache != nil {
 		err = errors.Join(err, s.metalCache.close())
 		s.metalCache = nil

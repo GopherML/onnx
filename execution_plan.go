@@ -211,8 +211,21 @@ func (p *executionPlan) prepareIfBranches(ctx context.Context, execution Executi
 		}
 
 		if p.metal != nil {
-			for _, sub := range []*executionPlan{branch.thenPlan, branch.elsePlan} {
+			for _, branchDef := range []struct {
+				sub      *executionPlan
+				captures []operators.CaptureBinding
+			}{
+				{sub: branch.thenPlan, captures: step.ThenCaptures},
+				{sub: branch.elsePlan, captures: step.ElseCaptures},
+			} {
+				sub := branchDef.sub
 				if sub.metal != nil {
+					extraInputs := make([]int, 0, len(branchDef.captures))
+					for _, cap := range branchDef.captures {
+						extraInputs = append(extraInputs, cap.SubgraphIndex)
+					}
+					sub.metal.shapeMemo = computeShapeMemoPlanWithInputs(sub.values, sub.steps, sub.outputNames, sub.metal.fusedGatherDQSkip, extraInputs)
+
 					p.metal.stats.WeightTensors += sub.metal.stats.WeightTensors
 					p.metal.stats.WeightBytes += sub.metal.stats.WeightBytes
 					p.metal.stats.FP32EquivalentWeightBytes += sub.metal.stats.FP32EquivalentWeightBytes
