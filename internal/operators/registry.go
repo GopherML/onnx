@@ -173,6 +173,14 @@ func hasPlanner(record capability.Record) (supported bool) {
 		return record.SchemaVersion == 6 || record.SchemaVersion == 13
 	case "ArgMax":
 		return record.SchemaVersion == 11 || record.SchemaVersion == 12 || record.SchemaVersion == 13
+	case "TopK":
+		return record.SchemaVersion == 11
+	case "GatherElements":
+		return record.SchemaVersion == 11 || record.SchemaVersion == 13
+	case "GridSample":
+		return record.SchemaVersion == 16 || record.SchemaVersion == 20
+	case "Einsum":
+		return record.SchemaVersion == 12
 	case "If":
 		return record.SchemaVersion == 11 || record.SchemaVersion == 13 || record.SchemaVersion == 16 || record.SchemaVersion == 19 || record.SchemaVersion == 21
 	}

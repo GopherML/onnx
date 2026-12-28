@@ -17,7 +17,7 @@ import (
 
 func TestCapabilitiesCanonicalManifest(t *testing.T) {
 	records := Capabilities()
-	if len(records) != 168 {
+	if len(records) != 174 {
 		t.Fatalf("capability count = %d", len(records))
 	}
 
@@ -52,17 +52,19 @@ func TestCapabilitiesCanonicalManifest(t *testing.T) {
 		}
 	}
 
-	if implemented != 168 {
+	if implemented != 174 {
 		t.Fatalf("implemented count = %d", implemented)
 	}
 
 	for op, minOpset := range seenOps {
 		wantMin := int64(11)
 		switch op {
-		case "LessOrEqual", "GreaterOrEqual":
+		case "LessOrEqual", "GreaterOrEqual", "Einsum":
 			wantMin = 12
 		case "HardSwish", "Trilu":
 			wantMin = 14
+		case "GridSample":
+			wantMin = 16
 		case "LayerNormalization":
 			wantMin = 17
 		case "Gelu":

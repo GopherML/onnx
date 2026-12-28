@@ -71,6 +71,12 @@ type Step struct {
 	ResizeCubicCoeffA        float32
 	ResizeExtrapolationValue float32
 	QDQOutputDType           int64
+	TopKLargest              bool
+	TopKSorted               bool
+	GridSampleMode           string
+	GridSamplePaddingMode    string
+	GridSampleAlignCorners   bool
+	EinsumEquation           string
 	ThenBranch               *Plan
 	ElseBranch               *Plan
 	ThenCaptures             []CaptureBinding

@@ -3727,3 +3727,160 @@ func TestShapeMemoBoundedAndConcurrentSessions(t *testing.T) {
 	}
 	swg.Wait()
 }
+
+func TestMetalNewLoweringsPureGoCoverage(t *testing.T) {
+	limits, err := (Limits{}).normalized()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	plan := &executionPlan{
+		limits: limits,
+		values: []operators.Value{
+			{Name: "x2x2", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "pads", Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true}},
+			{Name: "cval", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "reps", Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true}},
+			{Name: "reps_one", Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true}},
+			{Name: "reps_big", Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true}},
+			{Name: "bchw", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "bnc", Info: graph.ValueInfo{DataType: Float32, ShapeKnown: true}},
+			{Name: "i64", Info: graph.ValueInfo{DataType: Int64, ShapeKnown: true}},
+			{Name: "out", Info: graph.ValueInfo{DataType: Float32}},
+		},
+		lifetimes: &valueLifetimes{
+			owners:  make([]int, 10),
+			pinned:  make([]bool, 10),
+			members: make([][]int, 10),
+		},
+	}
+
+	for i := range 10 {
+		plan.lifetimes.owners[i] = i
+		plan.lifetimes.members[i] = []int{i}
+	}
+
+	eval, err := newEvaluation(context.Background(), plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eval.storage.values[0] = mustTensorF32(t, []int64{2, 2}, []float32{1, 2, 3, 4})
+	eval.storage.values[1] = mustTensorI64(t, []int64{4}, []int64{1, 1, 1, 1})
+	eval.storage.values[2] = mustTensorF32(t, []int64{1}, []float32{0.5})
+	eval.storage.values[3] = mustTensorI64(t, []int64{2}, []int64{2, 3})
+	eval.storage.values[4] = mustTensorI64(t, []int64{2}, []int64{1, 1})
+	eval.storage.values[5] = mustTensorI64(t, []int64{2}, []int64{512, 1})
+	eval.storage.values[6] = mustTensorF32(t, []int64{1, 2, 2, 2}, make([]float32, 8))
+	eval.storage.values[7] = mustTensorF32(t, []int64{1, 3, 2}, make([]float32, 6))
+	eval.storage.values[8] = mustTensorI64(t, []int64{2}, []int64{1, 2})
+
+	mp := &metalPlan{
+		options:                ExecutionOptions{Device: DeviceMetal},
+		weights:                make(map[int]*gpu.Tensor),
+		transposedWeights:      make(map[int]*gpu.Tensor),
+		foldedConvs:            make(map[int]foldedConv),
+		foldedBNStep:           make(map[int]int),
+		fusedTransposeStep:     make(map[int]fusedTransposeInfo),
+		fusedMatMulStep:        make(map[int]int),
+		scalarFloat32Constants: make(map[int]float32),
+	}
+
+	m := newMetalEvaluation(context.Background(), mp, newMetalCache(nil), len(plan.values))
+
+	// Fallback cases (handled=false, err=nil).
+	fallbacks := []operators.Step{
+		{Operator: "Neg", Inputs: []int{8}, Outputs: []int{9}},
+		{Operator: "Reciprocal", Inputs: []int{8}, Outputs: []int{9}},
+		{Operator: "HardSigmoid", Alpha: 0.2, Beta: 0.5, Inputs: []int{8}, Outputs: []int{9}},
+		{Operator: "HardSwish", Inputs: []int{8}, Outputs: []int{9}},
+		{Operator: "Pad", PadMode: "constant", Inputs: []int{8, 1}, Outputs: []int{9}},
+		{Operator: "Pad", PadMode: "invalid", Inputs: []int{0, 1}, Outputs: []int{9}},
+		{Operator: "Tile", Inputs: []int{8, 3}, Outputs: []int{9}},
+		{Operator: "Tile", Inputs: []int{0, 5}, Outputs: []int{9}},
+		{Operator: "Einsum", EinsumEquation: "ii->", Inputs: []int{0}, Outputs: []int{9}},
+		{Operator: "Einsum", EinsumEquation: "ii,ij->j", Inputs: []int{0, 0}, Outputs: []int{9}},
+		{Operator: "Einsum", EinsumEquation: "ij,k->j", Inputs: []int{0, 0}, Outputs: []int{9}},
+		{Operator: "Einsum", EinsumEquation: "ij,kk->j", Inputs: []int{0, 0}, Outputs: []int{9}},
+		{Operator: "Einsum", EinsumEquation: "ij,jk->i", Inputs: []int{0, 0}, Outputs: []int{9}},
+		{Operator: "Einsum", EinsumEquation: "invalid", Inputs: []int{0, 0}, Outputs: []int{9}},
+		{Operator: "Pad", Inputs: []int{0}, Outputs: []int{9}},
+		{Operator: "Pad", PadMode: "constant", Inputs: []int{0, 0}, Outputs: []int{9}},
+		{Operator: "Pad", PadMode: "constant", Inputs: []int{0, 1, 0}, Outputs: []int{9}},
+		{Operator: "Pad", PadMode: "constant", Inputs: []int{0, 1, 2, 0}, Outputs: []int{9}},
+		{Operator: "Pad", PadMode: "constant", Inputs: []int{0, 1, 2, 3}, Outputs: []int{9}},
+		{Operator: "Pad", PadMode: "constant", Inputs: []int{0, 3}, Outputs: []int{9}},
+		{Operator: "Tile", Inputs: []int{0}, Outputs: []int{9}},
+		{Operator: "Tile", Inputs: []int{0, 0}, Outputs: []int{9}},
+		{Operator: "Tile", Inputs: []int{0, 1}, Outputs: []int{9}},
+	}
+	for _, step := range fallbacks {
+		handled, fErr := m.tryStep(eval, step)
+		if handled || fErr != nil {
+			t.Fatalf("tryStep(%s) fallback = (%v, %v), want (false, nil)", step.Operator, handled, fErr)
+		}
+	}
+
+	// Reserve ErrLimit paths.
+	eval.budget.limits.MaxTensorBytes = 2
+	validOps := []operators.Step{
+		{Operator: "Neg", Inputs: []int{0}, Outputs: []int{9}},
+		{Operator: "Reciprocal", Inputs: []int{0}, Outputs: []int{9}},
+		{Operator: "HardSigmoid", Alpha: 0.2, Beta: 0.5, Inputs: []int{0}, Outputs: []int{9}},
+		{Operator: "HardSwish", Inputs: []int{0}, Outputs: []int{9}},
+		{Operator: "Pad", PadMode: "constant", Inputs: []int{0, 1, 2}, Outputs: []int{9}},
+		{Operator: "Pad", PadMode: "reflect", Inputs: []int{0, 1}, Outputs: []int{9}},
+		{Operator: "Pad", PadMode: "edge", Inputs: []int{0, 1}, Outputs: []int{9}},
+		{Operator: "Tile", Inputs: []int{0, 3}, Outputs: []int{9}},
+		{Operator: "Tile", Inputs: []int{0, 4}, Outputs: []int{9}},
+		{Operator: "Einsum", EinsumEquation: "bchw, bnc -> bnhw", Inputs: []int{6, 7}, Outputs: []int{9}},
+		{Operator: "Einsum", EinsumEquation: "ij,jk->ik", Inputs: []int{0, 0}, Outputs: []int{9}},
+	}
+	for _, step := range validOps {
+		handled, lErr := m.tryStep(eval, step)
+		if !handled || !errors.Is(lErr, ErrLimit) {
+			t.Fatalf("tryStep(%s) reserve = (%v, %v), want (true, ErrLimit)", step.Operator, handled, lErr)
+		}
+	}
+
+	// Nil-device error paths (pure-Go validation succeeds).
+	eval.budget.limits.MaxTensorBytes = 1 << 20
+	for _, step := range validOps {
+		handled, dErr := m.tryStep(eval, step)
+		if !handled || dErr == nil {
+			t.Fatalf("tryStep(%s) nil device = (%v, %v), want (true, error)", step.Operator, handled, dErr)
+		}
+	}
+
+	// Resident dummy GPU tensor paths exercise ensureDType / acquireBufferForDType / all-one Tile fast path.
+	dummyGPU := &gpu.Tensor{}
+	m.values[0] = dummyGPU
+	m.shapes[0] = []int64{2, 2}
+	m.roots[0] = dummyGPU
+	m.values[6] = dummyGPU
+	m.shapes[6] = []int64{1, 2, 2, 2}
+	m.values[7] = dummyGPU
+	m.shapes[7] = []int64{1, 3, 2}
+	for _, step := range validOps {
+		handled, dErr := m.tryStep(eval, step)
+		if !handled {
+			t.Fatalf("tryStep(%s) resident dummy = (%v, %v), want handled=true", step.Operator, handled, dErr)
+		}
+	}
+
+	// tryPad with Float16 constant value and negative/overflow pad amounts.
+	eval.storage.values[2] = nil
+	eval.storage.setExt(2, extValue{float16s: newOwnedScalarTensor(Float16, []int64{1}, []uint16{float32ToFloat16(0.5)})})
+	if handled, pErr := m.tryStep(eval, operators.Step{Operator: "Pad", PadMode: "constant", Inputs: []int{0, 1, 2}, Outputs: []int{9}}); !handled || pErr == nil {
+		t.Fatalf("tryPad fp16 const = (%v, %v), want (true, error)", handled, pErr)
+	}
+	eval.storage.values[1] = mustTensorI64(t, []int64{4}, []int64{-5, -5, -5, -5})
+	if handled, pErr := m.tryStep(eval, operators.Step{Operator: "Pad", PadMode: "constant", Inputs: []int{0, 1}, Outputs: []int{9}}); handled || pErr != nil {
+		t.Fatalf("tryPad negative overflow = (%v, %v), want (false, nil)", handled, pErr)
+	}
+	// tryTile with repeat > 256 falls back to CPU.
+	eval.storage.values[4] = mustTensorI64(t, []int64{2}, []int64{1, 300})
+	if handled, tErr := m.tryStep(eval, operators.Step{Operator: "Tile", Inputs: []int{0, 4}, Outputs: []int{9}}); handled || tErr != nil {
+		t.Fatalf("tryTile repeat>256 = (%v, %v), want (false, nil)", handled, tErr)
+	}
+}

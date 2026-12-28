@@ -6049,6 +6049,250 @@
         "1-element bool scalar or [1] cond input; required then_branch and else_branch subgraphs with zero graph inputs and matching output arity and dtypes",
         "supports outer-scope value capture, nested If subgraphs, dynamic output shapes across branches, and zero-extent tensors"
       ]
+    },
+    {
+      "domain": "",
+      "operator": "TopK",
+      "schema_version": 11,
+      "min_opset": 11,
+      "max_opset": 21,
+      "status": "implemented",
+      "task": "v0.10-rf-detr",
+      "data_types": [
+        "float32",
+        "float16",
+        "int64",
+        "int32",
+        "int8",
+        "uint8"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "attributes": {
+        "axis": {
+          "type": "INT",
+          "required": false,
+          "default": -1
+        },
+        "largest": {
+          "type": "INT",
+          "required": false,
+          "default": 1
+        },
+        "sorted": {
+          "type": "INT",
+          "required": false,
+          "default": 1
+        }
+      },
+      "restrictions": [
+        "inputs[1] k must be a 1-element 1D (or scalar) int64 tensor with 0 <= k <= dim[axis]",
+        "returns (Values, Indices int64) with deterministic smaller-original-index-first tie-breaking"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "GatherElements",
+      "schema_version": 11,
+      "min_opset": 11,
+      "max_opset": 12,
+      "status": "implemented",
+      "task": "v0.10-rf-detr",
+      "data_types": [
+        "float32",
+        "int64",
+        "bool",
+        "int32",
+        "float16",
+        "int8",
+        "uint8"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "axis": {
+          "type": "INT",
+          "required": false,
+          "default": 0
+        }
+      },
+      "restrictions": [
+        "rank(data) == rank(indices) >= 1; output shape equals indices shape; int64/int32 indices with negative wrapping and bounds checking"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "GatherElements",
+      "schema_version": 13,
+      "min_opset": 13,
+      "max_opset": 21,
+      "status": "implemented",
+      "task": "v0.10-rf-detr",
+      "data_types": [
+        "float32",
+        "int64",
+        "bool",
+        "int32",
+        "float16",
+        "int8",
+        "uint8"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "axis": {
+          "type": "INT",
+          "required": false,
+          "default": 0
+        }
+      },
+      "restrictions": [
+        "rank(data) == rank(indices) >= 1; output shape equals indices shape; int64/int32 indices with negative wrapping and bounds checking"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "GridSample",
+      "schema_version": 16,
+      "min_opset": 16,
+      "max_opset": 19,
+      "status": "implemented",
+      "task": "v0.10-rf-detr",
+      "data_types": [
+        "float32",
+        "float16"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "align_corners": {
+          "type": "INT",
+          "required": false,
+          "default": 0
+        },
+        "mode": {
+          "type": "STRING",
+          "required": false,
+          "default": "bilinear"
+        },
+        "padding_mode": {
+          "type": "STRING",
+          "required": false,
+          "default": "zeros"
+        }
+      },
+      "restrictions": [
+        "4D X [N, C, H_in, W_in] and 4D grid [N, H_out, W_out, 2]; supports bilinear/linear, nearest, bicubic and zeros/border/reflection padding modes"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "GridSample",
+      "schema_version": 20,
+      "min_opset": 20,
+      "max_opset": 21,
+      "status": "implemented",
+      "task": "v0.10-rf-detr",
+      "data_types": [
+        "float32",
+        "float16"
+      ],
+      "inputs": {
+        "min": 2,
+        "max": 2,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "align_corners": {
+          "type": "INT",
+          "required": false,
+          "default": 0
+        },
+        "mode": {
+          "type": "STRING",
+          "required": false,
+          "default": "linear"
+        },
+        "padding_mode": {
+          "type": "STRING",
+          "required": false,
+          "default": "zeros"
+        }
+      },
+      "restrictions": [
+        "4D X [N, C, H_in, W_in] and 4D grid [N, H_out, W_out, 2]; supports linear/bilinear, nearest, bicubic and zeros/border/reflection padding modes"
+      ]
+    },
+    {
+      "domain": "",
+      "operator": "Einsum",
+      "schema_version": 12,
+      "min_opset": 12,
+      "max_opset": 21,
+      "status": "implemented",
+      "task": "v0.10-rf-detr",
+      "data_types": [
+        "float32",
+        "float16",
+        "int64",
+        "int32"
+      ],
+      "inputs": {
+        "min": 1,
+        "max": 2147483647,
+        "optional_slots": []
+      },
+      "outputs": {
+        "min": 1,
+        "max": 1,
+        "optional_slots": []
+      },
+      "attributes": {
+        "equation": {
+          "type": "STRING",
+          "required": true
+        }
+      },
+      "restrictions": [
+        "strips whitespace; supports explicit lhs->rhs and implicit equations, ellipsis, 1-input trace/transpose/reduce, 2-input contractions, and general N-input fallback"
+      ]
     }
   ]
 }
