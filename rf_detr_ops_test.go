@@ -7,7 +7,9 @@ import (
 	"testing"
 
 	"github.com/GopherML/neuralnetwork/tensor"
+	"github.com/GopherML/onnx/internal/onnxpb"
 	"github.com/GopherML/onnx/internal/operators"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestTopKOperatorAndEdgeCases(t *testing.T) {
@@ -406,5 +408,259 @@ func TestEinsumOperatorAndEquations(t *testing.T) {
 	gi, _ := oi.Int64Values()
 	if !slices.Equal(gi, []int64{10}) {
 		t.Fatalf("int64 Einsum got %v", gi)
+	}
+}
+
+func TestRFDTROpsEndToEndModelsAndErrors(t *testing.T) {
+	runModel := func(t *testing.T, model *onnxpb.ModelProto, inputs map[string]*Tensor) map[string]*Tensor {
+		t.Helper()
+		raw, err := proto.Marshal(model)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		m, err := LoadBytes(context.Background(), raw, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		s, err := m.NewSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.Close() }()
+
+		outs, err := s.Run(context.Background(), inputs, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		res := make(map[string]*Tensor, len(outs))
+		for _, o := range outs {
+			res[o.Name] = o.Tensor
+		}
+
+		return res
+	}
+
+	wrapF32 := func(t *testing.T, shape []int64, vals []float32) *Tensor {
+		t.Helper()
+		out, err := NewFloat32(shape, vals)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return out
+	}
+
+	wrapI64 := func(t *testing.T, shape []int64, vals []int64) *Tensor {
+		t.Helper()
+		out, err := NewInt64(shape, vals)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return out
+	}
+
+	// End-to-end TopK + GatherElements + GridSample + Einsum (float32).
+	f32 := int32(onnxpb.TensorProto_FLOAT)
+	i64 := int32(onnxpb.TensorProto_INT64)
+	intAttr := onnxpb.AttributeProto_INT
+	strAttr := onnxpb.AttributeProto_STRING
+	t.Run("end_to_end_topk", func(t *testing.T) {
+		model := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("topk_e2e"),
+				Input:  []*onnxpb.ValueInfoProto{ifValueInfo("x", f32, []int64{2, 4})},
+				Output: []*onnxpb.ValueInfoProto{ifValueInfo("vals", f32, []int64{2, 2}), ifValueInfo("idxs", i64, []int64{2, 2})},
+				Initializer: []*onnxpb.TensorProto{
+					int64Init("k", []int64{1}, []int64{2}),
+				},
+				Node: []*onnxpb.NodeProto{{
+					OpType:    proto.String("TopK"),
+					Input:     []string{"x", "k"},
+					Output:    []string{"vals", "idxs"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: &intAttr, I: proto.Int64(-1)}},
+				}},
+			},
+		}
+		outs := runModel(t, model, map[string]*Tensor{
+			"x": wrapF32(t, []int64{2, 4}, []float32{1, 5, 3, 4, 9, 2, 7, 8}),
+		})
+		gv, _ := outs["vals"].Float32Values()
+		gi, _ := outs["idxs"].Int64Values()
+		if !slices.Equal(gv, []float32{5, 4, 9, 8}) || !slices.Equal(gi, []int64{1, 3, 0, 3}) {
+			t.Fatalf("e2e TopK = (%v, %v)", gv, gi)
+		}
+	})
+
+	t.Run("end_to_end_gather_elements", func(t *testing.T) {
+		model := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("ge_e2e"),
+				Input:  []*onnxpb.ValueInfoProto{ifValueInfo("x", f32, []int64{2, 3}), ifValueInfo("idx", i64, []int64{2, 2})},
+				Output: []*onnxpb.ValueInfoProto{ifValueInfo("y", f32, []int64{2, 2})},
+				Node: []*onnxpb.NodeProto{{
+					OpType:    proto.String("GatherElements"),
+					Input:     []string{"x", "idx"},
+					Output:    []string{"y"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: &intAttr, I: proto.Int64(1)}},
+				}},
+			},
+		}
+		outs := runModel(t, model, map[string]*Tensor{
+			"x":   wrapF32(t, []int64{2, 3}, []float32{1, 2, 3, 4, 5, 6}),
+			"idx": wrapI64(t, []int64{2, 2}, []int64{2, 0, 1, -1}),
+		})
+		got, _ := outs["y"].Float32Values()
+		if !slices.Equal(got, []float32{3, 1, 5, 6}) {
+			t.Fatalf("e2e GatherElements = %v", got)
+		}
+	})
+
+	t.Run("end_to_end_grid_sample", func(t *testing.T) {
+		model := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("gs_e2e"),
+				Input:  []*onnxpb.ValueInfoProto{ifValueInfo("x", f32, []int64{1, 1, 2, 2}), ifValueInfo("grid", f32, []int64{1, 1, 1, 2})},
+				Output: []*onnxpb.ValueInfoProto{ifValueInfo("y", f32, []int64{1, 1, 1, 1})},
+				Node: []*onnxpb.NodeProto{{
+					OpType: proto.String("GridSample"),
+					Input:  []string{"x", "grid"},
+					Output: []string{"y"},
+				}},
+			},
+		}
+		outs := runModel(t, model, map[string]*Tensor{
+			"x":    wrapF32(t, []int64{1, 1, 2, 2}, []float32{1, 2, 3, 4}),
+			"grid": wrapF32(t, []int64{1, 1, 1, 2}, []float32{0, 0}),
+		})
+		got, _ := outs["y"].Float32Values()
+		if math.Abs(float64(got[0]-2.5)) > 1e-6 {
+			t.Fatalf("e2e GridSample = %v, want [2.5]", got)
+		}
+	})
+
+	t.Run("end_to_end_einsum", func(t *testing.T) {
+		model := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name:   proto.String("einsum_e2e"),
+				Input:  []*onnxpb.ValueInfoProto{ifValueInfo("a", f32, []int64{2, 2}), ifValueInfo("b", f32, []int64{2, 2})},
+				Output: []*onnxpb.ValueInfoProto{ifValueInfo("y", f32, []int64{2, 2})},
+				Node: []*onnxpb.NodeProto{{
+					OpType:    proto.String("Einsum"),
+					Input:     []string{"a", "b"},
+					Output:    []string{"y"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("equation"), Type: &strAttr, S: []byte("ij,jk->ik")}},
+				}},
+			},
+		}
+		outs := runModel(t, model, map[string]*Tensor{
+			"a": wrapF32(t, []int64{2, 2}, []float32{1, 2, 3, 4}),
+			"b": wrapF32(t, []int64{2, 2}, []float32{5, 6, 7, 8}),
+		})
+		got, _ := outs["y"].Float32Values()
+		if !slices.Equal(got, []float32{19, 22, 43, 50}) {
+			t.Fatalf("e2e Einsum = %v", got)
+		}
+	})
+
+	// Extra error/branch checks for *_call.go constructors.
+	limits, err := (Limits{}).normalized()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	x := mustTensorF32(t, []int64{2, 3}, []float32{1, 2, 3, 4, 5, 6})
+	k := mustTensorI64(t, []int64{1}, []int64{2})
+	if _, err := newTopKCall(operators.Step{Operator: "TopK"}, []*tensor.Tensor{x}, nil, limits); err == nil {
+		t.Error("expected TopK arity error")
+	}
+	if _, err := newTopKCall(operators.Step{Operator: "TopK"}, []*tensor.Tensor{nil, k}, nil, limits); err == nil {
+		t.Error("expected TopK nil input error")
+	}
+	if _, err := newTopKCall(operators.Step{Operator: "TopK"}, []*tensor.Tensor{x, nil}, nil, limits); err == nil {
+		t.Error("expected TopK nil k error")
+	}
+	if _, err := newTopKCall(operators.Step{Operator: "TopK"}, []*tensor.Tensor{x, mustTensorF32(t, []int64{1}, []float32{1})}, nil, limits); err == nil {
+		t.Error("expected TopK non-int64 k error")
+	}
+	if _, err := newTopKCall(operators.Step{Operator: "TopK"}, []*tensor.Tensor{x, mustTensorI64(t, []int64{2}, []int64{1, 2})}, nil, limits); err == nil {
+		t.Error("expected TopK multi-k error")
+	}
+	if _, err := newTopKCall(operators.Step{Operator: "TopK", Axis: 9}, []*tensor.Tensor{x, k}, nil, limits); err == nil {
+		t.Error("expected TopK axis error")
+	}
+
+	if _, err := newGatherElementsCall(operators.Step{Operator: "GatherElements"}, []*tensor.Tensor{x}, nil, limits); err == nil {
+		t.Error("expected GatherElements arity error")
+	}
+	if _, err := newGatherElementsCall(operators.Step{Operator: "GatherElements"}, []*tensor.Tensor{nil, k}, nil, limits); err == nil {
+		t.Error("expected GatherElements nil data error")
+	}
+	if _, err := newGatherElementsCall(operators.Step{Operator: "GatherElements"}, []*tensor.Tensor{x, nil}, nil, limits); err == nil {
+		t.Error("expected GatherElements nil indices error")
+	}
+	if _, err := newGatherElementsCall(operators.Step{Operator: "GatherElements"}, []*tensor.Tensor{x, x}, nil, limits); err == nil {
+		t.Error("expected GatherElements bad indices dtype error")
+	}
+	if _, err := newGatherElementsCall(operators.Step{Operator: "GatherElements"}, []*tensor.Tensor{x, k}, nil, limits); err == nil {
+		t.Error("expected GatherElements rank mismatch error")
+	}
+
+	g4 := mustTensorF32(t, []int64{1, 1, 1, 2}, []float32{0, 0})
+	x4 := mustTensorF32(t, []int64{1, 1, 2, 2}, []float32{1, 2, 3, 4})
+	if _, err := newGridSampleCall(operators.Step{Operator: "GridSample"}, []*tensor.Tensor{x4}, nil, limits); err == nil {
+		t.Error("expected GridSample arity error")
+	}
+	if _, err := newGridSampleCall(operators.Step{Operator: "GridSample"}, []*tensor.Tensor{nil, g4}, nil, limits); err == nil {
+		t.Error("expected GridSample nil X error")
+	}
+	if _, err := newGridSampleCall(operators.Step{Operator: "GridSample"}, []*tensor.Tensor{x4, nil}, nil, limits); err == nil {
+		t.Error("expected GridSample nil grid error")
+	}
+	if _, err := newGridSampleCall(operators.Step{Operator: "GridSample"}, []*tensor.Tensor{x4, mustTensorI64(t, []int64{1, 1, 1, 2}, []int64{0, 0})}, nil, limits); err == nil {
+		t.Error("expected GridSample dtype mismatch error")
+	}
+
+	// Int32 Einsum + Float16 Einsum + error paths.
+	e32 := []extValue{{int32s: newOwnedScalarTensor(Int32, []int64{2, 2}, []int32{1, 2, 3, 4})}}
+	ce32, err := newEinsumCall(operators.Step{Operator: "Einsum", EinsumEquation: "ij->"}, []*tensor.Tensor{nil}, e32, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, eo, rErr := ce32.run(context.Background()); rErr != nil || eo.int32s.values[0] != 10 {
+		t.Fatalf("int32 Einsum = (%v, %v)", eo, rErr)
+	}
+
+	e16 := []extValue{{float16s: newOwnedScalarTensor(Float16, []int64{2, 2}, []uint16{float32ToFloat16(1), float32ToFloat16(2), float32ToFloat16(3), float32ToFloat16(4)})}}
+	ce16, err := newEinsumCall(operators.Step{Operator: "Einsum", EinsumEquation: "ij->"}, []*tensor.Tensor{nil}, e16, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, eo, rErr := ce16.run(context.Background()); rErr != nil || math.Abs(float64(float16ToFloat32(eo.float16s.values[0])-10)) > 1e-1 {
+		t.Fatalf("float16 Einsum = (%v, %v)", eo, rErr)
+	}
+
+	if _, err := newEinsumCall(operators.Step{Operator: "Einsum", EinsumEquation: "ij->"}, nil, nil, limits); err == nil {
+		t.Error("expected Einsum arity error")
+	}
+	if _, err := newEinsumCall(operators.Step{Operator: "Einsum", EinsumEquation: "ij->"}, []*tensor.Tensor{nil}, nil, limits); err == nil {
+		t.Error("expected Einsum nil input error")
+	}
+	if _, err := newEinsumCall(operators.Step{Operator: "Einsum", EinsumEquation: "ij,jk->ik"}, []*tensor.Tensor{x, mustTensorI64(t, []int64{3, 2}, []int64{1, 2, 3, 4, 5, 6})}, nil, limits); err == nil {
+		t.Error("expected Einsum dtype mismatch error")
+	}
+	if _, err := newEinsumCall(operators.Step{Operator: "Einsum", EinsumEquation: "ij,jk->ik"}, []*tensor.Tensor{x, x}, nil, limits); err == nil {
+		t.Error("expected Einsum resolve mismatch error")
 	}
 }

@@ -3801,6 +3801,16 @@ func TestMetalNewLoweringsPureGoCoverage(t *testing.T) {
 		{Operator: "Einsum", EinsumEquation: "ii->", Inputs: []int{0}, Outputs: []int{9}},
 		{Operator: "Einsum", EinsumEquation: "ii,ij->j", Inputs: []int{0, 0}, Outputs: []int{9}},
 		{Operator: "Einsum", EinsumEquation: "ij,k->j", Inputs: []int{0, 0}, Outputs: []int{9}},
+		{Operator: "Einsum", EinsumEquation: "ij,kk->j", Inputs: []int{0, 0}, Outputs: []int{9}},
+		{Operator: "Einsum", EinsumEquation: "ij,jk->i", Inputs: []int{0, 0}, Outputs: []int{9}},
+		{Operator: "Einsum", EinsumEquation: "invalid", Inputs: []int{0, 0}, Outputs: []int{9}},
+		{Operator: "Pad", Inputs: []int{0}, Outputs: []int{9}},
+		{Operator: "Pad", PadMode: "constant", Inputs: []int{0, 0}, Outputs: []int{9}},
+		{Operator: "Pad", PadMode: "constant", Inputs: []int{0, 1, 0}, Outputs: []int{9}},
+		{Operator: "Pad", PadMode: "constant", Inputs: []int{0, 1, 2, 0}, Outputs: []int{9}},
+		{Operator: "Tile", Inputs: []int{0}, Outputs: []int{9}},
+		{Operator: "Tile", Inputs: []int{0, 0}, Outputs: []int{9}},
+		{Operator: "Tile", Inputs: []int{0, 1}, Outputs: []int{9}},
 	}
 	for _, step := range fallbacks {
 		handled, fErr := m.tryStep(eval, step)
