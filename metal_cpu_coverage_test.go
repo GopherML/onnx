@@ -3797,7 +3797,6 @@ func TestMetalNewLoweringsPureGoCoverage(t *testing.T) {
 		{Operator: "Pad", PadMode: "constant", Inputs: []int{8, 1}, Outputs: []int{9}},
 		{Operator: "Pad", PadMode: "invalid", Inputs: []int{0, 1}, Outputs: []int{9}},
 		{Operator: "Tile", Inputs: []int{8, 3}, Outputs: []int{9}},
-		{Operator: "Tile", Inputs: []int{0, 5}, Outputs: []int{9}},
 		{Operator: "Einsum", EinsumEquation: "ii->", Inputs: []int{0}, Outputs: []int{9}},
 		{Operator: "Einsum", EinsumEquation: "ii,ij->j", Inputs: []int{0, 0}, Outputs: []int{9}},
 		{Operator: "Einsum", EinsumEquation: "ij,k->j", Inputs: []int{0, 0}, Outputs: []int{9}},
@@ -3878,9 +3877,391 @@ func TestMetalNewLoweringsPureGoCoverage(t *testing.T) {
 	if handled, pErr := m.tryStep(eval, operators.Step{Operator: "Pad", PadMode: "constant", Inputs: []int{0, 1}, Outputs: []int{9}}); handled || pErr != nil {
 		t.Fatalf("tryPad negative overflow = (%v, %v), want (false, nil)", handled, pErr)
 	}
-	// tryTile with repeat > 256 falls back to CPU.
+	// tryTile with repeat > 256 is now handled via Scope.Tile (returns error on dummy device).
 	eval.storage.values[4] = mustTensorI64(t, []int64{2}, []int64{1, 300})
-	if handled, tErr := m.tryStep(eval, operators.Step{Operator: "Tile", Inputs: []int{0, 4}, Outputs: []int{9}}); handled || tErr != nil {
-		t.Fatalf("tryTile repeat>256 = (%v, %v), want (false, nil)", handled, tErr)
+	if handled, tErr := m.tryStep(eval, operators.Step{Operator: "Tile", Inputs: []int{0, 4}, Outputs: []int{9}}); !handled || tErr == nil {
+		t.Fatalf("tryTile repeat>256 = (%v, %v), want (true, error)", handled, tErr)
+	}
+}
+
+func TestDeviceGPUAndVulkanOptions(t *testing.T) {
+	cases := []struct {
+		dev   Device
+		valid bool
+		isGPU bool
+		name  string
+	}{
+		{DeviceCPU, true, false, "cpu"},
+		{DeviceMetal, true, true, "metal"},
+		{DeviceGPU, true, true, "gpu"},
+		{DeviceVulkan, true, true, "vulkan"},
+		{Device(99), false, false, "invalid"},
+	}
+	for _, tc := range cases {
+		if tc.dev.Valid() != tc.valid {
+			t.Errorf("%v.Valid() = %v, want %v", tc.dev, tc.dev.Valid(), tc.valid)
+		}
+		if tc.dev.isGPU() != tc.isGPU {
+			t.Errorf("%v.isGPU() = %v, want %v", tc.dev, tc.dev.isGPU(), tc.isGPU)
+		}
+		if tc.dev.String() != tc.name {
+			t.Errorf("%v.String() = %q, want %q", tc.dev, tc.dev.String(), tc.name)
+		}
+	}
+
+	for _, dev := range []Device{DeviceGPU, DeviceVulkan} {
+		opts := ExecutionOptions{
+			Device:              dev,
+			WeightPrecision:     WeightFloat16,
+			ActivationPrecision: ActivationFloat16,
+		}
+		if _, err := opts.normalized(); err != nil {
+			t.Errorf("%s normalized() = %v, want nil", dev, err)
+		}
+	}
+	if _, err := (ExecutionOptions{Device: DeviceCPU, WeightPrecision: WeightFloat16}).normalized(); err == nil {
+		t.Errorf("CPU + WeightFloat16 should fail")
+	}
+	if _, err := (ExecutionOptions{Device: DeviceCPU, ActivationPrecision: ActivationFloat16}).normalized(); err == nil {
+		t.Errorf("CPU + ActivationFloat16 should fail")
+	}
+}
+
+func TestRFDetrGPUOpPlannersAndInt64AsInt32(t *testing.T) {
+	// resolveGridSampleConfig
+	if gm, pm, ok := resolveGridSampleConfig("", ""); !ok || gm != gpu.GridSampleBilinear || pm != gpu.GridSamplePadZeros {
+		t.Fatalf("default grid sample config = (%v, %v, %v)", gm, pm, ok)
+	}
+	if gm, pm, ok := resolveGridSampleConfig("linear", "border"); !ok || gm != gpu.GridSampleBilinear || pm != gpu.GridSamplePadBorder {
+		t.Fatalf("linear/border grid sample config = (%v, %v, %v)", gm, pm, ok)
+	}
+	if gm, pm, ok := resolveGridSampleConfig("nearest", "reflection"); !ok || gm != gpu.GridSampleNearest || pm != gpu.GridSamplePadReflection {
+		t.Fatalf("nearest/reflection grid sample config = (%v, %v, %v)", gm, pm, ok)
+	}
+	if _, _, ok := resolveGridSampleConfig("cubic", "zeros"); ok {
+		t.Fatalf("expected cubic mode rejected")
+	}
+	if _, _, ok := resolveGridSampleConfig("bilinear", "wrap"); ok {
+		t.Fatalf("expected wrap padding rejected")
+	}
+
+	// planGridSample
+	gsStep := operators.Step{Operator: "GridSample", Inputs: []int{0, 1}, Outputs: []int{2}, GridSampleMode: "bilinear", GridSamplePaddingMode: "zeros"}
+	if out, gm, pm, ok := planGridSample(gsStep, Float32, []int64{1, 4, 8, 8}, Float32, []int64{1, 2, 3, 2}); !ok || len(out) != 4 || out[2] != 2 || out[3] != 3 || gm != gpu.GridSampleBilinear || pm != gpu.GridSamplePadZeros {
+		t.Fatalf("planGridSample valid = (%v, %v, %v, %v)", out, gm, pm, ok)
+	}
+	if _, _, _, ok := planGridSample(operators.Step{Inputs: []int{0}}, Float32, []int64{1, 4, 8, 8}, Float32, []int64{1, 2, 3, 2}); ok {
+		t.Fatalf("planGridSample short inputs should fail")
+	}
+	if _, _, _, ok := planGridSample(gsStep, Int32, []int64{1, 4, 8, 8}, Float32, []int64{1, 2, 3, 2}); ok {
+		t.Fatalf("planGridSample non-float32 should fail")
+	}
+	if _, _, _, ok := planGridSample(gsStep, Float32, []int64{1, 4, 8, 8}, Float32, []int64{2, 2, 3, 2}); ok {
+		t.Fatalf("planGridSample batch mismatch should fail")
+	}
+	badGS := gsStep
+	badGS.GridSampleMode = "cubic"
+	if _, _, _, ok := planGridSample(badGS, Float32, []int64{1, 4, 8, 8}, Float32, []int64{1, 2, 3, 2}); ok {
+		t.Fatalf("planGridSample bad mode should fail")
+	}
+
+	// planTopK
+	k2 := mustTensorI64(t, []int64{1}, []int64{2})
+	k0 := mustTensorI64(t, []int64{1}, []int64{0})
+	kBig := mustTensorI64(t, []int64{1}, []int64{10})
+	kTwo := mustTensorI64(t, []int64{2}, []int64{1, 2})
+	topkStep := operators.Step{Operator: "TopK", Inputs: []int{0, 1}, Outputs: []int{2, 3}, Axis: -1, TopKLargest: true, TopKSorted: true}
+	if out, ax, k, largest, sorted, ok := planTopK(topkStep, Float32, []int64{2, 5}, k2); !ok || ax != 1 || k != 2 || !largest || !sorted || out[0] != 2 || out[1] != 2 {
+		t.Fatalf("planTopK valid = (%v, %d, %d, %v, %v, %v)", out, ax, k, largest, sorted, ok)
+	}
+	if _, _, _, _, _, ok := planTopK(operators.Step{Inputs: []int{0, 1}, Outputs: []int{2}}, Float32, []int64{2, 5}, k2); ok {
+		t.Fatalf("planTopK 1 output should fail")
+	}
+	if _, _, _, _, _, ok := planTopK(topkStep, Int64, []int64{2, 5}, k2); ok {
+		t.Fatalf("planTopK non-float32 should fail")
+	}
+	if _, _, _, _, _, ok := planTopK(topkStep, Float32, []int64{2, 5}, nil); ok {
+		t.Fatalf("planTopK nil k should fail")
+	}
+	if _, _, _, _, _, ok := planTopK(topkStep, Float32, []int64{2, 5}, k0); ok {
+		t.Fatalf("planTopK k=0 should fail")
+	}
+	if _, _, _, _, _, ok := planTopK(topkStep, Float32, []int64{2, 5}, kBig); ok {
+		t.Fatalf("planTopK k>dim should fail")
+	}
+	if _, _, _, _, _, ok := planTopK(topkStep, Float32, []int64{2, 5}, kTwo); ok {
+		t.Fatalf("planTopK len(k)!=1 should fail")
+	}
+
+	// planGatherElements
+	geStep := operators.Step{Operator: "GatherElements", Inputs: []int{0, 1}, Outputs: []int{2}, Axis: -1}
+	if out, ax, ok := planGatherElements(geStep, Float32, []int64{2, 4}, Int64, []int64{2, 3}, true); !ok || ax != 1 || out[0] != 2 || out[1] != 3 {
+		t.Fatalf("planGatherElements valid = (%v, %d, %v)", out, ax, ok)
+	}
+	if _, _, ok := planGatherElements(operators.Step{Inputs: []int{0}, Outputs: []int{2}}, Float32, []int64{2, 4}, Int64, []int64{2, 3}, true); ok {
+		t.Fatalf("planGatherElements short inputs should fail")
+	}
+	if _, _, ok := planGatherElements(geStep, Float32, []int64{2, 4}, Int64, []int64{2, 3}, false); ok {
+		t.Fatalf("planGatherElements non-GPU-int32 should fail")
+	}
+	if _, _, ok := planGatherElements(geStep, Int32, []int64{2, 4}, Int64, []int64{2, 3}, true); ok {
+		t.Fatalf("planGatherElements non-float32 data should fail")
+	}
+	if _, _, ok := planGatherElements(geStep, Float32, []int64{1, 1, 1, 1, 1, 1, 1}, Int64, []int64{1, 1, 1, 1, 1, 1, 1}, true); ok {
+		t.Fatalf("planGatherElements rank 7 should fail")
+	}
+	if _, _, ok := planGatherElements(geStep, Float32, []int64{2, 4}, Int64, []int64{2}, true); ok {
+		t.Fatalf("planGatherElements rank mismatch should fail")
+	}
+	if _, _, ok := planGatherElements(geStep, Float32, []int64{2, 4}, Int64, []int64{3, 3}, true); ok {
+		t.Fatalf("planGatherElements non-axis overflow should fail")
+	}
+
+	// planTileGPU
+	repOK := mustTensorI64(t, []int64{2}, []int64{2, 3})
+	repZero := mustTensorI64(t, []int64{2}, []int64{1, 0})
+	repMismatch := mustTensorI64(t, []int64{3}, []int64{1, 1, 1})
+	if out, reps, ok := planTileGPU(Float32, []int64{2, 3}, repOK, false); !ok || out[0] != 4 || out[1] != 9 || reps[1] != 3 {
+		t.Fatalf("planTileGPU float32 = (%v, %v, %v)", out, reps, ok)
+	}
+	if out, _, ok := planTileGPU(Int64, []int64{2, 3}, repOK, true); !ok || out[0] != 4 || out[1] != 9 {
+		t.Fatalf("planTileGPU int64-as-int32 = (%v, %v)", out, ok)
+	}
+	if _, _, ok := planTileGPU(Int64, []int64{2, 3}, repOK, false); ok {
+		t.Fatalf("planTileGPU int64 non-GPU-int32 should fail")
+	}
+	if _, _, ok := planTileGPU(Float32, nil, repOK, false); ok {
+		t.Fatalf("planTileGPU rank 0 should fail")
+	}
+	if _, _, ok := planTileGPU(Float32, []int64{2, 3}, nil, false); ok {
+		t.Fatalf("planTileGPU nil repeats should fail")
+	}
+	if _, _, ok := planTileGPU(Float32, []int64{2, 3}, repZero, false); ok {
+		t.Fatalf("planTileGPU zero repeat should fail")
+	}
+	if _, _, ok := planTileGPU(Float32, []int64{2, 3}, repMismatch, false); ok {
+		t.Fatalf("planTileGPU mismatch repeats should fail")
+	}
+
+	// int32SliceToInt64 & allRepeatsOne
+	gotI64 := int32SliceToInt64([]int32{-1, 0, 42})
+	if len(gotI64) != 3 || gotI64[0] != -1 || gotI64[1] != 0 || gotI64[2] != 42 {
+		t.Fatalf("int32SliceToInt64 = %v", gotI64)
+	}
+	if !allRepeatsOne([]int64{1, 1, 1}) || allRepeatsOne([]int64{1, 2, 1}) {
+		t.Fatalf("allRepeatsOne failed")
+	}
+
+	// publishInt64AsInt32 / publishInt64AsInt32Alias / valueMeta / logicalDTypeOf / retireValue / reset
+	i64Info := graph.ValueInfo{DataType: Int64, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 1}, {Kind: graph.FixedDimension, Value: 2}}}
+	f32Info := graph.ValueInfo{DataType: Float32, ShapeKnown: true, Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 1}, {Kind: graph.FixedDimension, Value: 2}}}
+	values := []operators.Value{
+		{Name: "idx0", Info: i64Info},
+		{Name: "idx1", Info: i64Info},
+		{Name: "bad", Info: f32Info},
+	}
+	plan := &executionPlan{values: values, limits: Limits{MaxRank: 8, MaxDimension: 1024}}
+	eval := &evaluation{ctx: context.Background(), plan: plan, storage: runStorage{values: make([]*tensor.Tensor, len(values))}}
+	m := newMetalEvaluation(context.Background(), &metalPlan{}, &metalCache{}, len(values))
+	dummy := &gpu.Tensor{}
+	if err := m.publishInt64AsInt32(eval, 0, dummy, nil, []int64{1, 2}); err != nil {
+		t.Fatalf("publishInt64AsInt32 err: %v", err)
+	}
+	if err := m.publishInt64AsInt32(eval, 2, dummy, nil, []int64{1, 2}); err == nil {
+		t.Fatalf("publishInt64AsInt32 wrong dtype should fail")
+	}
+	if dt, sh := m.valueMeta(eval, 0); dt != Int64 || len(sh) != 2 {
+		t.Fatalf("valueMeta(idx0) = (%v, %v)", dt, sh)
+	}
+	if dt := m.logicalDTypeOf(0); dt != Int64 {
+		t.Fatalf("logicalDTypeOf(idx0) = %v", dt)
+	}
+	if err := m.publishInt64AsInt32Alias(eval, 1, 0, dummy, []int64{1, 2}); err != nil {
+		t.Fatalf("publishInt64AsInt32Alias err: %v", err)
+	}
+	if err := m.publishInt64AsInt32Alias(eval, 2, 0, dummy, []int64{1, 2}); err == nil {
+		t.Fatalf("publishInt64AsInt32Alias wrong dtype should fail")
+	}
+	if !m.int64AsInt32[1] || m.int64AsFloat32[1] {
+		t.Fatalf("expected int64AsInt32[1]=true, int64AsFloat32[1]=false")
+	}
+	m.retireValue(0)
+	if m.int64AsInt32[0] {
+		t.Fatalf("expected retireValue to clear int64AsInt32[0]")
+	}
+	m.reset(context.Background(), &metalPlan{}, &metalCache{}, len(values))
+	if m.int64AsInt32[1] {
+		t.Fatalf("expected reset to clear int64AsInt32[1]")
+	}
+
+	// Exercise ultra-thin try* dispatch paths (fallback, ErrLimit, and closed-device errors).
+	dValues := make([]operators.Value, 10)
+	for i := range dValues {
+		dValues[i] = operators.Value{Name: "v", Info: graph.ValueInfo{DataType: Float32}}
+	}
+	dValues[1].Info.DataType = Int64
+	dValues[3].Info.DataType = Int64
+	dValues[4].Info.DataType = Int64
+	dValues[5].Info.DataType = Int64
+	dValues[8].Info.DataType = Int64
+	dPlan := &executionPlan{
+		values:    dValues,
+		limits:    Limits{MaxRank: 8, MaxDimension: 1024, MaxTensorBytes: 1 << 20, MaxLiveBytes: 1 << 20},
+		lifetimes: &valueLifetimes{owners: make([]int, 10), pinned: make([]bool, 10), members: make([][]int, 10)},
+	}
+	for i := range dPlan.lifetimes.members {
+		dPlan.lifetimes.owners[i] = i
+		dPlan.lifetimes.members[i] = []int{i}
+	}
+	dEval, err := newEvaluation(context.Background(), dPlan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dEval.storage.values[0] = mustTensorF32(t, []int64{1, 2, 2, 2}, make([]float32, 8))
+	dEval.storage.values[1] = mustTensorI64(t, []int64{1}, []int64{2})
+	dEval.storage.values[2] = mustTensorF32(t, []int64{1, 2, 2, 2}, make([]float32, 8))
+	dEval.storage.values[3] = mustTensorI64(t, []int64{2}, []int64{1, 1})
+	dEval.storage.values[4] = mustTensorI64(t, []int64{2}, []int64{2, 1})
+	dEval.storage.values[6] = mustTensorF32(t, []int64{2, 4}, make([]float32, 8))
+	dEval.storage.values[7] = mustTensorF32(t, []int64{2, 4}, make([]float32, 8))
+	dMP := &metalPlan{options: ExecutionOptions{Device: DeviceMetal}, weights: map[int]*gpu.Tensor{}}
+	dm := newMetalEvaluation(context.Background(), dMP, newMetalCache(nil), len(dValues))
+
+	// Fallbacks (handled=false, err=nil)
+	for _, st := range []operators.Step{
+		{Operator: "GridSample", Inputs: []int{0, 1}, Outputs: []int{9}},
+		{Operator: "TopK", Inputs: []int{1, 1}, Outputs: []int{9, 8}},
+		{Operator: "GatherElements", Inputs: []int{0, 1}, Outputs: []int{9}},
+		{Operator: "Sin", Inputs: []int{1}, Outputs: []int{9}},
+		{Operator: "Cos", Inputs: []int{1}, Outputs: []int{9}},
+		{Operator: "ReduceMax", Inputs: []int{1}, Outputs: []int{9}},
+		{Operator: "ReduceMin", Inputs: []int{1}, Outputs: []int{9}},
+	} {
+		if handled, sErr := dm.tryStep(dEval, st); handled || sErr != nil {
+			t.Fatalf("tryStep(%s) fallback = (%v, %v), want (false, nil)", st.Operator, handled, sErr)
+		}
+	}
+
+	// Resident/valid inputs with closed cache -> handled=true, err!=nil
+	dm.values[0] = dummy
+	dm.shapes[0] = []int64{1, 2, 2, 2}
+	dm.values[2] = dummy
+	dm.shapes[2] = []int64{1, 2, 2, 2}
+	dm.values[6] = dummy
+	dm.shapes[6] = []int64{2, 4}
+	dm.stepPosition = 0
+	dm.values[8] = dummy
+	dm.shapes[8] = []int64{2, 3}
+	dm.int64AsInt32[8] = true
+	for _, st := range []operators.Step{
+		{Operator: "GridSample", GridSampleMode: "bilinear", GridSamplePaddingMode: "zeros", Inputs: []int{0, 2}, Outputs: []int{9}},
+		{Operator: "TopK", Axis: -1, TopKLargest: true, TopKSorted: true, Inputs: []int{6, 1}, Outputs: []int{9, 5}},
+		{Operator: "GatherElements", Axis: -1, Inputs: []int{6, 8}, Outputs: []int{9}},
+		{Operator: "Tile", Inputs: []int{8, 4}, Outputs: []int{9}},
+		{Operator: "Tile", Inputs: []int{8, 3}, Outputs: []int{9}},
+		{Operator: "Sin", Inputs: []int{6}, Outputs: []int{9}},
+		{Operator: "Cos", Inputs: []int{6}, Outputs: []int{9}},
+		{Operator: "ReduceMax", Axes: []int64{-1}, Inputs: []int{6}, Outputs: []int{9}},
+		{Operator: "ReduceMin", Axes: []int64{-1}, Inputs: []int{6}, Outputs: []int{9}},
+	} {
+		if handled, sErr := dm.tryStep(dEval, st); !handled {
+			t.Fatalf("tryStep(%s) valid = (%v, %v), want handled=true", st.Operator, handled, sErr)
+		}
+	}
+
+	// ErrLimit paths for GridSample, TopK, GatherElements
+	dEval.budget.limits.MaxTensorBytes = 2
+	for _, st := range []operators.Step{
+		{Operator: "GridSample", GridSampleMode: "bilinear", GridSamplePaddingMode: "zeros", Inputs: []int{0, 2}, Outputs: []int{9}},
+		{Operator: "TopK", Axis: -1, TopKLargest: true, TopKSorted: true, Inputs: []int{6, 1}, Outputs: []int{9, 5}},
+		{Operator: "GatherElements", Axis: -1, Inputs: []int{6, 8}, Outputs: []int{9}},
+	} {
+		if handled, sErr := dm.tryStep(dEval, st); !handled || sErr == nil {
+			t.Fatalf("tryStep(%s) ErrLimit = (%v, %v), want (true, error)", st.Operator, handled, sErr)
+		}
+	}
+
+	// prepareTypedInput upload error path, allocScopeDst error path, and materializeValue int64AsInt32 shape error.
+	dm.values[0] = nil
+	if _, _, pErr := dm.prepareTypedInput(dEval, 0, gpu.Float32); pErr == nil {
+		t.Fatalf("expected prepareTypedInput error on closed cache")
+	}
+	if _, _, aErr := dm.allocScopeDst(gpu.Float32, []int64{2, 2}, "test"); aErr == nil {
+		t.Fatalf("expected allocScopeDst error on closed cache")
+	}
+	if handled, eErr := dm.execTypedScopeOp(dEval, 0, 9, []int64{2, 4}, []int{6}, false, "test", func([]*gpu.Tensor, *gpu.Tensor) error { return nil }); !handled || eErr == nil {
+		t.Fatalf("expected execTypedScopeOp error on closed cache, got (%v, %v)", handled, eErr)
+	}
+	if _, fErr := dm.finishInt32IndexDownload(dEval, 8, []int64{2}, []int32{1, 2, 3}); fErr == nil {
+		t.Fatalf("expected finishInt32IndexDownload shape mismatch error")
+	}
+	if out, fErr := dm.finishInt32IndexDownload(dEval, 8, []int64{2}, []int32{4, 7}); fErr != nil || out == nil {
+		t.Fatalf("finishInt32IndexDownload valid = (%v, %v), want non-nil tensor", out, fErr)
+	}
+	dEval.storage.values[8] = nil
+	dm.stepPosition = 0
+	dm.values[8] = dummy
+	dm.shapes[8] = []int64{-1}
+	dm.int64AsInt32[8] = true
+	if _, mErr := dm.materialize(dEval, 8); mErr == nil {
+		t.Fatalf("expected materialize int64AsInt32 invalid shape error")
+	}
+	dm.shapes[8] = []int64{2}
+	if _, mErr := dm.materialize(dEval, 8); mErr == nil {
+		t.Fatalf("expected materialize int64AsInt32 closed-tensor download error")
+	}
+	// tryTile with non-resident float32 input error path.
+	dEval.budget.limits.MaxTensorBytes = 1 << 20
+	if handled, tErr := dm.tryStep(dEval, operators.Step{Operator: "Tile", Inputs: []int{6, 4}, Outputs: []int{9}}); !handled || tErr == nil {
+		t.Fatalf("tryTile closed cache = (%v, %v), want (true, error)", handled, tErr)
+	}
+	// tryGridSample with non-resident grid error path.
+	dm.values[0] = dummy
+	dm.values[2] = nil
+	if handled, gErr := dm.tryStep(dEval, operators.Step{Operator: "GridSample", GridSampleMode: "bilinear", GridSamplePaddingMode: "zeros", Inputs: []int{0, 2}, Outputs: []int{9}}); !handled || gErr == nil {
+		t.Fatalf("tryGridSample missing grid = (%v, %v), want (true, error)", handled, gErr)
+	}
+	// tryTopK with non-resident src error path.
+	dm.values[6] = nil
+	if handled, tkErr := dm.tryStep(dEval, operators.Step{Operator: "TopK", Axis: -1, TopKLargest: true, TopKSorted: true, Inputs: []int{6, 1}, Outputs: []int{9, 5}}); !handled || tkErr == nil {
+		t.Fatalf("tryTopK missing src = (%v, %v), want (true, error)", handled, tkErr)
+	}
+	// tryGatherElements with non-resident data error path.
+	dm.shapes[8] = []int64{2, 3}
+	if handled, geErr := dm.tryStep(dEval, operators.Step{Operator: "GatherElements", Axis: -1, Inputs: []int{6, 8}, Outputs: []int{9}}); !handled || geErr == nil {
+		t.Fatalf("tryGatherElements missing data = (%v, %v), want (true, error)", handled, geErr)
+	}
+
+	// tryIf propagating an int64AsInt32 tensor from parent capture -> subgraph output -> parent output.
+	bt, err := newBoolTensor([]int64{1}, []bool{true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dEval.storage.setExt(5, extValue{bools: bt})
+	dValues[5].Info.DataType = Bool
+	dValues[9].Info.DataType = Int64
+	subValues := []operators.Value{{Name: "cap_idx", Info: graph.ValueInfo{DataType: Int64}}}
+	thenPlan := &executionPlan{
+		values:        subValues,
+		outputIndices: []int{0},
+		lifetimes:     &valueLifetimes{owners: []int{0}, pinned: []bool{false}, members: [][]int{{0}}},
+		metal:         &metalPlan{options: ExecutionOptions{Device: DeviceMetal}},
+	}
+	dPlan.ifPlans = []*ifBranchPlan{{thenPlan: thenPlan, elsePlan: thenPlan}}
+	dm.stepPosition = 0
+	dm.values[8] = dummy
+	dm.shapes[8] = []int64{2, 3}
+	dm.int64AsInt32[8] = true
+	if handled, ifErr := dm.tryStep(dEval, operators.Step{
+		Index:        0,
+		Operator:     "If",
+		Inputs:       []int{5},
+		Outputs:      []int{9},
+		ThenCaptures: []operators.CaptureBinding{{ParentIndex: 8, SubgraphIndex: 0}},
+	}); !handled || ifErr != nil {
+		t.Fatalf("tryIf int64AsInt32 = (%v, %v), want (true, nil)", handled, ifErr)
+	}
+	if !dm.int64AsInt32[9] || dm.int64AsFloat32[9] {
+		t.Fatalf("expected tryIf output 9 to preserve int64AsInt32=true, int64AsFloat32=false")
 	}
 }

@@ -24,12 +24,17 @@ func newMetalPlan(
 	}
 
 	var device *gpu.Device
-	if device, err = gpu.OpenDefault(); err != nil {
-		if errors.Is(err, gpu.ErrUnavailable) {
-			return nil, fmt.Errorf("%w: open Metal device: %w", ErrUnavailable, err)
+	if options.Device == DeviceVulkan {
+		device, err = gpu.OpenVulkan()
+	} else {
+		device, err = gpu.OpenDefault()
+	}
+	if err != nil {
+		if errors.Is(err, gpu.ErrUnavailable) || errors.Is(err, gpu.ErrBackendUnavailable) {
+			return nil, fmt.Errorf("%w: open %s device: %w", ErrUnavailable, options.Device, err)
 		}
 
-		return nil, fmt.Errorf("open Metal device: %w", err)
+		return nil, fmt.Errorf("open %s device: %w", options.Device, err)
 	}
 
 	shared := make(map[sharedWeightKey]*gpu.Tensor)

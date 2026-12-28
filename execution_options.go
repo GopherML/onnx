@@ -25,11 +25,11 @@ func (o ExecutionOptions) normalized() (out ExecutionOptions, err error) {
 	}
 
 	if o.Device == DeviceCPU && o.WeightPrecision != WeightFloat32 {
-		return out, fmt.Errorf("%w: weight precision %s requires DeviceMetal", ErrInvalidArgument, o.WeightPrecision)
+		return out, fmt.Errorf("%w: weight precision %s requires a GPU device", ErrInvalidArgument, o.WeightPrecision)
 	}
 
 	if o.Device == DeviceCPU && o.ActivationPrecision != ActivationFloat32 {
-		return out, fmt.Errorf("%w: activation precision %s requires DeviceMetal", ErrInvalidArgument, o.ActivationPrecision)
+		return out, fmt.Errorf("%w: activation precision %s requires a GPU device", ErrInvalidArgument, o.ActivationPrecision)
 	}
 
 	if o.ActivationPrecision == ActivationFloat16 && o.WeightPrecision != WeightFloat16 {

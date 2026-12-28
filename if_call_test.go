@@ -527,6 +527,7 @@ func TestIfMetalExecutionAndParity(t *testing.T) {
 	}
 	defer func() { _ = cpuModel.Close() }()
 
+	requireMetal(t)
 	metalModel, err := LoadBytes(context.Background(), data, Options{
 		Execution: ExecutionOptions{Device: DeviceMetal},
 	})

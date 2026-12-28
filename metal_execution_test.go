@@ -17,6 +17,10 @@ import (
 )
 
 func metalAvailable() (ok bool) {
+	if vulkanBuild {
+		return false
+	}
+
 	device, err := gpu.OpenDefault()
 	if err != nil {
 		return false
@@ -93,6 +97,10 @@ func TestExecutionOptionsValidation(t *testing.T) {
 }
 
 func TestMetalUnavailableReturnsErrUnavailable(t *testing.T) {
+	if vulkanBuild {
+		t.Skip("Vulkan backend is active via OpenDefault in this build")
+	}
+
 	if metalAvailable() {
 		t.Skip("Metal is available in this build; unavailable path tested on non-metal builds")
 	}
