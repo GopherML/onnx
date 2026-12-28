@@ -8,9 +8,29 @@ import (
 
 func newRunStorage(lifetimes *valueLifetimes, budget *runBudget) (out runStorage) {
 	var s runStorage
-	s.lifetimes, s.budget = lifetimes, budget
-	s.values = make([]*tensor.Tensor, len(lifetimes.owners))
+	s.reset(lifetimes, budget)
 	return s
+}
+
+func (s *runStorage) reset(lifetimes *valueLifetimes, budget *runBudget) {
+	s.lifetimes = lifetimes
+	s.budget = budget
+	if len(s.values) == len(lifetimes.owners) {
+		clear(s.values)
+	} else {
+		s.values = make([]*tensor.Tensor, len(lifetimes.owners))
+	}
+	if len(s.ext) > 0 {
+		clear(s.ext)
+	}
+	if len(s.shared) > 0 {
+		clear(s.shared)
+	}
+	s.free = nil
+	s.reuses = 0
+	s.destinations = nil
+	s.slot = 0
+	s.fresh = false
 }
 
 // runStorage keeps one disjoint private destination for reuse within a call.

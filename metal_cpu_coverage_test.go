@@ -3,6 +3,7 @@ package onnx
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"slices"
 	"sync"
@@ -11,7 +12,9 @@ import (
 	"github.com/GopherML/neuralnetwork/gpu"
 	"github.com/GopherML/neuralnetwork/tensor"
 	"github.com/GopherML/onnx/internal/graph"
+	"github.com/GopherML/onnx/internal/onnxpb"
 	"github.com/GopherML/onnx/internal/operators"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestMetalCacheNilAndUnknownGuards(t *testing.T) {
@@ -24,6 +27,20 @@ func TestMetalCacheNilAndUnknownGuards(t *testing.T) {
 
 	if n, b := nilCache.stats(); n != 0 || b != 0 {
 		t.Fatalf("nilCache.stats() = (%d, %d)", n, b)
+	}
+
+	if got := nilCache.rootShape(nil); got != nil {
+		t.Fatalf("nilCache.rootShape(nil) = %v, want nil", got)
+	}
+
+	shapeCache := newMetalCache(nil)
+	if got := shapeCache.rootShape(nil); got != nil {
+		t.Fatalf("shapeCache.rootShape(nil) = %v, want nil", got)
+	}
+	dummy := &gpu.Tensor{}
+	shapeCache.shapes[dummy] = []int64{2, 3}
+	if !slices.Equal(shapeCache.rootShape(dummy), []int64{2, 3}) {
+		t.Fatalf("shapeCache.rootShape(dummy) = %v, want [2 3]", shapeCache.rootShape(dummy))
 	}
 
 	if err := nilCache.close(); err != nil {
@@ -3445,4 +3462,268 @@ func TestMetalAttentionMaskAndConstantOfShapeCPU(t *testing.T) {
 			t.Fatal("expected ensureOpDevice default error")
 		}
 	})
+}
+
+func TestShapeMemoIfSubgraphAndArgMax(t *testing.T) {
+	t.Run("extraInputIndices_marks_captures_valDep_and_keys_them", func(t *testing.T) {
+		values := []operators.Value{
+			{Name: "cap", Info: graph.ValueInfo{DataType: Int64}},          // 0: captured from parent (Input=false)
+			{Name: "target_shape", Info: graph.ValueInfo{DataType: Int64}}, // 1: constant
+			{Name: "reshaped", Info: graph.ValueInfo{DataType: Int64}},     // 2: Reshape(cap, target_shape) -> value-dep!
+			{Name: "cap_shape", Info: graph.ValueInfo{DataType: Int64}},    // 3: Shape(cap) -> pure shape-dep!
+			{Name: "zero_idx", Info: graph.ValueInfo{DataType: Int64}},     // 4: constant
+			{Name: "dim0", Info: graph.ValueInfo{DataType: Int64}},         // 5: Gather(cap_shape, zero_idx) -> pure shape-dep!
+		}
+		steps := []operators.Step{
+			{Index: 0, Operator: "Reshape", Inputs: []int{0, 1}, Outputs: []int{2}},
+			{Index: 1, Operator: "Shape", Inputs: []int{0}, Outputs: []int{3}},
+			{Index: 2, Operator: "Gather", Inputs: []int{3, 4}, Outputs: []int{5}},
+		}
+		plan := computeShapeMemoPlanWithInputs(values, steps, map[string]int{"reshaped": 2, "dim0": 5}, nil, []int{0})
+		if !plan.active {
+			t.Fatal("expected shapeMemo plan to be active")
+		}
+		if len(plan.inputIndices) != 1 || plan.inputIndices[0] != 0 {
+			t.Fatalf("inputIndices = %v, want [0]", plan.inputIndices)
+		}
+		if plan.isStepMemoized(0) {
+			t.Fatal("expected Reshape of captured tensor to NOT be memoized")
+		}
+		if !plan.isStepMemoized(1) || !plan.isStepMemoized(2) {
+			t.Fatalf("expected Shape+Gather of captured tensor to be memoized, stepMemoized=%v", plan.stepMemoized)
+		}
+	})
+
+	t.Run("ArgMax_is_shape_preserving", func(t *testing.T) {
+		values := []operators.Value{
+			{Name: "x", Input: true, Info: graph.ValueInfo{DataType: Float32}},
+			{Name: "idx", Info: graph.ValueInfo{DataType: Int64}},
+			{Name: "idx_shape", Info: graph.ValueInfo{DataType: Int64}},
+		}
+		steps := []operators.Step{
+			{Index: 0, Operator: "ArgMax", Inputs: []int{0}, Outputs: []int{1}},
+			{Index: 1, Operator: "Shape", Inputs: []int{1}, Outputs: []int{2}},
+		}
+		plan := computeShapeMemoPlan(values, steps, map[string]int{"idx_shape": 2}, nil)
+		if !plan.active || !plan.isStepMemoized(1) {
+			t.Fatalf("expected Shape(ArgMax(x)) to be memoized, got active=%v stepMemoized=%v", plan.active, plan.stepMemoized)
+		}
+	})
+
+	t.Run("child_cache_isolation_and_gpu_shape_key", func(t *testing.T) {
+		var root shapeMemoCache
+		if root.child(nil) != nil {
+			t.Fatal("expected nil child for nil plan")
+		}
+		var nilCache *shapeMemoCache
+		if nilCache.child(&metalPlan{}) != nil {
+			t.Fatal("expected nil child for nil receiver")
+		}
+
+		pThen := &metalPlan{}
+		pElse := &metalPlan{}
+		cThen := root.child(pThen)
+		cElse := root.child(pElse)
+		if cThen == cElse || root.child(pThen) != cThen {
+			t.Fatal("expected distinct stable child caches per metalPlan")
+		}
+
+		cThen.store("k", &shapeMemoEntry{values: map[int]shapeMemoValue{}})
+		if _, ok := cElse.lookup("k"); ok {
+			t.Fatal("expected child caches to be isolated")
+		}
+
+		root.reset()
+		if root.child(pThen) == cThen {
+			t.Fatal("expected reset to clear child caches")
+		}
+
+		st := runStorage{values: make([]*tensor.Tensor, 2)}
+		k1 := encodeInputShapeKeyWithGPU(&st, [][]int64{{2, 3}, {4}}, []int{0, 1})
+		k2 := encodeInputShapeKeyWithGPU(&st, [][]int64{{2, 5}, {4}}, []int{0, 1})
+		kMissing := encodeInputShapeKeyWithGPU(&st, nil, []int{0, 1})
+		if k1 == k2 || k1 == kMissing {
+			t.Fatalf("expected distinct keys for distinct GPU shapes")
+		}
+	})
+}
+
+func TestShapeMemoBoundedAndConcurrentSessions(t *testing.T) {
+	// 1. Verify FIFO eviction and <= shapeMemoMaxEntries on root and child caches.
+	var root shapeMemoCache
+	pThen := &metalPlan{}
+	pElse := &metalPlan{}
+	for _, c := range []*shapeMemoCache{&root, root.child(pThen), root.child(pElse)} {
+		for i := range shapeMemoMaxEntries * 3 {
+			key := fmt.Sprintf("shape-%d", i)
+			c.store(key, &shapeMemoEntry{values: map[int]shapeMemoValue{}, bytes: 16})
+			if len(c.entries) > shapeMemoMaxEntries {
+				t.Fatalf("cache entries %d exceeded shapeMemoMaxEntries %d", len(c.entries), shapeMemoMaxEntries)
+			}
+			if len(c.order) > shapeMemoMaxEntries {
+				t.Fatalf("cache order len %d exceeded shapeMemoMaxEntries %d", len(c.order), shapeMemoMaxEntries)
+			}
+		}
+		if _, ok := c.lookup("shape-0"); ok {
+			t.Fatal("expected oldest entry to be evicted")
+		}
+		lastKey := fmt.Sprintf("shape-%d", shapeMemoMaxEntries*3-1)
+		if _, ok := c.lookup(lastKey); !ok {
+			t.Fatalf("expected newest entry %s to remain cached", lastKey)
+		}
+		// Entries larger than shapeMemoMaxBytes must be rejected.
+		c.store("too-big", &shapeMemoEntry{bytes: shapeMemoMaxBytes + 1})
+		if _, ok := c.lookup("too-big"); ok {
+			t.Fatal("expected oversized entry to be rejected")
+		}
+	}
+
+	root.reset()
+	if len(root.entries) != 0 || len(root.order) != 0 || len(root.children) != 0 {
+		t.Fatalf("expected reset to clear root cache, got entries=%d order=%d children=%d",
+			len(root.entries), len(root.order), len(root.children))
+	}
+
+	// 2. Concurrent Session.Run calls on separate sessions from the same Model
+	//    with varying shapes and an If subgraph, verifying zero races and
+	//    bounded per-session shapeMemo caches.
+	ctx := context.Background()
+	thenGraph := &onnxpb.GraphProto{
+		Name: proto.String("then_branch"),
+		Node: []*onnxpb.NodeProto{
+			{OpType: proto.String("Shape"), Input: []string{"x"}, Output: []string{"y"}},
+		},
+		Output: []*onnxpb.ValueInfoProto{ifDynamicValueInfo("y", int32(onnxpb.TensorProto_INT64), []int64{-1})},
+	}
+	elseGraph := &onnxpb.GraphProto{
+		Name: proto.String("else_branch"),
+		Node: []*onnxpb.NodeProto{
+			{OpType: proto.String("Shape"), Input: []string{"x"}, Output: []string{"x_shape"}},
+			{OpType: proto.String("Neg"), Input: []string{"x_shape"}, Output: []string{"y"}},
+		},
+		Output: []*onnxpb.ValueInfoProto{ifDynamicValueInfo("y", int32(onnxpb.TensorProto_INT64), []int64{-1})},
+	}
+	rawModel := marshalIfModel(t, &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(9),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(19)}},
+		Graph: &onnxpb.GraphProto{
+			Name: proto.String("if_concurrent_shape_memo"),
+			Input: []*onnxpb.ValueInfoProto{
+				ifValueInfo("cond", int32(onnxpb.TensorProto_BOOL), nil),
+				{
+					Name: proto.String("x"),
+					Type: &onnxpb.TypeProto{
+						Value: &onnxpb.TypeProto_TensorType{
+							TensorType: &onnxpb.TypeProto_Tensor{
+								ElemType: proto.Int32(int32(onnxpb.TensorProto_FLOAT)),
+								Shape: &onnxpb.TensorShapeProto{
+									Dim: []*onnxpb.TensorShapeProto_Dimension{
+										{Value: &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "rows"}},
+										{Value: &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "cols"}},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			Output: []*onnxpb.ValueInfoProto{ifDynamicValueInfo("y", int32(onnxpb.TensorProto_INT64), []int64{-1})},
+			Node: []*onnxpb.NodeProto{
+				{
+					OpType: proto.String("If"),
+					Input:  []string{"cond"},
+					Output: []string{"y"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("then_branch"), Type: onnxpb.AttributeProto_GRAPH.Enum(), G: thenGraph},
+						{Name: proto.String("else_branch"), Type: onnxpb.AttributeProto_GRAPH.Enum(), G: elseGraph},
+					},
+				},
+			},
+		},
+	})
+
+	model, err := LoadBytes(ctx, rawModel, Options{})
+	if err != nil {
+		t.Fatalf("LoadBytes() = %v", err)
+	}
+	defer func() { _ = model.Close() }()
+
+	const numSessions = 4
+	var wg sync.WaitGroup
+	errs := make(chan error, numSessions*2)
+	for sIdx := range numSessions {
+		sess, sErr := model.NewSession()
+		if sErr != nil {
+			t.Fatalf("NewSession(%d) = %v", sIdx, sErr)
+		}
+		wg.Add(1)
+		go func(sess *Session, id int) {
+			defer wg.Done()
+			defer func() { _ = sess.Close() }()
+			for iter := range 16 {
+				rows := int64(1 + (iter+id)%12)
+				cols := int64(2 + (iter*3+id)%7)
+				condVal := (iter+id)%2 == 0
+				condT, cErr := NewBool(nil, []bool{condVal})
+				if cErr != nil {
+					errs <- cErr
+					return
+				}
+				xT, xErr := NewFloat32([]int64{rows, cols}, make([]float32, rows*cols))
+				if xErr != nil {
+					errs <- xErr
+					return
+				}
+				outs, rErr := sess.Run(ctx, map[string]*Tensor{"cond": condT, "x": xT}, RunOptions{})
+				if rErr != nil {
+					errs <- rErr
+					return
+				}
+				got, gErr := outs[0].Tensor.Int64Values()
+				if gErr != nil {
+					errs <- gErr
+					return
+				}
+				want := []int64{rows, cols}
+				if !condVal {
+					want = []int64{-rows, -cols}
+				}
+				if !slices.Equal(got, want) {
+					errs <- fmt.Errorf("session %d iter %d cond=%v got %v want %v", id, iter, condVal, got, want)
+					return
+				}
+			}
+			if len(sess.shapeMemo.entries) > shapeMemoMaxEntries {
+				errs <- fmt.Errorf("session %d shapeMemo entries %d > %d", id, len(sess.shapeMemo.entries), shapeMemoMaxEntries)
+			}
+		}(sess, sIdx)
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatal(e)
+	}
+
+	// 3. Overlapping Run on a single Session must return ErrBusy without racing.
+	single, err := model.NewSession()
+	if err != nil {
+		t.Fatalf("NewSession(single) = %v", err)
+	}
+	defer func() { _ = single.Close() }()
+
+	condT, _ := NewBool(nil, []bool{true})
+	xT, _ := NewFloat32([]int64{2, 3}, make([]float32, 6))
+	var swg sync.WaitGroup
+	for range 8 {
+		swg.Add(1)
+		go func() {
+			defer swg.Done()
+			for range 10 {
+				if _, rErr := single.Run(ctx, map[string]*Tensor{"cond": condT, "x": xT}, RunOptions{}); rErr != nil && !errors.Is(rErr, ErrBusy) {
+					t.Errorf("unexpected error on overlapping Run: %v", rErr)
+				}
+			}
+		}()
+	}
+	swg.Wait()
 }

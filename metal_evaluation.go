@@ -14,21 +14,59 @@ import (
 
 func newMetalEvaluation(ctx context.Context, plan *metalPlan, cache *metalCache, valueCount int) (out *metalEvaluation) {
 	var m metalEvaluation
+	m.reset(ctx, plan, cache, valueCount)
+	return &m
+}
+
+func (m *metalEvaluation) reset(ctx context.Context, plan *metalPlan, cache *metalCache, valueCount int) {
 	m.ctx = ctx
 	m.plan = plan
 	m.cache = cache
-	m.values = make([]*gpu.Tensor, valueCount)
-	m.roots = make([]*gpu.Tensor, valueCount)
-	m.shapes = make([][]int64, valueCount)
-	m.int32AsFloat32 = make([]bool, valueCount)
-	m.int64AsFloat32 = make([]bool, valueCount)
-	m.boolAsFloat32 = make([]bool, valueCount)
-	m.dynQuantShifted = make([]bool, valueCount)
-	m.refs = make(map[*gpu.Tensor]int)
-	m.scopeLeased = make(map[*gpu.Tensor]bool)
+	m.scope = nil
+	if len(m.values) == valueCount {
+		clear(m.values)
+		clear(m.roots)
+		clear(m.shapes)
+		clear(m.int32AsFloat32)
+		clear(m.int64AsFloat32)
+		clear(m.boolAsFloat32)
+		clear(m.dynQuantShifted)
+	} else {
+		m.values = make([]*gpu.Tensor, valueCount)
+		m.roots = make([]*gpu.Tensor, valueCount)
+		m.shapes = make([][]int64, valueCount)
+		m.int32AsFloat32 = make([]bool, valueCount)
+		m.int64AsFloat32 = make([]bool, valueCount)
+		m.boolAsFloat32 = make([]bool, valueCount)
+		m.dynQuantShifted = make([]bool, valueCount)
+	}
+	if m.refs == nil {
+		m.refs = make(map[*gpu.Tensor]int)
+	} else {
+		clear(m.refs)
+	}
+	if m.scopeLeased == nil {
+		m.scopeLeased = make(map[*gpu.Tensor]bool)
+	} else {
+		clear(m.scopeLeased)
+	}
+	clear(m.views)
+	m.views = m.views[:0]
+	clear(m.foldedConvRan)
+	clear(m.fusedConvActRan)
+	clear(m.fusedLNOut)
+	clear(m.fusedSDPAHeld)
+	clear(m.fusedQDQActive)
+	clear(m.fusedGatherDQOut)
+	clear(m.deferredTransposes)
+	m.shapeMemoCache = nil
+	m.shapeMemoKey = ""
+	m.shapeMemoHit = false
+	m.shapeMemoRecording = false
+	m.shapeMemoPending = nil
 	m.stepPosition = -1
-	m.stats.Active = true
-	return &m
+	m.stats = SessionGPUStats{Active: true}
+	m.testOps = nil
 }
 
 type deferredTranspose struct {
@@ -141,7 +179,7 @@ func (m *metalEvaluation) beginShapeMemo(e *evaluation) {
 		return
 	}
 
-	key := encodeInputShapeKey(&e.storage, m.plan.shapeMemo.inputIndices)
+	key := encodeInputShapeKeyWithGPU(&e.storage, m.shapes, m.plan.shapeMemo.inputIndices)
 	m.shapeMemoKey = key
 	if entry, ok := m.shapeMemoCache.lookup(key); ok && entry != nil {
 		// Check live budget headroom for all cached boundary values before
@@ -3391,29 +3429,27 @@ func (m *metalEvaluation) tryExpand(e *evaluation, step operators.Step) (handled
 			m.releaseBuffer(dstRoot)
 			return true, fmt.Errorf("encode Metal Expand copy: %w", err)
 		}
+	} else {
+		var (
+			onesBuf  *gpu.Tensor
+			onesRoot *gpu.Tensor
+		)
 
-		return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
-	}
+		if onesBuf, onesRoot, err = m.acquireBufferForDType(target, outShape); err != nil {
+			m.releaseBuffer(dstRoot)
+			return true, fmt.Errorf("allocate Metal Expand ones buffer: %w", err)
+		}
 
-	var (
-		onesBuf  *gpu.Tensor
-		onesRoot *gpu.Tensor
-	)
+		defer m.releaseBuffer(onesRoot)
+		if err = m.scope.Fill(onesBuf, 1.0); err != nil {
+			m.releaseBuffer(dstRoot)
+			return true, fmt.Errorf("encode Metal Expand fill: %w", err)
+		}
 
-	if onesBuf, onesRoot, err = m.acquireBufferForDType(target, outShape); err != nil {
-		m.releaseBuffer(dstRoot)
-		return true, fmt.Errorf("allocate Metal Expand ones buffer: %w", err)
-	}
-
-	defer m.releaseBuffer(onesRoot)
-	if err = m.scope.Fill(onesBuf, 1.0); err != nil {
-		m.releaseBuffer(dstRoot)
-		return true, fmt.Errorf("encode Metal Expand fill: %w", err)
-	}
-
-	if err = m.scope.MulBroadcast(onesBuf, data, dst); err != nil {
-		m.releaseBuffer(dstRoot)
-		return true, fmt.Errorf("encode Metal Expand mul broadcast: %w", err)
+		if err = m.scope.MulBroadcast(onesBuf, data, dst); err != nil {
+			m.releaseBuffer(dstRoot)
+			return true, fmt.Errorf("encode Metal Expand mul broadcast: %w", err)
+		}
 	}
 
 	if isInt64 {
@@ -4888,7 +4924,7 @@ func (m *metalEvaluation) acquireBufferForDType(dtype gpu.DType, shape []int64) 
 	}
 
 	m.refs[root]++
-	if slices.Equal(root.Shape(), shape) {
+	if slices.Equal(m.cache.rootShape(root), shape) {
 		return root, root, nil
 	}
 
@@ -4906,7 +4942,7 @@ func (m *metalEvaluation) acquireUploadBufferForDType(dtype gpu.DType, shape []i
 	}
 
 	m.refs[root]++
-	if slices.Equal(root.Shape(), shape) {
+	if slices.Equal(m.cache.rootShape(root), shape) {
 		return root, root, nil
 	}
 
@@ -5608,7 +5644,8 @@ func (m *metalEvaluation) close() (err error) {
 		}
 	}
 
-	m.views = nil
+	clear(m.views)
+	m.views = m.views[:0]
 	for idx, res := range m.fusedLNOut {
 		m.releaseBuffer(res.root)
 		delete(m.fusedLNOut, idx)
@@ -5667,6 +5704,7 @@ func (m *metalEvaluation) tryIf(e *evaluation, step operators.Step) (handled boo
 	subMetal.ctx = m.ctx
 	subMetal.plan = branchPlan.metal
 	subMetal.cache = m.cache
+	subMetal.shapeMemoCache = m.shapeMemoCache.child(branchPlan.metal)
 	subMetal.scope = m.scope
 	m.scope = nil
 	subMetal.values = make([]*gpu.Tensor, len(branchPlan.values))
@@ -5753,6 +5791,8 @@ func (m *metalEvaluation) tryIf(e *evaluation, step operators.Step) (handled boo
 		}
 	}
 
+	subMetal.beginShapeMemo(&subEval)
+
 	for subPos, subStep := range branchPlan.steps {
 		if err = e.ctx.Err(); err != nil {
 			return true, subEval.nodeError(subStep, err)
@@ -5762,12 +5802,20 @@ func (m *metalEvaluation) tryIf(e *evaluation, step operators.Step) (handled boo
 			return true, subEval.nodeError(subStep, err)
 		}
 
+		if subMetal.shapeMemoRecording {
+			subMetal.captureShapeMemoBoundaries(&subEval, subStep)
+		}
+
 		if err = e.ctx.Err(); err != nil {
 			return true, subEval.nodeError(subStep, err)
 		}
 
 		subEval.storage.after(subPos)
 		subMetal.after(subPos, branchPlan.lifetimes)
+	}
+
+	if subMetal.shapeMemoRecording {
+		subMetal.commitShapeMemo()
 	}
 
 	subEval.storage.trim()

@@ -806,3 +806,256 @@ func marshalIfModel(t *testing.T, model *onnxpb.ModelProto) (data []byte) {
 
 	return data
 }
+
+func TestExpandInt64SameShapeStandaloneAndIf(t *testing.T) {
+	int64Tensor := func(shape, data []int64) *onnxpb.TensorProto {
+		return &onnxpb.TensorProto{
+			DataType:  proto.Int32(int32(onnxpb.TensorProto_INT64)),
+			Dims:      shape,
+			Int64Data: data,
+		}
+	}
+
+	makeInit := func(name string, shape, data []int64) *onnxpb.TensorProto {
+		tp := int64Tensor(shape, data)
+		tp.Name = proto.String(name)
+		return tp
+	}
+
+	t.Run("standalone", func(t *testing.T) {
+		modelProto := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(9),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(14)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("expand_int64_same_shape"),
+				Input: []*onnxpb.ValueInfoProto{
+					ifValueInfo("x", int32(onnxpb.TensorProto_INT64), []int64{2, 3}),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					ifValueInfo("y", int32(onnxpb.TensorProto_FLOAT), []int64{2, 3}),
+				},
+				Initializer: []*onnxpb.TensorProto{
+					makeInit("shape", []int64{2}, []int64{2, 3}),
+				},
+				Node: []*onnxpb.NodeProto{
+					{OpType: proto.String("Expand"), Input: []string{"x", "shape"}, Output: []string{"e"}},
+					{
+						OpType: proto.String("Cast"),
+						Input:  []string{"e"},
+						Output: []string{"y"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(int64(onnxpb.TensorProto_FLOAT))},
+						},
+					},
+				},
+			},
+		}
+
+		data := marshalIfModel(t, modelProto)
+		cpuModel, err := LoadBytes(context.Background(), data, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = cpuModel.Close() }()
+
+		metalModel, err := LoadBytes(context.Background(), data, Options{Execution: ExecutionOptions{Device: DeviceMetal}})
+		if errors.Is(err, ErrUnavailable) {
+			t.Skipf("Metal unavailable: %v", err)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = metalModel.Close() }()
+
+		cpuSess, err := cpuModel.NewSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = cpuSess.Close() }()
+
+		metalSess, err := metalModel.NewSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = metalSess.Close() }()
+
+		x, err := NewInt64([]int64{2, 3}, []int64{1, -2, 3, 4, 5, -6})
+		if err != nil {
+			t.Fatal(err)
+		}
+		feed := map[string]*Tensor{"x": x}
+		cpuOuts, err := cpuSess.Run(context.Background(), feed, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		metalOuts, err := metalSess.Run(context.Background(), feed, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, _ := cpuOuts[0].Tensor.Float32Values()
+		got, _ := metalOuts[0].Tensor.Float32Values()
+		for i := range want {
+			if want[i] != got[i] {
+				t.Fatalf("idx=%d want=%v got=%v", i, want[i], got[i])
+			}
+		}
+		stats, err := metalSess.GPUStats()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
+			t.Fatalf("unexpected GPUStats: %+v", stats)
+		}
+	})
+
+	dynFirstDimInfo := func(name string, elemType int32, cols int64) *onnxpb.ValueInfoProto {
+		return &onnxpb.ValueInfoProto{
+			Name: proto.String(name),
+			Type: &onnxpb.TypeProto{
+				Value: &onnxpb.TypeProto_TensorType{
+					TensorType: &onnxpb.TypeProto_Tensor{
+						ElemType: proto.Int32(elemType),
+						Shape: &onnxpb.TensorShapeProto{Dim: []*onnxpb.TensorShapeProto_Dimension{
+							{Value: &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "rows"}},
+							{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: cols}},
+						}},
+					},
+				},
+			},
+		}
+	}
+
+	t.Run("inside_if_with_shape_memo", func(t *testing.T) {
+		thenBranch := &onnxpb.GraphProto{
+			Name: proto.String("then_expand_i64"),
+			Initializer: []*onnxpb.TensorProto{
+				makeInit("zero_idx", nil, []int64{0}),
+			},
+			Output: []*onnxpb.ValueInfoProto{
+				dynFirstDimInfo("out_f", int32(onnxpb.TensorProto_FLOAT), 3),
+				ifValueInfo("out_d0", int32(onnxpb.TensorProto_INT64), nil),
+			},
+			Node: []*onnxpb.NodeProto{
+				{OpType: proto.String("Shape"), Input: []string{"x"}, Output: []string{"x_shape"}},
+				{OpType: proto.String("Gather"), Input: []string{"x_shape", "zero_idx"}, Output: []string{"out_d0"}},
+				{OpType: proto.String("Expand"), Input: []string{"x", "x_shape"}, Output: []string{"e"}},
+				{
+					OpType: proto.String("Cast"),
+					Input:  []string{"e"},
+					Output: []string{"out_f"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(int64(onnxpb.TensorProto_FLOAT))},
+					},
+				},
+			},
+		}
+		elseBranch := &onnxpb.GraphProto{
+			Name: proto.String("else_expand_i64"),
+			Initializer: []*onnxpb.TensorProto{
+				makeInit("zero_idx_e", nil, []int64{0}),
+			},
+			Output: []*onnxpb.ValueInfoProto{
+				dynFirstDimInfo("out_f_e", int32(onnxpb.TensorProto_FLOAT), 3),
+				ifValueInfo("out_d0_e", int32(onnxpb.TensorProto_INT64), nil),
+			},
+			Node: []*onnxpb.NodeProto{
+				{OpType: proto.String("Shape"), Input: []string{"x"}, Output: []string{"x_shape_e"}},
+				{OpType: proto.String("Gather"), Input: []string{"x_shape_e", "zero_idx_e"}, Output: []string{"out_d0_e"}},
+				{
+					OpType: proto.String("Cast"),
+					Input:  []string{"x"},
+					Output: []string{"out_f_e"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(int64(onnxpb.TensorProto_FLOAT))},
+					},
+				},
+			},
+		}
+
+		modelProto := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(9),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(14)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("if_expand_int64_memo"),
+				Input: []*onnxpb.ValueInfoProto{
+					ifValueInfo("cond", int32(onnxpb.TensorProto_BOOL), []int64{1}),
+					dynFirstDimInfo("x", int32(onnxpb.TensorProto_INT64), 3),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					dynFirstDimInfo("y", int32(onnxpb.TensorProto_FLOAT), 3),
+					ifValueInfo("d0", int32(onnxpb.TensorProto_INT64), nil),
+				},
+				Node: []*onnxpb.NodeProto{
+					{
+						OpType: proto.String("If"),
+						Input:  []string{"cond"},
+						Output: []string{"y", "d0"},
+						Attribute: []*onnxpb.AttributeProto{
+							{Name: proto.String("then_branch"), Type: onnxpb.AttributeProto_GRAPH.Enum(), G: thenBranch},
+							{Name: proto.String("else_branch"), Type: onnxpb.AttributeProto_GRAPH.Enum(), G: elseBranch},
+						},
+					},
+				},
+			},
+		}
+
+		data := marshalIfModel(t, modelProto)
+		metalModel, err := LoadBytes(context.Background(), data, Options{Execution: ExecutionOptions{Device: DeviceMetal}})
+		if errors.Is(err, ErrUnavailable) {
+			t.Skipf("Metal unavailable: %v", err)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = metalModel.Close() }()
+
+		sess, err := metalModel.NewSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = sess.Close() }()
+
+		for _, tc := range []struct {
+			cond bool
+			rows int64
+			vals []int64
+		}{
+			{true, 2, []int64{1, 2, 3, 4, 5, 6}},
+			{true, 2, []int64{10, 20, 30, 40, 50, 60}},    // memo hit same shape
+			{true, 3, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9}}, // memo miss new shape (must return d0=3!)
+			{false, 2, []int64{7, 8, 9, 10, 11, 12}},
+		} {
+			x, err := NewInt64([]int64{tc.rows, 3}, tc.vals)
+			if err != nil {
+				t.Fatal(err)
+			}
+			outs, err := sess.Run(context.Background(), map[string]*Tensor{
+				"cond": boolTensorFixture(t, []int64{1}, []bool{tc.cond}),
+				"x":    x,
+			}, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotF, _ := outs[0].Tensor.Float32Values()
+			for i, v := range tc.vals {
+				if gotF[i] != float32(v) {
+					t.Fatalf("cond=%v rows=%d idx=%d got=%v want=%v", tc.cond, tc.rows, i, gotF[i], float32(v))
+				}
+			}
+			gotD0, _ := outs[1].Tensor.Int64Values()
+			if len(gotD0) != 1 || gotD0[0] != tc.rows {
+				t.Fatalf("cond=%v rows=%d got d0=%v, want [%d]", tc.cond, tc.rows, gotD0, tc.rows)
+			}
+			stats, err := sess.GPUStats()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.cond && stats.ScopeSubmits != 1 {
+				t.Fatalf("cond=%v rows=%d expected ScopeSubmits=1, got %+v", tc.cond, tc.rows, stats)
+			}
+			if !tc.cond && stats.ScopeSubmits > 1 {
+				t.Fatalf("cond=%v rows=%d expected ScopeSubmits<=1, got %+v", tc.cond, tc.rows, stats)
+			}
+		}
+	})
+}
