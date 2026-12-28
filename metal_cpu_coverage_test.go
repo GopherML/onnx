@@ -437,7 +437,12 @@ func TestMetalEvaluationPureGoHelpersAndFallbacks(t *testing.T) {
 		{Operator: "LeakyRelu", Alpha: float32(math.NaN()), Inputs: []int{1}, Outputs: []int{4}},
 		{Operator: "LeakyRelu", Inputs: []int{0}, Outputs: []int{4}},
 		{Operator: "Cast", CastTo: Int64, Inputs: []int{1}, Outputs: []int{4}},
-		{Operator: "Cast", CastTo: Float32, Inputs: []int{0}, Outputs: []int{4}},
+		{Operator: "Cast", CastTo: Float32, Inputs: []int{3}, Outputs: []int{4}},
+		{Operator: "Cast", CastTo: Bool, Inputs: []int{0}, Outputs: []int{4}},
+		{Operator: "Where", Inputs: []int{0, 1}, Outputs: []int{4}},
+		{Operator: "Where", Inputs: []int{0, 1, 1}, Outputs: []int{4}},
+		{Operator: "ConstantOfShape", FillType: Int64, Inputs: []int{0}, Outputs: []int{4}},
+		{Operator: "ConstantOfShape", FillType: Float32, Inputs: []int{1}, Outputs: []int{4}},
 		{Operator: "Softmax", Inputs: []int{0}, Outputs: []int{4}},
 		{Operator: "Softmax", SchemaVersion: 13, Axis: 9, Inputs: []int{1}, Outputs: []int{4}},
 		{Operator: "Softmax", SchemaVersion: 11, Axis: 0, Inputs: []int{1}, Outputs: []int{4}},
@@ -2726,5 +2731,665 @@ func TestShapeMemoPlanAndCache(t *testing.T) {
 			}(g)
 		}
 		wg.Wait()
+	})
+}
+
+func TestMetalAttentionMaskAndConstantOfShapeCPU(t *testing.T) {
+	t.Run("int64ValuesAsFloat32", func(t *testing.T) {
+		got, ok := int64ValuesAsFloat32(nil)
+		if !ok || len(got) != 0 {
+			t.Fatalf("empty: got (%v, %v)", got, ok)
+		}
+
+		got, ok = int64ValuesAsFloat32([]int64{-maxExactFloat32Int, -1, 0, 1, maxExactFloat32Int})
+		if !ok || len(got) != 5 || got[0] != -float32(maxExactFloat32Int) || got[4] != float32(maxExactFloat32Int) {
+			t.Fatalf("boundary: got (%v, %v)", got, ok)
+		}
+
+		if _, ok = int64ValuesAsFloat32([]int64{maxExactFloat32Int + 1}); ok {
+			t.Fatal("expected overflow int64 to return ok=false")
+		}
+
+		if _, ok = int64ValuesAsFloat32([]int64{-maxExactFloat32Int - 1}); ok {
+			t.Fatal("expected underflow int64 to return ok=false")
+		}
+	})
+
+	t.Run("boolSliceAsFloat32", func(t *testing.T) {
+		if got := boolSliceAsFloat32(nil); len(got) != 0 {
+			t.Fatalf("empty: got %v", got)
+		}
+
+		got := boolSliceAsFloat32([]bool{false, true, false, true})
+		if len(got) != 4 || got[0] != 0 || got[1] != 1 || got[2] != 0 || got[3] != 1 {
+			t.Fatalf("got %v", got)
+		}
+	})
+
+	t.Run("metalPlanPredicates", func(t *testing.T) {
+		for _, op := range []string{"Where", "ConstantOfShape"} {
+			if !isFloat32BridgeStep(operators.Step{Operator: op}, nil) {
+				t.Fatalf("expected %s to be a Float32 bridge step", op)
+			}
+		}
+
+		vals := []operators.Value{
+			{Info: graph.ValueInfo{DataType: Float32}},
+			{Info: graph.ValueInfo{DataType: Int64}},
+			{Info: graph.ValueInfo{DataType: Bool}},
+			{Info: graph.ValueInfo{DataType: Int32}},
+		}
+
+		if isGuaranteedCPUOnlyConsumerSlot(operators.Step{Operator: "Cast", CastTo: Bool, Inputs: []int{0}}, 0, vals, nil, nil) {
+			t.Fatal("Cast->Bool must not be guaranteed CPU-only")
+		}
+
+		if !isGuaranteedCPUOnlyConsumerSlot(operators.Step{Operator: "Cast", CastTo: Int64, Inputs: []int{0}}, 0, vals, nil, nil) {
+			t.Fatal("Cast->Int64 should be guaranteed CPU-only")
+		}
+
+		for _, op := range []string{"Reshape", "Squeeze", "Unsqueeze"} {
+			if !isGuaranteedCPUOnlyConsumerSlot(operators.Step{Operator: op, Inputs: []int{0, 1}}, 1, vals, nil, nil) {
+				t.Fatalf("%s slot 1 should be CPU-only", op)
+			}
+			for _, slot0 := range []int{0, 1, 2} {
+				if isGuaranteedCPUOnlyConsumerSlot(operators.Step{Operator: op, Inputs: []int{slot0}}, 0, vals, nil, nil) {
+					t.Fatalf("%s slot 0 dtype %v must not be CPU-only", op, vals[slot0].Info.DataType)
+				}
+			}
+			if !isGuaranteedCPUOnlyConsumerSlot(operators.Step{Operator: op, Inputs: []int{3}}, 0, vals, nil, nil) {
+				t.Fatalf("%s slot 0 Int32 should be CPU-only", op)
+			}
+		}
+
+		if !isGuaranteedCPUOnlyConsumerSlot(operators.Step{Operator: "Expand", Inputs: []int{0, 1}}, 1, vals, nil, nil) {
+			t.Fatal("Expand slot 1 should be CPU-only")
+		}
+		if isGuaranteedCPUOnlyConsumerSlot(operators.Step{Operator: "Expand", Inputs: []int{1}}, 0, vals, nil, nil) {
+			t.Fatal("Expand slot 0 Int64 must not be CPU-only")
+		}
+		if !isGuaranteedCPUOnlyConsumerSlot(operators.Step{Operator: "Expand", Inputs: []int{2}}, 0, vals, nil, nil) {
+			t.Fatal("Expand slot 0 Bool should be CPU-only")
+		}
+
+		if isGuaranteedCPUOnlyConsumerSlot(operators.Step{Operator: "Where", Inputs: []int{2, 0, 0}}, 0, vals, nil, nil) {
+			t.Fatal("Where slot 0 Bool must not be CPU-only")
+		}
+		if !isGuaranteedCPUOnlyConsumerSlot(operators.Step{Operator: "Where", Inputs: []int{1, 0, 0}}, 0, vals, nil, nil) {
+			t.Fatal("Where slot 0 Int64 should be CPU-only")
+		}
+		if isGuaranteedCPUOnlyConsumerSlot(operators.Step{Operator: "Where", Inputs: []int{2, 0, 0}}, 1, vals, nil, nil) {
+			t.Fatal("Where slot 1 Float32 must not be CPU-only")
+		}
+		if !isGuaranteedCPUOnlyConsumerSlot(operators.Step{Operator: "Where", Inputs: []int{2, 1, 0}}, 1, vals, nil, nil) {
+			t.Fatal("Where slot 1 Int64 should be CPU-only")
+		}
+	})
+
+	t.Run("valueMetaAndRetireAndGuardBranches", func(t *testing.T) {
+		const n = 10
+		i64OK, err := tensor.FromInt64([]int64{1, 2}, []int64{0, 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		i64Big, err := tensor.FromInt64([]int64{1, 1}, []int64{maxExactFloat32Int + 5})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f32, err := tensor.FromFloat32([]int64{1, 2}, []float32{0, 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f32Empty, err := tensor.FromFloat32([]int64{0, 2}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rank7, err := tensor.FromFloat32([]int64{1, 1, 1, 1, 1, 1, 1}, []float32{1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		badShapeI64, err := tensor.FromInt64([]int64{1}, []int64{0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rank7Shape, err := tensor.FromInt64([]int64{7}, []int64{1, 1, 1, 1, 1, 1, 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		boolT, err := newBoolTensor([]int64{1, 2}, []bool{false, true})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		mp := &metalPlan{
+			allConsumersCPUOnly: make([]bool, n),
+		}
+		mp.allConsumersCPUOnly[8] = true
+
+		ep := &executionPlan{
+			values: make([]operators.Value, n),
+			limits: Limits{MaxRank: 8, MaxDimension: 1000, MaxTensorBytes: 1 << 20, MaxLiveBytes: 1 << 20},
+		}
+		for i := range ep.values {
+			ep.values[i] = operators.Value{Name: "v", Info: graph.ValueInfo{DataType: Float32}}
+		}
+		ep.values[0].Info.DataType = Int64
+		ep.values[1].Info.DataType = Int64
+		ep.values[4].Info.DataType = Bool
+		ep.values[8].Info.DataType = Int64
+
+		eval := &evaluation{ctx: context.Background(), plan: ep}
+		eval.storage.values = make([]*tensor.Tensor, n)
+		eval.storage.values[0] = i64OK
+		eval.storage.values[1] = i64Big
+		eval.storage.values[2] = f32
+		eval.storage.values[3] = f32Empty
+		eval.storage.values[5] = rank7
+		eval.storage.values[6] = badShapeI64
+		eval.storage.values[7] = rank7Shape
+		eval.storage.ext = make([]extValue, n)
+		eval.storage.ext[4] = extValue{bools: boolT}
+		eval.budget = &runBudget{limits: ep.limits}
+		eval.storage.budget = eval.budget
+
+		m := newMetalEvaluation(context.Background(), mp, newMetalCache(nil), n)
+
+		// valueMeta + retireValue for int64AsFloat32 / boolAsFloat32.
+		stub := &gpu.Tensor{}
+		m.values[0] = stub
+		m.int64AsFloat32[0] = true
+		m.shapes[0] = []int64{1, 2}
+		if dt, sh := m.valueMeta(eval, 0); dt != Int64 || len(sh) != 2 {
+			t.Fatalf("valueMeta int64AsFloat32 = (%v, %v)", dt, sh)
+		}
+		m.retireValue(0)
+		if m.int64AsFloat32[0] || m.values[0] != nil {
+			t.Fatal("retireValue did not clear int64AsFloat32")
+		}
+
+		m.values[4] = stub
+		m.boolAsFloat32[4] = true
+		m.shapes[4] = []int64{1, 2}
+		if dt, sh := m.valueMeta(eval, 4); dt != Bool || len(sh) != 2 {
+			t.Fatalf("valueMeta boolAsFloat32 = (%v, %v)", dt, sh)
+		}
+		m.retireValue(4)
+		if m.boolAsFloat32[4] || m.values[4] != nil {
+			t.Fatal("retireValue did not clear boolAsFloat32")
+		}
+
+		// ensureInt64AsFloat32 guard paths (non-int64, out-of-range, non-int64 resident).
+		if _, ok, err := m.ensureInt64AsFloat32(eval, 1); ok || err != nil {
+			t.Fatalf("ensureInt64AsFloat32(big) = (%v, %v), want (false, nil)", ok, err)
+		}
+		if _, ok, err := m.ensureInt64AsFloat32(eval, 2); ok || err != nil {
+			t.Fatalf("ensureInt64AsFloat32(f32) = (%v, %v), want (false, nil)", ok, err)
+		}
+		m.values[2] = stub
+		if _, ok, err := m.ensureInt64AsFloat32(eval, 2); ok || err != nil {
+			t.Fatalf("ensureInt64AsFloat32(resident f32) = (%v, %v), want (false, nil)", ok, err)
+		}
+		m.values[2] = nil
+
+		// ensureBoolAsFloat32 guard paths (missing bools, non-bool resident).
+		if _, ok, err := m.ensureBoolAsFloat32(eval, 2); ok || err != nil {
+			t.Fatalf("ensureBoolAsFloat32(f32) = (%v, %v), want (false, nil)", ok, err)
+		}
+		m.values[2] = stub
+		if _, ok, err := m.ensureBoolAsFloat32(eval, 2); ok || err != nil {
+			t.Fatalf("ensureBoolAsFloat32(resident f32) = (%v, %v), want (false, nil)", ok, err)
+		}
+		m.values[2] = nil
+
+		// tryCast out-of-range int64 and Cast->Bool cpuOnly/empty/rank7.
+		for _, step := range []operators.Step{
+			{Operator: "Cast", CastTo: Float32, Inputs: []int{1}, Outputs: []int{9}},
+			{Operator: "Cast", CastTo: Bool, Inputs: []int{3}, Outputs: []int{9}},
+			{Operator: "Cast", CastTo: Bool, Inputs: []int{5}, Outputs: []int{9}},
+			{Operator: "Cast", CastTo: Bool, Inputs: []int{2}, Outputs: []int{8}},
+			{Operator: "Unsqueeze", SchemaVersion: 13, Axes: []int64{0}, AxesSet: true, Inputs: []int{0}, Outputs: []int{8}},
+			{Operator: "Unsqueeze", SchemaVersion: 13, Axes: []int64{0}, AxesSet: true, Inputs: []int{4}, Outputs: []int{9}},
+			{Operator: "Expand", Inputs: []int{0, 6}, Outputs: []int{8}},
+			{Operator: "Where", Inputs: []int{4, 2}, Outputs: []int{9}},
+			{Operator: "Where", Inputs: []int{2, 2, 2}, Outputs: []int{9}},
+			{Operator: "Where", Inputs: []int{4, 3, 2}, Outputs: []int{9}},
+			{Operator: "Where", Inputs: []int{4, 5, 5}, Outputs: []int{9}},
+			{Operator: "ConstantOfShape", FillType: Int64, Inputs: []int{6}, Outputs: []int{9}},
+			{Operator: "ConstantOfShape", FillType: Float32, Inputs: []int{6}, Outputs: []int{8}},
+			{Operator: "ConstantOfShape", FillType: Float32, Inputs: []int{2}, Outputs: []int{9}},
+			{Operator: "ConstantOfShape", FillType: Float32, Inputs: []int{6}, Outputs: []int{9}},
+			{Operator: "ConstantOfShape", FillType: Float32, Inputs: []int{7}, Outputs: []int{9}},
+		} {
+			if handled, stepErr := m.tryStep(eval, step); handled || stepErr != nil {
+				t.Fatalf("tryStep(%s) = (%v, %v), want (false, nil)", step.Operator, handled, stepErr)
+			}
+		}
+
+		// tryCastToBool and tryCast(Int64->Float32) alias paths using stub tensor.
+		m.values[4] = stub
+		m.boolAsFloat32[4] = true
+		m.shapes[4] = []int64{1, 2}
+		if handled, stepErr := m.tryCastToBool(eval, operators.Step{Operator: "Cast", CastTo: Bool, Inputs: []int{4}, Outputs: []int{4}}); !handled || stepErr != nil {
+			t.Fatalf("tryCastToBool alias = (%v, %v), want (true, nil)", handled, stepErr)
+		}
+		if !m.boolAsFloat32[4] {
+			t.Fatal("expected boolAsFloat32 preserved on Cast(Bool->Bool) alias")
+		}
+		if handled, stepErr := m.tryCast(eval, operators.Step{Operator: "Cast", CastTo: Float32, Inputs: []int{4}, Outputs: []int{9}}); !handled || stepErr != nil {
+			t.Fatalf("tryCast(Bool->Float32) alias = (%v, %v), want (true, nil)", handled, stepErr)
+		}
+		if m.boolAsFloat32[9] {
+			t.Fatal("expected boolAsFloat32 cleared on Cast(Bool->Float32) alias")
+		}
+		m.retireValue(4)
+		m.retireValue(9)
+
+		// Pure-Go dtype & shape helpers (100% coverage).
+		if got := normalizeUploadShape(nil); len(got) != 1 || got[0] != 1 {
+			t.Fatalf("normalizeUploadShape(nil) = %v", got)
+		}
+		if got := normalizeUploadShape([]int64{2, 3}); len(got) != 2 || got[0] != 2 || got[1] != 3 {
+			t.Fatalf("normalizeUploadShape([2 3]) = %v", got)
+		}
+		if metalCastTargetDType(gpu.Float16) != gpu.Float16 || metalCastTargetDType(gpu.Float32) != gpu.Float32 || metalCastTargetDType(gpu.BFloat16) != gpu.Float32 {
+			t.Fatal("unexpected metalCastTargetDType result")
+		}
+		if metalWhereTargetDType(gpu.Float16, gpu.Float16, gpu.Float16, gpu.Float16) != gpu.Float16 ||
+			metalWhereTargetDType(gpu.Float16, gpu.Float32, gpu.Float16, gpu.Float16) != gpu.Float32 ||
+			metalWhereTargetDType(gpu.Float16, gpu.Float16, gpu.Float32, gpu.Float16) != gpu.Float32 ||
+			metalWhereTargetDType(gpu.Float16, gpu.Float16, gpu.Float16, gpu.Float32) != gpu.Float32 {
+			t.Fatal("unexpected metalWhereTargetDType result")
+		}
+		if metalConstantOfShapeTargetDType(gpu.Float16, 1.0) != gpu.Float16 ||
+			metalConstantOfShapeTargetDType(gpu.Float16, -math.MaxFloat32) != gpu.Float32 {
+			t.Fatal("unexpected metalConstantOfShapeTargetDType result")
+		}
+		if outS, gpuS, ok := resolveWhereBroadcastShape(nil, nil, nil); !ok || len(outS) != 0 || len(gpuS) != 1 || gpuS[0] != 1 {
+			t.Fatalf("resolveWhereBroadcastShape(scalar) = (%v, %v, %v)", outS, gpuS, ok)
+		}
+		if outS, gpuS, ok := resolveWhereBroadcastShape([]int64{1, 2}, []int64{3, 1}, []int64{1, 2}); !ok || len(outS) != 2 || outS[0] != 3 || outS[1] != 2 || len(gpuS) != 2 {
+			t.Fatalf("resolveWhereBroadcastShape(broadcast) = (%v, %v, %v)", outS, gpuS, ok)
+		}
+		if _, _, ok := resolveWhereBroadcastShape([]int64{2}, []int64{3}, []int64{1}); ok {
+			t.Fatal("expected incompatible broadcast to fail")
+		}
+		if _, _, ok := resolveWhereBroadcastShape([]int64{2}, []int64{1}, []int64{3}); ok {
+			t.Fatal("expected incompatible second broadcast to fail")
+		}
+		if _, _, ok := resolveWhereBroadcastShape([]int64{1, 1, 1, 1, 1, 1, 1}, nil, nil); ok {
+			t.Fatal("expected rank7 broadcast to fail")
+		}
+		if _, ok := resolveConstantOfShapeTarget(nil); ok {
+			t.Fatal("expected nil shape tensor to fail")
+		}
+		validShape, err := tensor.FromInt64([]int64{2}, []int64{2, 3})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := resolveConstantOfShapeTarget(validShape); !ok || len(got) != 2 || got[0] != 2 || got[1] != 3 {
+			t.Fatalf("resolveConstantOfShapeTarget(valid) = (%v, %v)", got, ok)
+		}
+		if got := float32ToInt64Slice([]float32{-3, 0, 7}); len(got) != 3 || got[0] != -3 || got[1] != 0 || got[2] != 7 {
+			t.Fatalf("float32ToInt64Slice = %v", got)
+		}
+		if got := float32ToBoolSlice([]float32{-1, 0, 1}); len(got) != 3 || !got[0] || got[1] || !got[2] {
+			t.Fatalf("float32ToBoolSlice = %v", got)
+		}
+
+		// logicalDTypeOf across all 5 logical dtypes.
+		m.int32AsFloat32[0] = true
+		if m.logicalDTypeOf(0) != Int32 {
+			t.Fatal("expected Int32")
+		}
+		m.int32AsFloat32[0] = false
+		m.int64AsFloat32[0] = true
+		if m.logicalDTypeOf(0) != Int64 {
+			t.Fatal("expected Int64")
+		}
+		m.int64AsFloat32[0] = false
+		m.boolAsFloat32[0] = true
+		if m.logicalDTypeOf(0) != Bool {
+			t.Fatal("expected Bool")
+		}
+		m.boolAsFloat32[0] = false
+		m.dynQuantShifted[0] = true
+		if m.logicalDTypeOf(0) != Uint8 {
+			t.Fatal("expected Uint8")
+		}
+		m.dynQuantShifted[0] = false
+		if m.logicalDTypeOf(0) != Float32 {
+			t.Fatal("expected Float32")
+		}
+
+		// Exercise reachable upload/allocate error paths in non-Metal builds.
+		expandShape, err := tensor.FromInt64([]int64{2}, []int64{2, 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		eval.storage.values[7] = expandShape
+		for _, step := range []operators.Step{
+			{Operator: "Cast", CastTo: Float32, Inputs: []int{0}, Outputs: []int{9}},
+			{Operator: "Cast", CastTo: Float32, Inputs: []int{4}, Outputs: []int{9}},
+			{Operator: "Cast", CastTo: Bool, Inputs: []int{2}, Outputs: []int{9}},
+			{Operator: "Unsqueeze", SchemaVersion: 13, Axes: []int64{0}, AxesSet: true, Inputs: []int{0}, Outputs: []int{9}},
+			{Operator: "Expand", Inputs: []int{0, 7}, Outputs: []int{9}},
+			{Operator: "Where", Inputs: []int{4, 2, 2}, Outputs: []int{9}},
+			{Operator: "ConstantOfShape", FillType: Float32, FillFloat32: -math.MaxFloat32, Inputs: []int{7}, Outputs: []int{9}},
+		} {
+			if handled, stepErr := m.tryStep(eval, step); !handled || stepErr == nil {
+				t.Fatalf("tryStep(%s) expected handled=true with closed-device error, got (%v, %v)", step.Operator, handled, stepErr)
+			}
+		}
+
+		// Exercise validateAndReserve error paths via tiny MaxTensorBytes.
+		eval.budget.limits.MaxTensorBytes = 1
+		for _, step := range []operators.Step{
+			{Operator: "Cast", CastTo: Bool, Inputs: []int{2}, Outputs: []int{9}},
+			{Operator: "Where", Inputs: []int{4, 2, 2}, Outputs: []int{9}},
+			{Operator: "ConstantOfShape", FillType: Float32, FillFloat32: 1.0, Inputs: []int{7}, Outputs: []int{9}},
+		} {
+			if handled, stepErr := m.tryStep(eval, step); !handled || stepErr == nil {
+				t.Fatalf("tryStep(%s) expected limit error, got (%v, %v)", step.Operator, handled, stepErr)
+			}
+		}
+		eval.budget.limits.MaxTensorBytes = 1 << 20
+	})
+
+	t.Run("testOpsOrchestrationPaths", func(t *testing.T) {
+		const n = 10
+		i64OK, err := tensor.FromInt64([]int64{1, 2}, []int64{0, 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f32, err := tensor.FromFloat32([]int64{1, 2}, []float32{0, 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		boolT, err := newBoolTensor([]int64{1, 2}, []bool{false, true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cosShape, err := tensor.FromInt64([]int64{2}, []int64{1, 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ep := &executionPlan{
+			values: make([]operators.Value, n),
+			limits: Limits{MaxRank: 8, MaxDimension: 1000, MaxTensorBytes: 1 << 20, MaxLiveBytes: 1 << 20},
+		}
+		for i := range ep.values {
+			ep.values[i] = operators.Value{Name: "v", Info: graph.ValueInfo{DataType: Float32}}
+		}
+		ep.values[0].Info.DataType = Int64
+		ep.values[4].Info.DataType = Bool
+		ep.values[5].Info.DataType = Bool
+		ep.values[6].Info.DataType = Int64
+
+		mp := &metalPlan{allConsumersCPUOnly: make([]bool, n)}
+		eval := &evaluation{ctx: context.Background(), plan: ep}
+		eval.storage.values = make([]*tensor.Tensor, n)
+		eval.storage.values[0] = i64OK
+		eval.storage.values[2] = f32
+		eval.storage.values[7] = cosShape
+		eval.storage.ext = make([]extValue, n)
+		eval.storage.ext[4] = extValue{bools: boolT}
+		eval.budget = &runBudget{limits: ep.limits}
+		eval.storage.budget = eval.budget
+
+		stub := &gpu.Tensor{}
+		boom := errors.New("boom")
+
+		newM := func(ops *metalTestOps) *metalEvaluation {
+			m := newMetalEvaluation(context.Background(), mp, newMetalCache(nil), n)
+			m.testOps = ops
+			return m
+		}
+
+		okOps := func() *metalTestOps {
+			return &metalTestOps{
+				acquireBuffer: func(dtype gpu.DType, shape []int64) (*gpu.Tensor, *gpu.Tensor, error) {
+					return stub, stub, nil
+				},
+				uploadBuffer: func(dtype gpu.DType, shape []int64, values []float32) (*gpu.Tensor, *gpu.Tensor, error) {
+					return stub, stub, nil
+				},
+				ensureDevice: func(valueIndex int) (*gpu.Tensor, error) {
+					return stub, nil
+				},
+				ensureScope: func() error { return nil },
+				ensureDType: func(val *gpu.Tensor, target gpu.DType) (*gpu.Tensor, *gpu.Tensor, error) {
+					return val, nil, nil
+				},
+				fill:  func(dst *gpu.Tensor, value float32) error { return nil },
+				where: func(cond, x, y, dst *gpu.Tensor) error { return nil },
+				downloadFloat32: func(src *gpu.Tensor, shape []int64, opName string) (*tensor.Tensor, error) {
+					return f32, nil
+				},
+			}
+		}
+
+		// 1. Happy paths: Cast(Int64->Float32), Cast(Bool->Float32), Cast(Float32->Bool), Where, ConstantOfShape, materialize(int64/bool).
+		m := newM(okOps())
+		if handled, err := m.tryStep(eval, operators.Step{Operator: "Cast", CastTo: Float32, Inputs: []int{0}, Outputs: []int{9}}); !handled || err != nil {
+			t.Fatalf("Cast(Int64->Float32) = (%v, %v)", handled, err)
+		}
+		if handled, err := m.tryStep(eval, operators.Step{Operator: "Cast", CastTo: Float32, Inputs: []int{4}, Outputs: []int{8}}); !handled || err != nil {
+			t.Fatalf("Cast(Bool->Float32) = (%v, %v)", handled, err)
+		}
+		if handled, err := m.tryStep(eval, operators.Step{Operator: "Cast", CastTo: Bool, Inputs: []int{2}, Outputs: []int{5}}); !handled || err != nil {
+			t.Fatalf("Cast(Float32->Bool) = (%v, %v)", handled, err)
+		}
+		if !m.boolAsFloat32[5] {
+			t.Fatal("expected boolAsFloat32[5]")
+		}
+		if handled, err := m.tryStep(eval, operators.Step{Operator: "Where", Inputs: []int{5, 2, 2}, Outputs: []int{3}}); !handled || err != nil {
+			t.Fatalf("Where = (%v, %v)", handled, err)
+		}
+		if handled, err := m.tryStep(eval, operators.Step{Operator: "ConstantOfShape", FillType: Float32, FillFloat32: 2.5, Inputs: []int{7}, Outputs: []int{1}}); !handled || err != nil {
+			t.Fatalf("ConstantOfShape = (%v, %v)", handled, err)
+		}
+		// Materialize int64AsFloat32 and boolAsFloat32.
+		if out, err := m.materialize(eval, 0); err != nil || out == nil || out.DataType() != Int64 {
+			t.Fatalf("materialize(int64AsFloat32) = (%v, %v)", out, err)
+		}
+		if out, err := m.materialize(eval, 4); err != nil || out != nil || eval.storage.ext[4].bools == nil {
+			t.Fatalf("materialize(boolAsFloat32) = (%v, %v)", out, err)
+		}
+		// Clear host caches so materialize errors are actually exercised.
+		eval.storage.values[0] = nil
+		eval.storage.ext[4] = extValue{}
+		m.testOps.downloadFloat32 = func(src *gpu.Tensor, shape []int64, opName string) (*tensor.Tensor, error) {
+			return nil, boom
+		}
+		if _, err := m.materialize(eval, 0); !errors.Is(err, boom) {
+			t.Fatalf("materialize(int64 err) = %v, want boom", err)
+		}
+		if _, err := m.materialize(eval, 4); !errors.Is(err, boom) {
+			t.Fatalf("materialize(bool err) = %v, want boom", err)
+		}
+		eval.storage.values[0] = i64OK
+		eval.storage.ext[4] = extValue{bools: boolT}
+
+		// 2. tryCastToBool error matrix.
+		castBoolStep := operators.Step{Operator: "Cast", CastTo: Bool, Inputs: []int{2}, Outputs: []int{5}}
+		for _, tc := range []struct {
+			name string
+			mod  func(o *metalTestOps)
+		}{
+			{"ensureDevice", func(o *metalTestOps) { o.ensureDevice = func(int) (*gpu.Tensor, error) { return nil, boom } }},
+			{"ensureDType", func(o *metalTestOps) {
+				o.ensureDType = func(*gpu.Tensor, gpu.DType) (*gpu.Tensor, *gpu.Tensor, error) { return nil, nil, boom }
+			}},
+			{"acquire1", func(o *metalTestOps) {
+				c := 0
+				o.acquireBuffer = func(gpu.DType, []int64) (*gpu.Tensor, *gpu.Tensor, error) {
+					c++
+					if c == 1 {
+						return nil, nil, boom
+					}
+					return stub, stub, nil
+				}
+			}},
+			{"acquire2", func(o *metalTestOps) {
+				c := 0
+				o.acquireBuffer = func(gpu.DType, []int64) (*gpu.Tensor, *gpu.Tensor, error) {
+					c++
+					if c == 2 {
+						return nil, nil, boom
+					}
+					return stub, stub, nil
+				}
+			}},
+			{"acquire3", func(o *metalTestOps) {
+				c := 0
+				o.acquireBuffer = func(gpu.DType, []int64) (*gpu.Tensor, *gpu.Tensor, error) {
+					c++
+					if c == 3 {
+						return nil, nil, boom
+					}
+					return stub, stub, nil
+				}
+			}},
+			{"ensureScope", func(o *metalTestOps) { o.ensureScope = func() error { return boom } }},
+			{"fill1", func(o *metalTestOps) {
+				c := 0
+				o.fill = func(*gpu.Tensor, float32) error {
+					c++
+					if c == 1 {
+						return boom
+					}
+					return nil
+				}
+			}},
+			{"fill2", func(o *metalTestOps) {
+				c := 0
+				o.fill = func(*gpu.Tensor, float32) error {
+					c++
+					if c == 2 {
+						return boom
+					}
+					return nil
+				}
+			}},
+			{"where", func(o *metalTestOps) {
+				o.where = func(*gpu.Tensor, *gpu.Tensor, *gpu.Tensor, *gpu.Tensor) error { return boom }
+			}},
+		} {
+			o := okOps()
+			tc.mod(o)
+			if handled, err := newM(o).tryCastToBool(eval, castBoolStep); !handled || err == nil {
+				t.Fatalf("tryCastToBool(%s) = (%v, %v), want (true, err)", tc.name, handled, err)
+			}
+		}
+		// checkValueShape mismatch on tryCastToBool output.
+		if handled, err := newM(okOps()).tryCastToBool(eval, operators.Step{Operator: "Cast", CastTo: Bool, Inputs: []int{2}, Outputs: []int{9}}); !handled || err == nil {
+			t.Fatalf("tryCastToBool(shape mismatch) = (%v, %v), want (true, err)", handled, err)
+		}
+
+		// 3. tryWhere error matrix.
+		whereStep := operators.Step{Operator: "Where", Inputs: []int{4, 2, 2}, Outputs: []int{9}}
+		for _, tc := range []struct {
+			name string
+			mod  func(o *metalTestOps)
+		}{
+			{"uploadCond", func(o *metalTestOps) {
+				o.uploadBuffer = func(gpu.DType, []int64, []float32) (*gpu.Tensor, *gpu.Tensor, error) { return nil, nil, boom }
+			}},
+			{"ensureX", func(o *metalTestOps) {
+				c := 0
+				o.ensureDevice = func(int) (*gpu.Tensor, error) {
+					c++
+					if c == 1 {
+						return nil, boom
+					}
+					return stub, nil
+				}
+			}},
+			{"ensureY", func(o *metalTestOps) {
+				c := 0
+				o.ensureDevice = func(int) (*gpu.Tensor, error) {
+					c++
+					if c == 2 {
+						return nil, boom
+					}
+					return stub, nil
+				}
+			}},
+			{"dtype1", func(o *metalTestOps) {
+				c := 0
+				o.ensureDType = func(*gpu.Tensor, gpu.DType) (*gpu.Tensor, *gpu.Tensor, error) {
+					c++
+					if c == 1 {
+						return nil, nil, boom
+					}
+					return stub, nil, nil
+				}
+			}},
+			{"dtype2", func(o *metalTestOps) {
+				c := 0
+				o.ensureDType = func(*gpu.Tensor, gpu.DType) (*gpu.Tensor, *gpu.Tensor, error) {
+					c++
+					if c == 2 {
+						return nil, nil, boom
+					}
+					return stub, nil, nil
+				}
+			}},
+			{"dtype3", func(o *metalTestOps) {
+				c := 0
+				o.ensureDType = func(*gpu.Tensor, gpu.DType) (*gpu.Tensor, *gpu.Tensor, error) {
+					c++
+					if c == 3 {
+						return nil, nil, boom
+					}
+					return stub, nil, nil
+				}
+			}},
+			{"acquire", func(o *metalTestOps) {
+				o.acquireBuffer = func(gpu.DType, []int64) (*gpu.Tensor, *gpu.Tensor, error) { return nil, nil, boom }
+			}},
+			{"ensureScope", func(o *metalTestOps) { o.ensureScope = func() error { return boom } }},
+			{"where", func(o *metalTestOps) {
+				o.where = func(*gpu.Tensor, *gpu.Tensor, *gpu.Tensor, *gpu.Tensor) error { return boom }
+			}},
+		} {
+			o := okOps()
+			tc.mod(o)
+			if handled, err := newM(o).tryWhere(eval, whereStep); !handled || err == nil {
+				t.Fatalf("tryWhere(%s) = (%v, %v), want (true, err)", tc.name, handled, err)
+			}
+		}
+
+		// 4. tryConstantOfShape error matrix.
+		cosStep := operators.Step{Operator: "ConstantOfShape", FillType: Float32, FillFloat32: 1.0, Inputs: []int{7}, Outputs: []int{9}}
+		for _, tc := range []struct {
+			name string
+			mod  func(o *metalTestOps)
+		}{
+			{"acquire", func(o *metalTestOps) {
+				o.acquireBuffer = func(gpu.DType, []int64) (*gpu.Tensor, *gpu.Tensor, error) { return nil, nil, boom }
+			}},
+			{"ensureScope", func(o *metalTestOps) { o.ensureScope = func() error { return boom } }},
+			{"fill", func(o *metalTestOps) { o.fill = func(*gpu.Tensor, float32) error { return boom } }},
+		} {
+			o := okOps()
+			tc.mod(o)
+			if handled, err := newM(o).tryConstantOfShape(eval, cosStep); !handled || err == nil {
+				t.Fatalf("tryConstantOfShape(%s) = (%v, %v), want (true, err)", tc.name, handled, err)
+			}
+		}
+
+		// 5. Fallback to default closed-device methods when testOps fields are nil.
+		nm := newM(&metalTestOps{})
+		if err := nm.ensureOpScope(); err == nil {
+			t.Fatal("expected ensureOpScope default error")
+		}
+		if _, _, err := nm.ensureOpDType(stub, gpu.Float32); err == nil {
+			t.Fatal("expected ensureOpDType default error on closed device")
+		}
+		if _, err := nm.ensureOpDevice(eval, 9); err == nil {
+			t.Fatal("expected ensureOpDevice default error")
+		}
 	})
 }
