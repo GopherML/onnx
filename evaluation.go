@@ -178,6 +178,15 @@ func (e *evaluation) bind(inputs map[string]*Tensor) (err error) {
 				return operationError("run", err, value.Name)
 			}
 
+			if provided.float32s != nil {
+				if err = e.checkValueShape(value, Float32, provided.float32s.shapeSlice(), ErrInvalidArgument); err != nil {
+					return operationError("run", err, value.Name)
+				}
+
+				e.storage.setBorrowedF32(index, provided.float32s)
+				continue
+			}
+
 			backend = provided.value
 			extBackend = extValue{
 				bools:    provided.bools,
@@ -241,6 +250,16 @@ func (e *evaluation) execute(position int, step operators.Step) (err error) {
 			e.metal.stats.HostFallbackOps++
 		}
 	} else {
+		if e.storage.borrowedF32 != nil {
+			for _, idx := range step.Inputs {
+				if idx >= 0 && e.storage.values[idx] == nil && e.storage.borrowedF32[idx] != nil {
+					if _, err = e.ensureHostTensor(idx); err != nil {
+						return err
+					}
+				}
+			}
+		}
+
 		if !e.bypassQuantEpilogue {
 			if e.plan.cpuQuantEpilogueSkip != nil && e.plan.cpuQuantEpilogueSkip[position] {
 				return nil
@@ -1338,6 +1357,29 @@ func (e *evaluation) evalEinsum(step operators.Step) (err error) {
 	return nil
 }
 
+func (e *evaluation) ensureHostTensor(index int) (out *tensor.Tensor, err error) {
+	if index < 0 {
+		return nil, nil
+	}
+
+	if out = e.storage.values[index]; out != nil {
+		return out, nil
+	}
+
+	if e.storage.borrowedF32 == nil || e.storage.borrowedF32[index] == nil {
+		return nil, nil
+	}
+
+	b := e.storage.borrowedF32[index]
+	if out, err = tensor.FromFloat32(b.shapeSlice(), b.values); err != nil {
+		return nil, fmt.Errorf("%w: materialize borrowed float32 input: %w", ErrInvalidArgument, err)
+	}
+
+	e.storage.values[index] = out
+	e.storage.borrowedF32[index] = nil
+	return out, nil
+}
+
 func (e *evaluation) nodeSlotArguments(indices []int) (inputs []*tensor.Tensor, extInputs []extValue) {
 	inputs = e.nodeArguments(len(indices))
 	for slot, valueIndex := range indices {
@@ -1578,6 +1620,23 @@ func (e *evaluation) publish(indices []int) (outputs []NamedTensor, err error) {
 				outputs[index] = NamedTensor{Name: name, Tensor: value}
 				continue
 			}
+		} else if e.storage.borrowedF32 != nil && e.storage.borrowedF32[valueIndex] != nil {
+			b := e.storage.borrowedF32[valueIndex]
+			if err = e.storage.reserve(b.byteSize(), 0); err != nil {
+				return nil, operationError("run", err, name)
+			}
+
+			var value Tensor
+			if value.value, err = tensor.FromFloat32(b.shapeSlice(), b.values); err != nil {
+				return nil, operationError("run", fmt.Errorf("clone requested output: %w", err), name)
+			}
+
+			if err = e.ctx.Err(); err != nil {
+				return nil, err
+			}
+
+			outputs[index] = NamedTensor{Name: name, Tensor: &value}
+			continue
 		} else {
 			source = e.storage.values[valueIndex]
 		}
@@ -1641,6 +1700,8 @@ func (e *evaluation) nodeError(step operators.Step, cause error) (out *Error) {
 		if index >= 0 {
 			if e.storage.values[index] != nil {
 				shape = e.storage.values[index].Shape()
+			} else if e.storage.borrowedF32 != nil && e.storage.borrowedF32[index] != nil {
+				shape = e.storage.borrowedF32[index].shapeSlice()
 			} else if e.storage.ext != nil && !e.storage.ext[index].isZero() {
 				shape = e.storage.ext[index].shapeCopy()
 			} else if e.metal != nil {
@@ -1701,6 +1762,9 @@ func (e *evaluation) evalIf(position int, step operators.Step) (err error) {
 			subEval.storage.setExt(capture.SubgraphIndex, e.storage.ext[capture.ParentIndex])
 		} else if e.storage.values[capture.ParentIndex] != nil {
 			subEval.storage.values[capture.SubgraphIndex] = e.storage.values[capture.ParentIndex]
+			subEval.storage.markShared(capture.SubgraphIndex)
+		} else if e.storage.borrowedF32 != nil && e.storage.borrowedF32[capture.ParentIndex] != nil {
+			subEval.storage.setBorrowedF32(capture.SubgraphIndex, e.storage.borrowedF32[capture.ParentIndex])
 			subEval.storage.markShared(capture.SubgraphIndex)
 		}
 	}

@@ -63,17 +63,20 @@ func isShapePreservingValueOp(step operators.Step, valDep []bool) bool {
 	switch step.Operator {
 	case "MatMul", "Gemm", "Conv", "ConvTranspose",
 		"Add", "Sub", "Mul", "Div", "Mod", "Pow", "Min", "Max",
-		"Relu", "Sigmoid", "Tanh", "Gelu", "Silu", "Sqrt", "Abs", "Exp", "Erf",
+		"Relu", "Sigmoid", "Tanh", "Gelu", "Silu", "Sqrt", "Abs", "Exp", "Erf", "Log",
+		"Sin", "Cos", "Reciprocal", "Sign", "Round", "HardSigmoid", "HardSwish",
 		"Clip", "LeakyRelu", "Neg", "Floor", "Ceil", "Cast",
 		"Softmax", "LayerNormalization", "BatchNormalization",
 		"MaxPool", "AveragePool", "GlobalAveragePool",
 		"Transpose", "Flatten", "Concat", "Split",
-		"ReduceMean", "ReduceSum", "ReduceProd", "ArgMax",
-		"Gather", "Where", "Equal", "Greater", "GreaterOrEqual", "Less", "LessOrEqual",
+		"ReduceMean", "ReduceSum", "ReduceProd", "ReduceMax", "ReduceMin", "ArgMax",
+		"Einsum", "Gather", "GatherElements", "GridSample",
+		"ScatterND", "ScatterElements", "CumSum",
+		"Where", "Equal", "Greater", "GreaterOrEqual", "Less", "LessOrEqual",
 		"QuantizeLinear", "DequantizeLinear", "DynamicQuantizeLinear",
 		"MatMulInteger", "ConvInteger", "Identity", "Trilu":
 		return true
-	case "Reshape", "Squeeze", "Unsqueeze", "Expand":
+	case "Reshape", "Squeeze", "Unsqueeze", "Expand", "TopK":
 		return !inputValDep(1)
 	case "Tile":
 		return !inputValDep(1)
@@ -227,10 +230,10 @@ func computeShapeMemoPlanWithInputs(
 
 		// Keep Float32 ops (e.g. position_embeddings Gather, CLS Expand/Concat)
 		// and fused Gather+DQ steps on Metal instead of memoizing them on host.
-		// Trilu has no Metal kernel, so memoize it regardless of dtype, and
-		// record pure Float32 ConstantOfShape steps so the backward pass below
-		// can memoize them when all their consumers are already memoized.
-		if step.Operator != "Shape" && step.Operator != "Size" && step.Operator != "Trilu" && values[step.Outputs[0]].Info.DataType == Float32 {
+		// Trilu and Range have no Metal kernel, so memoize them regardless of
+		// dtype, and record pure Float32 ConstantOfShape steps so the backward
+		// pass below can memoize them when all their consumers are already memoized.
+		if step.Operator != "Shape" && step.Operator != "Size" && step.Operator != "Trilu" && step.Operator != "Range" && values[step.Outputs[0]].Info.DataType == Float32 {
 			if step.Operator == "ConstantOfShape" {
 				pureFloat32ConstOfShape[pos] = true
 			}
@@ -432,6 +435,8 @@ func encodeInputShapeKeyWithGPU(storage *runStorage, gpuShapes [][]int64, inputI
 		var shape []int64
 		if idx >= 0 && idx < len(storage.values) && storage.values[idx] != nil {
 			shape = storage.values[idx].Shape()
+		} else if storage.borrowedF32 != nil && idx >= 0 && idx < len(storage.borrowedF32) && storage.borrowedF32[idx] != nil {
+			shape = storage.borrowedF32[idx].shapeSlice()
 		} else if storage.ext != nil && idx >= 0 && idx < len(storage.ext) && !storage.ext[idx].isZero() {
 			shape = storage.ext[idx].shape()
 		} else if idx >= 0 && idx < len(gpuShapes) && gpuShapes[idx] != nil {

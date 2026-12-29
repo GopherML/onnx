@@ -62,6 +62,89 @@ func NewFloat32(shape []int64, values []float32) (out *Tensor, err error) {
 	return &t, nil
 }
 
+// NewFloat32Borrowed constructs a Float32 Tensor that borrows values without
+// allocating or copying the payload slice. Shape is copied (without heap
+// allocation for rank <= 8) so the caller may mutate shape after construction.
+// The value count must exactly match the concrete shape, including empty shapes.
+//
+// The caller retains ownership of values and must not mutate values while the
+// Tensor is passed to Session.Run or shared concurrently. Float32Values and
+// Clone still return owned defensive copies.
+func NewFloat32Borrowed(shape []int64, values []float32) (out *Tensor, err error) {
+	var elements int64
+	if elements, _, err = tensor.ValidateShape(shape, Float32); err != nil {
+		return nil, fmt.Errorf("%w: create borrowed float32 tensor: %w", ErrInvalidArgument, err)
+	}
+
+	if int64(len(values)) != elements {
+		return nil, fmt.Errorf("%w: create borrowed float32 tensor: values length %d does not match shape elements %d", ErrInvalidArgument, len(values), elements)
+	}
+
+	b := &borrowedFloat32{
+		values:      values,
+		rankLen:     len(shape),
+		initialized: true,
+	}
+	if len(shape) <= len(b.inlineShape) {
+		copy(b.inlineShape[:], shape)
+	} else {
+		b.extraShape = make([]int64, len(shape))
+		copy(b.extraShape, shape)
+	}
+
+	return &Tensor{float32s: b}, nil
+}
+
+type borrowedFloat32 struct {
+	values      []float32
+	inlineShape [8]int64
+	extraShape  []int64
+	rankLen     int
+	initialized bool
+}
+
+func (b *borrowedFloat32) shapeSlice() []int64 {
+	if b.extraShape != nil {
+		return b.extraShape
+	}
+
+	return b.inlineShape[:b.rankLen]
+}
+
+func (b *borrowedFloat32) shapeCopy() []int64 {
+	src := b.shapeSlice()
+	out := make([]int64, len(src))
+	copy(out, src)
+	return out
+}
+
+func (b *borrowedFloat32) validate() error {
+	if b == nil || !b.initialized {
+		return fmt.Errorf("borrowed float32 tensor is uninitialized")
+	}
+
+	elements, _, err := tensor.ValidateShape(b.shapeSlice(), Float32)
+	if err != nil {
+		return err
+	}
+
+	if int64(len(b.values)) != elements {
+		return fmt.Errorf("borrowed float32 storage length %d does not match shape elements %d", len(b.values), elements)
+	}
+
+	return nil
+}
+
+func (b *borrowedFloat32) byteSize() int64 {
+	return int64(len(b.values)) * 4
+}
+
+func (b *borrowedFloat32) valuesCopy() []float32 {
+	out := make([]float32, len(b.values))
+	copy(out, b.values)
+	return out
+}
+
 // NewInt64 constructs a Tensor by copying shape and exact signed integer values.
 // Integer payloads never pass through floating-point storage.
 func NewInt64(shape []int64, values []int64) (out *Tensor, err error) {
@@ -128,6 +211,27 @@ func NewUint8(shape []int64, values []uint8) (out *Tensor, err error) {
 	return &t, nil
 }
 
+// NewUint8Borrowed constructs a Uint8 Tensor that borrows values without
+// allocating or copying the payload slice. Shape is copied so the caller may
+// mutate shape after construction. The value count must exactly match the
+// concrete shape, including empty shapes.
+//
+// The caller retains ownership of values and must not mutate values while the
+// Tensor is passed to Session.Run or shared concurrently. Uint8Values and
+// Clone still return owned defensive copies.
+func NewUint8Borrowed(shape []int64, values []uint8) (out *Tensor, err error) {
+	elements, _, err := validateShape(shape, Uint8)
+	if err != nil {
+		return nil, fmt.Errorf("%w: create borrowed uint8 tensor: %w", ErrInvalidArgument, err)
+	}
+
+	if int64(len(values)) != elements {
+		return nil, fmt.Errorf("%w: create borrowed uint8 tensor: values length %d does not match shape elements %d", ErrInvalidArgument, len(values), elements)
+	}
+
+	return &Tensor{uint8s: newOwnedScalarTensor(Uint8, shape, values)}, nil
+}
+
 // Tensor is an immutable facade over owned, contiguous backend tensor storage.
 // Constructors, shape/value accessors, and Clone copy their arguments or results.
 // Values may be shared across sessions and concurrent readers. Runtime outputs
@@ -135,6 +239,7 @@ func NewUint8(shape []int64, values []uint8) (out *Tensor, err error) {
 // backend destination. Nil and zero Tensor values are invalid, not scalar values.
 type Tensor struct {
 	value    *tensor.Tensor
+	float32s *borrowedFloat32
 	bools    *boolTensor
 	int32s   *scalarTensor[int32]
 	float16s *scalarTensor[uint16]
@@ -144,6 +249,10 @@ type Tensor struct {
 
 func (t *Tensor) storageCount() (count int) {
 	if t.value != nil {
+		count++
+	}
+
+	if t.float32s != nil {
 		count++
 	}
 
@@ -177,6 +286,12 @@ func (t *Tensor) Validate() (err error) {
 	}
 
 	switch {
+	case t.float32s != nil:
+		if err = t.float32s.validate(); err != nil {
+			return fmt.Errorf("%w: validate tensor: %w", ErrInvalidArgument, err)
+		}
+
+		return nil
 	case t.bools != nil:
 		if err = t.bools.validate(); err != nil {
 			return fmt.Errorf("%w: validate tensor: %w", ErrInvalidArgument, err)
@@ -223,6 +338,12 @@ func (t *Tensor) DataType() (dataType DataType) {
 	}
 
 	switch {
+	case t.float32s != nil:
+		if t.float32s.validate() != nil {
+			return Invalid
+		}
+
+		return Float32
 	case t.bools != nil:
 		if t.bools.validate() != nil {
 			return Invalid
@@ -265,6 +386,12 @@ func (t *Tensor) Shape() (shape []int64) {
 	}
 
 	switch {
+	case t.float32s != nil:
+		if t.float32s.validate() != nil {
+			return nil
+		}
+
+		return t.float32s.shapeCopy()
 	case t.bools != nil:
 		if t.bools.validate() != nil {
 			return nil
@@ -307,6 +434,12 @@ func (t *Tensor) Rank() (rank int) {
 	}
 
 	switch {
+	case t.float32s != nil:
+		if t.float32s.validate() != nil {
+			return 0
+		}
+
+		return t.float32s.rankLen
 	case t.bools != nil:
 		if t.bools.validate() != nil {
 			return 0
@@ -349,6 +482,12 @@ func (t *Tensor) Len() (elements int64) {
 	}
 
 	switch {
+	case t.float32s != nil:
+		if t.float32s.validate() != nil {
+			return 0
+		}
+
+		return int64(len(t.float32s.values))
 	case t.bools != nil:
 		if t.bools.validate() != nil {
 			return 0
@@ -392,6 +531,12 @@ func (t *Tensor) ByteSize() (bytes int64) {
 	}
 
 	switch {
+	case t.float32s != nil:
+		if t.float32s.validate() != nil {
+			return 0
+		}
+
+		return t.float32s.byteSize()
 	case t.bools != nil:
 		if t.bools.validate() != nil {
 			return 0
@@ -431,6 +576,10 @@ func (t *Tensor) ByteSize() (bytes int64) {
 func (t *Tensor) Float32Values() (values []float32, err error) {
 	if err = t.Validate(); err != nil {
 		return nil, err
+	}
+
+	if t.float32s != nil {
+		return t.float32s.valuesCopy(), nil
 	}
 
 	if t.value == nil {
@@ -534,6 +683,12 @@ func (t *Tensor) Clone() (out *Tensor, err error) {
 
 	var cloned Tensor
 	switch {
+	case t.float32s != nil:
+		if cloned.value, err = tensor.FromFloat32(t.float32s.shapeSlice(), t.float32s.values); err != nil {
+			return nil, fmt.Errorf("%w: clone tensor: %w", ErrInvalidArgument, err)
+		}
+
+		return &cloned, nil
 	case t.bools != nil:
 		if cloned.bools, err = t.bools.clone(); err != nil {
 			return nil, fmt.Errorf("%w: clone tensor: %w", ErrInvalidArgument, err)

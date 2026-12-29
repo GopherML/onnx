@@ -354,6 +354,8 @@ func (p *metalPlan) uploadConstants(
 				needsFloat32[index] = true
 			}
 		}
+	} else if p.options.WeightPrecision != WeightFloat32 {
+		p.markDETRWeightNeedsFloat32(values, steps, constants, outputNames, needsFloat32)
 	}
 
 	for index, constant := range constants {
@@ -406,6 +408,9 @@ func (p *metalPlan) uploadConstants(
 
 		if usedTransposed[index] {
 			dtype := p.options.WeightPrecision.gpuDType()
+			if needsFloat32[index] {
+				dtype = gpu.Float32
+			}
 			key := sharedWeightKey{constant: constant, dtype: dtype, transposed: true}
 			if cached, ok := p.sharedWeights[key]; ok {
 				p.transposedWeights[index] = cached
@@ -1308,6 +1313,8 @@ func (p *metalPlan) computeActivationFloat32NeedsWithOutputs(
 					needs[step.Outputs[0]] = true
 				}
 			}
+		case "TopK", "GridSample", "GatherElements", "Log":
+			markStepFloat32(step)
 		case "Relu", "LeakyRelu", "Sigmoid", "Tanh", "Gelu", "Silu", "Sqrt", "Abs", "Exp", "Erf",
 			"Softmax", "LayerNormalization", "MaxPool", "AveragePool", "GlobalAveragePool",
 			"Gather", "Split", "ReduceMean", "ReduceSum", "Pow", "Resize",
@@ -1366,6 +1373,7 @@ func (p *metalPlan) computeActivationFloat32NeedsWithOutputs(
 	}
 
 	p.markCoordDecodeTailFloat32(values, steps, constants, outputNames, markStepFloat32)
+	p.markDETRPrecisionBridges(values, steps, constants, outputNames, markStepFloat32)
 	p.markDynamicQuantProducersFloat32(values, steps, markStepFloat32)
 	p.propagateFloat32Bridge(values, steps, constants, outputNames, &stepNeeds, markStepFloat32)
 
@@ -1434,10 +1442,10 @@ func computeConstFP16Eligible(
 func isFloat32BridgeStep(step operators.Step, constants []*graph.Constant) (ok bool) {
 	switch step.Operator {
 	case "Add", "Sub", "Mul", "Div",
-		"Relu", "LeakyRelu", "Sigmoid", "Tanh", "Gelu", "Silu", "Sqrt", "Abs", "Exp", "Erf", "Clip",
+		"Relu", "LeakyRelu", "Sigmoid", "Tanh", "Gelu", "Silu", "Sqrt", "Abs", "Exp", "Log", "Erf", "Clip",
 		"Softmax", "LayerNormalization", "BatchNormalization",
 		"MaxPool", "AveragePool", "GlobalAveragePool",
-		"Concat", "Split", "Slice", "Expand", "ReduceMean", "ReduceSum", "Pow", "Resize",
+		"Concat", "Split", "Slice", "Expand", "ReduceMean", "ReduceSum", "ReduceMax", "ReduceMin", "Pow", "Resize",
 		"Where", "ConstantOfShape",
 		"Identity", "Reshape", "Flatten", "Squeeze", "Unsqueeze", "Transpose":
 		return true
@@ -1597,6 +1605,253 @@ func (p *metalPlan) markCoordDecodeTailFloat32(
 			}
 		}
 	}
+}
+
+const maxDETRHeadWeightElements = 512 * 512
+
+func isDETRMarkerOp(op string) (ok bool) {
+	switch op {
+	case "GridSample", "TopK", "GatherElements", "Log":
+		return true
+	default:
+		return false
+	}
+}
+
+func isDETRCoordOp(step operators.Step) (ok bool) {
+	switch step.Operator {
+	case "Add", "Sub", "Mul", "Div", "Neg",
+		"Sigmoid", "Log", "Exp", "Clip",
+		"Concat", "Slice", "Split", "Reshape", "Transpose",
+		"Unsqueeze", "Squeeze", "Identity", "Flatten",
+		"Gather", "GatherElements", "Expand", "Tile", "Where":
+		return true
+	case "Cast":
+		return step.CastTo == Float32
+	default:
+		return false
+	}
+}
+
+func isDETRDecodeTailOp(step operators.Step) (ok bool) {
+	switch step.Operator {
+	case "ReduceMax", "ReduceMin", "ReduceMean", "Softmax":
+		return true
+	default:
+		return isDETRCoordOp(step)
+	}
+}
+
+func (p *metalPlan) isSmallLinearHeadStep(step operators.Step, constants []*graph.Constant) (ok bool) {
+	if (step.Operator != "MatMul" && step.Operator != "Gemm") || len(step.Inputs) < 2 {
+		return false
+	}
+
+	wIdx := step.Inputs[1]
+	if step.Operator == "MatMul" && p.fusedMatMulStep != nil {
+		if trStepIdx, fused := p.fusedMatMulStep[step.Index]; fused {
+			if trInfo, found := p.fusedTransposeStep[trStepIdx]; found {
+				wIdx = trInfo.inputIndex
+			}
+		}
+	}
+
+	if !isConstantAt(constants, wIdx) {
+		return false
+	}
+
+	n := constants[wIdx].Len()
+	return n > 0 && n <= maxDETRHeadWeightElements
+}
+
+func detrDataInputSlots(step operators.Step) (inputs []int) {
+	switch step.Operator {
+	case "Slice", "Reshape", "Expand", "Tile", "Gather", "GatherElements",
+		"Unsqueeze", "Squeeze", "ReduceMax", "ReduceMin", "ReduceMean", "Clip":
+		if len(step.Inputs) > 0 {
+			return step.Inputs[:1]
+		}
+
+		return nil
+	case "Where":
+		if len(step.Inputs) >= 3 {
+			return step.Inputs[1:3]
+		}
+
+		return nil
+	default:
+		return step.Inputs
+	}
+}
+
+func (p *metalPlan) walkDETRChainFloat32(
+	producer []int,
+	steps []operators.Step,
+	constants []*graph.Constant,
+	roots []int,
+	maxDepth int,
+	allowOp func(step operators.Step) bool,
+	markLinearHead bool,
+	markStepFloat32 func(step operators.Step),
+) {
+	if len(roots) == 0 || len(producer) == 0 {
+		return
+	}
+
+	type queueItem struct {
+		valIdx int
+		depth  int
+	}
+
+	visited := make([]bool, len(producer))
+	queue := make([]queueItem, 0, len(roots))
+	for _, r := range roots {
+		if r >= 0 && r < len(producer) && !visited[r] {
+			visited[r] = true
+			queue = append(queue, queueItem{valIdx: r, depth: 0})
+		}
+	}
+
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+
+		stepPos := producer[cur.valIdx]
+		if stepPos < 0 {
+			continue
+		}
+
+		step := steps[stepPos]
+		if step.Operator == "Transpose" && p.fusedTransposeStep != nil {
+			if _, fused := p.fusedTransposeStep[step.Index]; fused {
+				continue
+			}
+		}
+
+		if markLinearHead && p.isSmallLinearHeadStep(step, constants) {
+			markStepFloat32(step)
+			continue
+		}
+
+		if !allowOp(step) {
+			continue
+		}
+
+		markStepFloat32(step)
+		if cur.depth >= maxDepth {
+			continue
+		}
+
+		for _, inIdx := range detrDataInputSlots(step) {
+			if inIdx >= 0 && inIdx < len(producer) && !isConstantAt(constants, inIdx) && !visited[inIdx] {
+				visited[inIdx] = true
+				queue = append(queue, queueItem{valIdx: inIdx, depth: cur.depth + 1})
+			}
+		}
+	}
+}
+
+// markDETRPrecisionBridges keeps fine-grained detection coordinate transforms,
+// GridSample grid chains, TopK score heads, inverse-sigmoid Log inputs, and
+// small terminal decode heads in FP32 while leaving the heavy backbone and
+// encoder/decoder trunk projections in fast FP16.
+func (p *metalPlan) markDETRPrecisionBridges(
+	values []operators.Value,
+	steps []operators.Step,
+	constants []*graph.Constant,
+	outputNames map[string]int,
+	markStepFloat32 func(step operators.Step),
+) {
+	if len(steps) == 0 || len(values) == 0 {
+		return
+	}
+
+	var (
+		hasMarker bool
+		gridRoots []int
+		topKRoots []int
+		logRoots  []int
+	)
+
+	for _, step := range steps {
+		if !isDETRMarkerOp(step.Operator) {
+			continue
+		}
+
+		hasMarker = true
+		switch step.Operator {
+		case "GridSample":
+			if len(step.Inputs) >= 2 && step.Inputs[1] >= 0 {
+				gridRoots = append(gridRoots, step.Inputs[1])
+			}
+		case "TopK":
+			if len(step.Inputs) >= 1 && step.Inputs[0] >= 0 {
+				topKRoots = append(topKRoots, step.Inputs[0])
+			}
+		case "Log":
+			if len(step.Inputs) >= 1 && step.Inputs[0] >= 0 {
+				logRoots = append(logRoots, step.Inputs[0])
+			}
+		}
+	}
+
+	if !hasMarker {
+		return
+	}
+
+	producer := make([]int, len(values))
+	for i := range producer {
+		producer[i] = -1
+	}
+
+	for stepPos, step := range steps {
+		for _, outIdx := range step.Outputs {
+			if outIdx >= 0 && outIdx < len(producer) {
+				producer[outIdx] = stepPos
+			}
+		}
+	}
+
+	p.walkDETRChainFloat32(producer, steps, constants, gridRoots, 20, isDETRCoordOp, true, markStepFloat32)
+	p.walkDETRChainFloat32(producer, steps, constants, topKRoots, 8, isDETRDecodeTailOp, true, markStepFloat32)
+	p.walkDETRChainFloat32(producer, steps, constants, logRoots, 8, isDETRCoordOp, false, markStepFloat32)
+
+	if len(outputNames) == 0 {
+		return
+	}
+
+	outRoots := make([]int, 0, len(outputNames))
+	for _, outIdx := range outputNames {
+		if outIdx >= 0 && outIdx < len(producer) {
+			outRoots = append(outRoots, outIdx)
+		}
+	}
+
+	p.walkDETRChainFloat32(producer, steps, constants, outRoots, 12, isDETRDecodeTailOp, true, markStepFloat32)
+}
+
+func (p *metalPlan) markDETRWeightNeedsFloat32(
+	values []operators.Value,
+	steps []operators.Step,
+	constants []*graph.Constant,
+	outputNames map[string]int,
+	needsFloat32 []bool,
+) {
+	p.markDETRPrecisionBridges(values, steps, constants, outputNames, func(step operators.Step) {
+		for _, inIdx := range step.Inputs {
+			if inIdx >= 0 && inIdx < len(needsFloat32) {
+				needsFloat32[inIdx] = true
+			}
+		}
+
+		if step.Operator == "MatMul" && p.fusedMatMulStep != nil {
+			if trStepIdx, fused := p.fusedMatMulStep[step.Index]; fused {
+				if trInfo, ok := p.fusedTransposeStep[trStepIdx]; ok && trInfo.inputIndex >= 0 && trInfo.inputIndex < len(needsFloat32) {
+					needsFloat32[trInfo.inputIndex] = true
+				}
+			}
+		}
+	})
 }
 
 // markDynamicQuantProducersFloat32 avoids FP16 rounding right before

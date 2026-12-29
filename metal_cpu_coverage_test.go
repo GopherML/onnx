@@ -4280,3 +4280,293 @@ func TestRFDetrGPUOpPlannersAndInt64AsInt32(t *testing.T) {
 		t.Fatalf("planEinsumMatMulShapes(3D) = (%v, %v, %v, %v)", a3, b3, c3, bat3)
 	}
 }
+
+func TestMetalCPUOnlyBorrowedAndInt32Paths(t *testing.T) {
+	dummy := &gpu.Tensor{}
+	f32Info := graph.ValueInfo{DataType: Float32}
+	i64Info := graph.ValueInfo{DataType: Int64}
+	i32Info := graph.ValueInfo{DataType: Int32}
+
+	values := []operators.Value{
+		{Name: "data_f32", Info: f32Info},   // 0
+		{Name: "data_i64", Info: i64Info},   // 1
+		{Name: "idx_i64", Info: i64Info},    // 2
+		{Name: "idx_i64_hi", Info: i64Info}, // 3
+		{Name: "idx_i32", Info: i32Info},    // 4
+		{Name: "shape_eq", Info: i64Info},   // 5
+		{Name: "shape_big", Info: i64Info},  // 6
+		{Name: "starts", Info: i64Info},     // 7
+		{Name: "ends", Info: i64Info},       // 8
+		{Name: "axes", Info: i64Info},       // 9
+		{Name: "steps", Info: i64Info},      // 10
+		{Name: "borrowed", Info: f32Info},   // 11
+		{Name: "out", Info: i64Info},        // 12
+		{Name: "out_f32", Info: f32Info},    // 13
+		{Name: "idx_bad", Info: i64Info},    // 14
+		{Name: "idx_none", Info: f32Info},   // 15
+	}
+	plan := &executionPlan{
+		values:    values,
+		limits:    Limits{MaxRank: 8, MaxDimension: 1024, MaxTensorBytes: 1 << 20, MaxLiveBytes: 1 << 20},
+		lifetimes: &valueLifetimes{owners: make([]int, len(values)), pinned: make([]bool, len(values)), members: make([][]int, len(values))},
+	}
+	for i := range plan.lifetimes.members {
+		plan.lifetimes.owners[i] = i
+		plan.lifetimes.members[i] = []int{i}
+	}
+	eval, err := newEvaluation(context.Background(), plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eval.storage.values[2] = mustTensorI64(t, []int64{2, 2}, []int64{0, 1, 1, 0})
+	eval.storage.values[3] = mustTensorI64(t, []int64{2}, []int64{0, math.MaxInt32 + 1})
+	eval.storage.values[14] = mustTensorI64(t, []int64{2, 2}, []int64{0, 1, 0, 1})
+	i32t := newOwnedScalarTensor(Int32, []int64{2, 2}, []int32{0, 1, 1, 0})
+	eval.storage.setExt(4, extValue{int32s: i32t})
+	eval.storage.values[5] = mustTensorI64(t, []int64{2}, []int64{2, 2})
+	eval.storage.values[6] = mustTensorI64(t, []int64{2}, []int64{2, 4})
+	eval.storage.values[7] = mustTensorI64(t, []int64{1}, []int64{0})
+	eval.storage.values[8] = mustTensorI64(t, []int64{1}, []int64{2})
+	eval.storage.values[9] = mustTensorI64(t, []int64{1}, []int64{0})
+	eval.storage.values[10] = mustTensorI64(t, []int64{1}, []int64{1})
+
+	borrowed, err := NewFloat32Borrowed([]int64{2, 2}, []float32{1, 2, 3, 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eval.storage.setBorrowedF32(11, borrowed.float32s)
+
+	cache := newMetalCache(nil)
+	seedFree := func(dt gpu.DType, shape []int64) {
+		key := metalCacheKey{dtype: dt, elems: metalShapeElements(shape)}
+		cache.shapes[dummy] = slices.Clone(shape)
+		cache.free[key] = append(cache.free[key], dummy)
+	}
+	mp := &metalPlan{
+		options:                ExecutionOptions{Device: DeviceMetal},
+		weights:                map[int]*gpu.Tensor{},
+		activationNeedsFloat32: make([]bool, len(values)),
+	}
+	m := newMetalEvaluation(context.Background(), mp, cache, len(values))
+
+	// ensureIntAsInt32: resident int64AsInt32, nil/non-int, out-of-range int64,
+	// in-range int64 with seeded upload buffer, and ext int32 with seeded upload buffer.
+	m.values[1] = dummy
+	m.shapes[1] = []int64{2, 2}
+	m.int64AsInt32[1] = true
+	if out, ok, gErr := m.ensureIntAsInt32(eval, 1); gErr != nil || !ok || out != dummy {
+		t.Fatalf("ensureIntAsInt32(resident) = (%v, %v, %v)", out, ok, gErr)
+	}
+	if out, ok, gErr := m.ensureIntAsInt32(eval, 15); gErr != nil || ok || out != nil {
+		t.Fatalf("ensureIntAsInt32(float32) = (%v, %v, %v)", out, ok, gErr)
+	}
+	if out, ok, gErr := m.ensureIntAsInt32(eval, 3); gErr != nil || ok || out != nil {
+		t.Fatalf("ensureIntAsInt32(overflow) = (%v, %v, %v)", out, ok, gErr)
+	}
+	seedFree(gpu.Int32, []int64{2, 2})
+	if _, ok, gErr := m.ensureIntAsInt32(eval, 2); gErr == nil || ok {
+		t.Fatalf("ensureIntAsInt32(i64 upload err) = (%v, %v), want (false, err)", ok, gErr)
+	}
+	seedFree(gpu.Int32, []int64{2, 2})
+	if _, ok, gErr := m.ensureIntAsInt32(eval, 4); gErr == nil || ok {
+		t.Fatalf("ensureIntAsInt32(i32 upload err) = (%v, %v), want (false, err)", ok, gErr)
+	}
+
+	// tryGatherElements with host-resident Int64 indices triggering ensureIntAsInt32.
+	m.values[0] = dummy
+	m.shapes[0] = []int64{2, 2}
+	if handled, geErr := m.tryStep(eval, operators.Step{
+		Operator: "GatherElements",
+		Axis:     -1,
+		Inputs:   []int{0, 14},
+		Outputs:  []int{13},
+	}); !handled || geErr == nil {
+		t.Fatalf("tryGatherElements(host i64 idx) = (%v, %v), want (true, err)", handled, geErr)
+	}
+
+	// tryExpand with int64AsInt32 (Copy when repeats==1 and Tile when repeats>1).
+	for _, tc := range []struct {
+		srcShape []int64
+		shapeIdx int
+	}{
+		{srcShape: []int64{2, 2}, shapeIdx: 5},
+		{srcShape: []int64{2, 1}, shapeIdx: 6},
+	} {
+		m.shapes[1] = tc.srcShape
+		seedFree(gpu.Int32, []int64{2, 2})
+		seedFree(gpu.Int32, []int64{2, 4})
+		if handled, exErr := m.tryExpand(eval, operators.Step{
+			Operator: "Expand",
+			Inputs:   []int{1, tc.shapeIdx},
+			Outputs:  []int{12},
+		}); !handled || exErr == nil {
+			t.Fatalf("tryExpand(int64AsInt32, shapeIdx=%d) = (%v, %v), want (true, err)", tc.shapeIdx, handled, exErr)
+		}
+	}
+	m.shapes[1] = []int64{2, 2}
+
+	// tryConcat with int64AsInt32 (1 input and 2 inputs).
+	for _, inputs := range [][]int{{1}, {1, 1}} {
+		if handled, cErr := m.tryConcat(eval, operators.Step{
+			Operator: "Concat",
+			Axis:     0,
+			Inputs:   inputs,
+			Outputs:  []int{12},
+		}); !handled || cErr == nil {
+			t.Fatalf("tryConcat(int64AsInt32, len=%d) = (%v, %v), want (true, err)", len(inputs), handled, cErr)
+		}
+	}
+
+	// tryGather with int64AsInt32 indices (outer==1) for both Float32 and int64AsInt32 data.
+	hostIdx2 := eval.storage.values[2]
+	eval.storage.values[2] = nil
+	m.values[2] = dummy
+	m.shapes[2] = []int64{2}
+	m.int64AsInt32[2] = true
+	for _, dataIdx := range []int{0, 1} {
+		outIdx := 13
+		dt := gpu.Float32
+		if dataIdx == 1 {
+			outIdx = 12
+			dt = gpu.Int32
+		}
+		seedFree(dt, []int64{2, 2})
+		if handled, gErr := m.tryGather(eval, operators.Step{
+			Operator: "Gather",
+			Axis:     0,
+			Inputs:   []int{dataIdx, 2},
+			Outputs:  []int{outIdx},
+		}); !handled || gErr == nil {
+			t.Fatalf("tryGather(idxGPUInt32, data=%d) = (%v, %v), want (true, err)", dataIdx, handled, gErr)
+		}
+	}
+	// tryGather with int64AsInt32 indices rejected when outer != 1.
+	if handled, gErr := m.tryGather(eval, operators.Step{
+		Operator: "Gather",
+		Axis:     1,
+		Inputs:   []int{0, 2},
+		Outputs:  []int{13},
+	}); handled || gErr != nil {
+		t.Fatalf("tryGather(outer!=1) = (%v, %v), want (false, nil)", handled, gErr)
+	}
+	// tryGather with int64AsInt32 data and host indices.
+	eval.storage.values[2] = hostIdx2
+	m.values[2] = nil
+	m.int64AsInt32[2] = false
+	seedFree(gpu.Int32, []int64{2, 2, 2})
+	if handled, gErr := m.tryGather(eval, operators.Step{
+		Operator: "Gather",
+		Axis:     0,
+		Inputs:   []int{1, 2},
+		Outputs:  []int{12},
+	}); !handled || gErr == nil {
+		t.Fatalf("tryGather(dataInt32, host idx) = (%v, %v), want (true, err)", handled, gErr)
+	}
+
+	// trySlice with int64AsInt32.
+	if handled, sErr := m.trySlice(eval, operators.Step{
+		Operator: "Slice",
+		Inputs:   []int{1, 7, 8, 9, 10},
+		Outputs:  []int{12},
+	}); !handled || sErr == nil {
+		t.Fatalf("trySlice(int64AsInt32) = (%v, %v), want (true, err)", handled, sErr)
+	}
+
+	// tryTranspose with int64AsInt32.
+	if handled, tErr := m.tryTranspose(eval, operators.Step{
+		Operator:       "Transpose",
+		Permutation:    []int64{1, 0},
+		PermutationSet: true,
+		Inputs:         []int{1},
+		Outputs:        []int{12},
+	}); !handled || tErr == nil {
+		t.Fatalf("tryTranspose(int64AsInt32) = (%v, %v), want (true, err)", handled, tErr)
+	}
+
+	// ensureDeviceInput with borrowedF32 (Float32 and Float16 upload paths).
+	seedFree(gpu.Float32, []int64{2, 2})
+	if _, uErr := m.ensureDeviceInput(eval, 11); uErr == nil {
+		t.Fatalf("ensureDeviceInput(borrowed f32) expected upload error on dummy tensor")
+	}
+	mp.options.ActivationPrecision = ActivationFloat16
+	seedFree(gpu.Float16, []int64{2, 2})
+	if _, uErr := m.ensureDeviceInput(eval, 11); uErr == nil {
+		t.Fatalf("ensureDeviceInput(borrowed f16) expected upload error on dummy tensor")
+	}
+
+	// materializeInputs with borrowedF32 materializes into host storage.values.
+	if err := m.materializeInputs(eval, operators.Step{Inputs: []int{11}}); err != nil {
+		t.Fatalf("materializeInputs(borrowed): %v", err)
+	}
+	if eval.storage.values[11] == nil || eval.storage.borrowedF32[11] != nil {
+		t.Fatalf("expected materializeInputs to materialize borrowedF32[11]")
+	}
+	// materializeInputs error path for corrupted borrowedF32.
+	eval.storage.values[11] = nil
+	eval.storage.setBorrowedF32(11, &borrowedFloat32{values: []float32{1}, rankLen: 1, inlineShape: [8]int64{2}, initialized: true})
+	if err := m.materializeInputs(eval, operators.Step{Inputs: []int{11}}); err == nil {
+		t.Fatalf("expected materializeInputs error for corrupted borrowedF32")
+	}
+
+	// Extra branch hits:
+	// - ensureIntAsInt32 invalid shape (0-size) for Int64 and ext Int32
+	eval.storage.values[14] = mustTensorI64(t, []int64{0, 2}, nil)
+	if _, ok, gErr := m.ensureIntAsInt32(eval, 14); gErr != nil || ok {
+		t.Fatalf("ensureIntAsInt32(empty i64) = (%v, %v)", ok, gErr)
+	}
+	eval.storage.setExt(4, extValue{int32s: newOwnedScalarTensor(Int32, []int64{0, 2}, []int32(nil))})
+	if _, ok, gErr := m.ensureIntAsInt32(eval, 4); gErr != nil || ok {
+		t.Fatalf("ensureIntAsInt32(empty i32) = (%v, %v)", ok, gErr)
+	}
+	// - tryGatherElements with out-of-range host Int64 indices falls back (handled=false, err=nil)
+	eval.storage.values[14] = mustTensorI64(t, []int64{2, 2}, []int64{0, math.MaxInt32 + 1, 0, 1})
+	if handled, geErr := m.tryStep(eval, operators.Step{
+		Operator: "GatherElements",
+		Axis:     -1,
+		Inputs:   []int{0, 14},
+		Outputs:  []int{13},
+	}); handled || geErr != nil {
+		t.Fatalf("tryGatherElements(overflow i64 idx) = (%v, %v), want (false, nil)", handled, geErr)
+	}
+
+	// - tryConcat Float32 branch and int64AsInt32 invalid-rank fallback
+	if handled, cErr := m.tryConcat(eval, operators.Step{
+		Operator: "Concat",
+		Axis:     0,
+		Inputs:   []int{0, 0},
+		Outputs:  []int{13},
+	}); !handled || cErr == nil {
+		t.Fatalf("tryConcat(f32) = (%v, %v), want (true, err)", handled, cErr)
+	}
+	m.shapes[1] = nil
+	if handled, cErr := m.tryConcat(eval, operators.Step{
+		Operator: "Concat",
+		Axis:     0,
+		Inputs:   []int{1, 1},
+		Outputs:  []int{12},
+	}); handled || cErr != nil {
+		t.Fatalf("tryConcat(int64AsInt32 empty shape) = (%v, %v), want (false, nil)", handled, cErr)
+	}
+	m.shapes[1] = []int64{2, 2}
+
+	// - tryGather idxIsGPUInt32 validateAndReserve ErrLimit, ensureDeviceInput error, acquireBuffer error
+	eval.storage.values[2] = nil
+	m.values[2] = dummy
+	m.shapes[2] = []int64{2}
+	m.int64AsInt32[2] = true
+	eval.budget.limits.MaxTensorBytes = 2
+	if handled, gErr := m.tryGather(eval, operators.Step{Operator: "Gather", Axis: 0, Inputs: []int{0, 2}, Outputs: []int{13}}); !handled || gErr == nil {
+		t.Fatalf("tryGather(idxGPUInt32 ErrLimit) = (%v, %v)", handled, gErr)
+	}
+	eval.budget.limits.MaxTensorBytes = 1 << 20
+	eval.storage.values[0] = mustTensorF32(t, []int64{2, 2}, []float32{1, 2, 3, 4})
+	m.values[0] = nil
+	if handled, gErr := m.tryGather(eval, operators.Step{Operator: "Gather", Axis: 0, Inputs: []int{0, 2}, Outputs: []int{13}}); !handled || gErr == nil {
+		t.Fatalf("tryGather(idxGPUInt32 missing data) = (%v, %v)", handled, gErr)
+	}
+	eval.storage.values[0] = nil
+	m.values[0] = dummy
+	if handled, gErr := m.tryGather(eval, operators.Step{Operator: "Gather", Axis: 0, Inputs: []int{0, 2}, Outputs: []int{13}}); !handled || gErr == nil {
+		t.Fatalf("tryGather(idxGPUInt32 empty cache) = (%v, %v)", handled, gErr)
+	}
+}
