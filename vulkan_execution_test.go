@@ -468,3 +468,58 @@ func TestVulkanRFDETRCompositeParity(t *testing.T) {
 		})
 	}
 }
+
+func TestVulkanBatchedEinsumParity(t *testing.T) {
+	requireVulkan(t)
+	model := &onnxpb.ModelProto{
+		IrVersion:    proto.Int64(8),
+		ProducerName: proto.String("onnx-vulkan-test"),
+		OpsetImport:  []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(18)}},
+		Graph: &onnxpb.GraphProto{
+			Name: proto.String("vulkan_batched_einsum"),
+			Input: []*onnxpb.ValueInfoProto{
+				makeFixedFloatValueInfo("a", []int64{2, 3, 4}),
+				makeFixedFloatValueInfo("b", []int64{2, 4, 5}),
+			},
+			Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{2, 3, 5})},
+			Node: []*onnxpb.NodeProto{
+				{
+					Name:   proto.String("einsum3d"),
+					OpType: proto.String("Einsum"),
+					Input:  []string{"a", "b"},
+					Output: []string{"y"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("equation"), Type: onnxpb.AttributeProto_STRING.Enum(), S: []byte("bmk,bkn->bmn")},
+					},
+				},
+			},
+		},
+	}
+	graphBytes, err := proto.Marshal(model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := NewFloat32([]int64{2, 3, 4}, deterministicFloats(2*3*4, 9401))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := NewFloat32([]int64{2, 4, 5}, deterministicFloats(2*4*5, 9402))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := map[string]*Tensor{"a": a, "b": b}
+	cpuModel := loadedModel(t, graphBytes, Options{Limits: largeModelLimits()})
+	cpuOutputs, err := modelSession(t, cpuModel).Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []vulkanPrecisionCase{
+		{name: "fp32", wp: WeightFloat32, ap: ActivationFloat32, atol: 1e-4, rtol: 1e-4},
+		{name: "fp16", wp: WeightFloat16, ap: ActivationFloat16, atol: 2e-2, rtol: 2e-2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runVulkanParityCase(t, graphBytes, cpuOutputs, inputs, DeviceVulkan, tc)
+		})
+	}
+}
