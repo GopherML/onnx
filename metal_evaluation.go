@@ -992,6 +992,13 @@ func (m *metalEvaluation) recordViews(views ...*gpu.Tensor) {
 	}
 }
 
+func planEinsumMatMulShapes(bProd, mProd, nProd, kProd int64) (aShape, bShape, cShape []int64, batched bool) {
+	if bProd == 1 {
+		return []int64{mProd, kProd}, []int64{kProd, nProd}, []int64{mProd, nProd}, false
+	}
+	return []int64{bProd, mProd, kProd}, []int64{bProd, kProd, nProd}, []int64{bProd, mProd, nProd}, true
+}
+
 func (m *metalEvaluation) tryEinsum(e *evaluation, step operators.Step) (handled bool, err error) {
 	if len(step.Inputs) != 2 || step.Inputs[0] < 0 || step.Inputs[1] < 0 || len(step.Outputs) == 0 || step.Outputs[0] < 0 {
 		return false, nil
@@ -1206,50 +1213,31 @@ func (m *metalEvaluation) tryEinsum(e *evaluation, step operators.Step) (handled
 		aView, bView, cView *gpu.Tensor
 		cBuf                *gpu.Tensor
 		cRoot               *gpu.Tensor
+		vErr                error
 	)
-	defer func() {
-		m.recordViews(aView, bView, cView)
-	}()
+	defer func() { m.recordViews(aView, bView, cView) }()
 
-	if bProd == 1 {
-		var vErr error
-		if aView, vErr = aReady.View([]int64{mProd, kProd}); vErr != nil {
-			return true, vErr
-		}
-
-		if bView, vErr = bReady.View([]int64{kProd, nProd}); vErr != nil {
-			return true, vErr
-		}
-
-		if cBuf, cRoot, err = m.acquireBufferForDType(target, []int64{mProd, nProd}); err != nil {
-			return true, err
-		}
-
-		if err = m.scope.MatMul(aView, bView, cBuf); err != nil {
-			m.releaseBuffer(cRoot)
-			return true, fmt.Errorf("encode Metal Einsum MatMul: %w", err)
-		}
-	} else {
-		var vErr error
-		if aView, vErr = aReady.View([]int64{bProd, mProd, kProd}); vErr != nil {
-			return true, vErr
-		}
-
-		if bView, vErr = bReady.View([]int64{bProd, kProd, nProd}); vErr != nil {
-			return true, vErr
-		}
-
-		if cBuf, cRoot, err = m.acquireBufferForDType(target, []int64{bProd, mProd, nProd}); err != nil {
-			return true, err
-		}
-
+	aMatShape, bMatShape, cMatShape, batched := planEinsumMatMulShapes(bProd, mProd, nProd, kProd)
+	if aView, vErr = aReady.View(aMatShape); vErr != nil {
+		return true, vErr
+	}
+	if bView, vErr = bReady.View(bMatShape); vErr != nil {
+		return true, vErr
+	}
+	if cBuf, cRoot, err = m.acquireBufferForDType(target, cMatShape); err != nil {
+		return true, err
+	}
+	if batched {
 		if err = m.scope.BatchedMatMul(aView, bView, cBuf); err != nil {
 			m.releaseBuffer(cRoot)
 			return true, fmt.Errorf("encode Metal Einsum BatchedMatMul: %w", err)
 		}
+	} else {
+		if err = m.scope.MatMul(aView, bView, cBuf); err != nil {
+			m.releaseBuffer(cRoot)
+			return true, fmt.Errorf("encode Metal Einsum MatMul: %w", err)
+		}
 	}
-
-	var vErr error
 	if cView, vErr = cBuf.View(cShape); vErr != nil {
 		m.releaseBuffer(cRoot)
 		return true, vErr

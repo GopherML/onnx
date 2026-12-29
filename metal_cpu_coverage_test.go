@@ -4265,34 +4265,18 @@ func TestRFDetrGPUOpPlannersAndInt64AsInt32(t *testing.T) {
 		t.Fatalf("expected tryIf output 9 to preserve int64AsInt32=true, int64AsFloat32=false")
 	}
 
-	// recordViews helper and tryEinsum view-tracking defer (2D and 3D paths).
+	// recordViews helper and planEinsumMatMulShapes (2D and 3D paths).
 	beforeViews := len(dm.views)
 	dm.recordViews(nil, dummy)
 	if len(dm.views) != beforeViews+1 {
 		t.Fatalf("recordViews len = %d, want %d", len(dm.views), beforeViews+1)
 	}
-	dm.values[6] = dummy
-	dm.shapes[6] = []int64{2, 4}
-	dm.values[7] = dummy
-	dm.shapes[7] = []int64{4, 2}
-	if handled, eErr := dm.tryStep(dEval, operators.Step{
-		Operator:       "Einsum",
-		EinsumEquation: "mk,kn->mn",
-		Inputs:         []int{6, 7},
-		Outputs:        []int{9},
-	}); !handled || eErr == nil {
-		t.Fatalf("tryEinsum 2D closed view = (%v, %v), want (true, error)", handled, eErr)
+	a2, b2, c2, bat2 := planEinsumMatMulShapes(1, 2, 3, 4)
+	if bat2 || !slices.Equal(a2, []int64{2, 4}) || !slices.Equal(b2, []int64{4, 3}) || !slices.Equal(c2, []int64{2, 3}) {
+		t.Fatalf("planEinsumMatMulShapes(2D) = (%v, %v, %v, %v)", a2, b2, c2, bat2)
 	}
-	dm.values[0] = dummy
-	dm.shapes[0] = []int64{2, 2, 2}
-	dm.values[2] = dummy
-	dm.shapes[2] = []int64{2, 2, 2}
-	if handled, eErr := dm.tryStep(dEval, operators.Step{
-		Operator:       "Einsum",
-		EinsumEquation: "bmk,bkn->bmn",
-		Inputs:         []int{0, 2},
-		Outputs:        []int{9},
-	}); !handled || eErr == nil {
-		t.Fatalf("tryEinsum 3D closed view = (%v, %v), want (true, error)", handled, eErr)
+	a3, b3, c3, bat3 := planEinsumMatMulShapes(5, 2, 3, 4)
+	if !bat3 || !slices.Equal(a3, []int64{5, 2, 4}) || !slices.Equal(b3, []int64{5, 4, 3}) || !slices.Equal(c3, []int64{5, 2, 3}) {
+		t.Fatalf("planEinsumMatMulShapes(3D) = (%v, %v, %v, %v)", a3, b3, c3, bat3)
 	}
 }
