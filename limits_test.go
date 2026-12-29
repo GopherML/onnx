@@ -47,3 +47,38 @@ func TestLimitsDefaultsAndInvalidFields(t *testing.T) {
 		}
 	}
 }
+
+func TestLargeModelLimitsAndOptions(t *testing.T) {
+	large := LargeModelLimits()
+	normalized, err := large.normalized()
+	if err != nil {
+		t.Fatalf("LargeModelLimits().normalized(): %v", err)
+	}
+	if normalized != large {
+		t.Fatalf("LargeModelLimits() had uninitialized fields: got %+v, normalized %+v", large, normalized)
+	}
+	defaults, err := (Limits{}).normalized()
+	if err != nil {
+		t.Fatalf("default normalized: %v", err)
+	}
+	if large.MaxModelBytes <= defaults.MaxModelBytes ||
+		large.MaxLoadBytes <= defaults.MaxLoadBytes ||
+		large.MaxInitializerBytes <= defaults.MaxInitializerBytes ||
+		large.MaxTensorBytes <= defaults.MaxTensorBytes ||
+		large.MaxLiveBytes <= defaults.MaxLiveBytes ||
+		large.MaxWorkspaceBytes <= defaults.MaxWorkspaceBytes {
+		t.Fatalf("LargeModelLimits() not larger than defaults: large=%+v defaults=%+v", large, defaults)
+	}
+
+	base := Options{Execution: ExecutionOptions{Device: DeviceCPU}}
+	withLarge := base.WithLargeModelLimits()
+	if withLarge.Limits != large {
+		t.Fatalf("WithLargeModelLimits().Limits = %+v, want %+v", withLarge.Limits, large)
+	}
+	if withLarge.Execution.Device != DeviceCPU {
+		t.Fatalf("WithLargeModelLimits() clobbered Execution: %+v", withLarge.Execution)
+	}
+	if base.Limits != (Limits{}) {
+		t.Fatalf("WithLargeModelLimits() mutated receiver: %+v", base.Limits)
+	}
+}

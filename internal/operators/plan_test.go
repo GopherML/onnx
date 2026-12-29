@@ -649,3 +649,35 @@ func TestPlanSnapshotCountsCNNFixedMetadata(t *testing.T) {
 		t.Fatalf("CNN fixed config/index snapshot = %d, %v", bytes, err)
 	}
 }
+
+func TestCompileDoesNotMultiplyImmutableInitializers(t *testing.T) {
+	registry := planRegistry(t)
+	model := planFixture()
+	// Add a 1 MiB immutable initializer.
+	raw := make([]byte, 1<<20)
+	model.Graph.Initializer = append(model.Graph.Initializer, &onnxpb.TensorProto{
+		Name:     proto.String("large_weight"),
+		DataType: proto.Int32(int32(onnxpb.TensorProto_FLOAT)),
+		Dims:     []int64{256 << 10},
+		RawData:  raw,
+	})
+	source := builtGraph(t, model)
+	graphLoad, initBytes := source.Usage()
+	if initBytes < 1<<20 {
+		t.Fatalf("unexpected initializerBytes = %d", initBytes)
+	}
+
+	// Budget strictly below 2x graphLoad (old 6x multiplier would require > 6x graphLoad).
+	tightBudget := graphLoad + source.SnapshotBytes() + 64<<10
+	if tightBudget >= 2*graphLoad {
+		t.Fatalf("tightBudget=%d not < 2*graphLoad=%d", tightBudget, 2*graphLoad)
+	}
+	plan, err := Compile(context.Background(), source, registry, Limits{MaxLoadBytes: tightBudget})
+	if err != nil {
+		t.Fatalf("Compile with tight budget %d failed: %v", tightBudget, err)
+	}
+	planLoad, planInit := plan.Usage()
+	if planInit != initBytes || planLoad > tightBudget {
+		t.Fatalf("plan.Usage() = (%d, %d), want load <= %d and init == %d", planLoad, planInit, tightBudget, initBytes)
+	}
+}

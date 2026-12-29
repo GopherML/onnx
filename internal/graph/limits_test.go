@@ -173,3 +173,45 @@ func TestGraphInvalidArguments(t *testing.T) {
 		})
 	}
 }
+
+func TestGraphSnapshotBytesExcludesSharedInitializers(t *testing.T) {
+	var nilGraph *Graph
+	if got := nilGraph.SnapshotBytes(); got != 0 {
+		t.Fatalf("nil Graph.SnapshotBytes() = %d, want 0", got)
+	}
+
+	model := graphFixture()
+	model.MetadataProps = []*onnxpb.StringStringEntryProto{{Key: proto.String("k"), Value: proto.String("v")}}
+	model.Graph.QuantizationAnnotation = []*onnxpb.TensorAnnotation{{
+		TensorName: proto.String("w"),
+		QuantParameterTensorNames: []*onnxpb.StringStringEntryProto{
+			{Key: proto.String("SCALE_TENSOR"), Value: proto.String("w_scale")},
+		},
+	}}
+	// Add a 256 KiB float32 initializer and rich attributes to exercise all snapshot helpers.
+	raw := make([]byte, 256<<10)
+	model.Graph.Initializer = append(model.Graph.Initializer, &onnxpb.TensorProto{
+		Name:     proto.String("big_w"),
+		DataType: proto.Int32(int32(onnxpb.TensorProto_FLOAT)),
+		Dims:     []int64{64 << 10},
+		RawData:  raw,
+	})
+	model.Graph.Node[0].Attribute = append(model.Graph.Node[0].Attribute,
+		&onnxpb.AttributeProto{Name: proto.String("ints_attr"), Type: onnxpb.AttributeProto_INTS.Enum(), Ints: []int64{1, 2, 3}},
+		&onnxpb.AttributeProto{Name: proto.String("floats_attr"), Type: onnxpb.AttributeProto_FLOATS.Enum(), Floats: []float32{1.0, 2.0}},
+		&onnxpb.AttributeProto{Name: proto.String("strings_attr"), Type: onnxpb.AttributeProto_STRINGS.Enum(), Strings: [][]byte{[]byte("a"), []byte("bc")}},
+	)
+
+	g, err := Build(context.Background(), model, int64(len(raw)), Limits{})
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	loadBytes, initBytes := g.Usage()
+	snapBytes := g.SnapshotBytes()
+	if snapBytes <= 0 {
+		t.Fatalf("SnapshotBytes() = %d, want > 0", snapBytes)
+	}
+	if snapBytes >= initBytes {
+		t.Fatalf("SnapshotBytes() = %d should be << initializerBytes (%d) (loadBytes=%d)", snapBytes, initBytes, loadBytes)
+	}
+}

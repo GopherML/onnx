@@ -114,3 +114,83 @@ func (g *Graph) Value(name string) (value Value, found bool) {
 func (g *Graph) Usage() (loadBytes, initializerBytes int64) {
 	return g.loadBytes, g.initializerBytes
 }
+
+// SnapshotBytes returns a conservative logical byte bound for the structural
+// slices copied by Metadata, Inputs, Outputs, Values, and Nodes. Immutable
+// shared Constant numerical storage is excluded because those accessors share
+// *Constant pointers without copying tensor payloads.
+func (g *Graph) SnapshotBytes() (bytes int64) {
+	if g == nil {
+		return 0
+	}
+
+	bytes += metadataSnapshotBytes(g.metadata)
+	for _, input := range g.inputs {
+		bytes += valueInfoSnapshotBytes(input)
+	}
+	for _, output := range g.outputs {
+		bytes += valueInfoSnapshotBytes(output)
+	}
+	for _, value := range g.values {
+		bytes += 64 + int64(len(value.Name))
+		for _, decl := range value.Declarations {
+			bytes += valueInfoSnapshotBytes(decl)
+		}
+	}
+	for _, node := range g.nodes {
+		bytes += nodeSnapshotBytes(node)
+	}
+	return bytes
+}
+
+func metadataSnapshotBytes(m Metadata) (bytes int64) {
+	bytes = 64 + int64(len(m.Name)+len(m.Producer)+len(m.ProducerVersion)+len(m.ModelDomain)+len(m.DocString)+len(m.GraphDocString))
+	bytes += propertiesSnapshotBytes(m.Properties)
+	bytes += propertiesSnapshotBytes(m.GraphProperties)
+	for _, ann := range m.Annotations {
+		bytes += 64 + int64(len(ann.Tensor)) + propertiesSnapshotBytes(ann.Parameters)
+	}
+	return bytes
+}
+
+func propertiesSnapshotBytes(props []Property) (bytes int64) {
+	for _, prop := range props {
+		bytes += 32 + int64(len(prop.Key)+len(prop.Value))
+	}
+	return bytes
+}
+
+func valueInfoSnapshotBytes(v ValueInfo) (bytes int64) {
+	bytes = 64 + int64(len(v.Name)+len(v.DocString)+len(v.Denotation))
+	for _, dim := range v.Dimensions {
+		bytes += 32 + int64(len(dim.Symbol)+len(dim.Denotation))
+	}
+	bytes += propertiesSnapshotBytes(v.Metadata)
+	return bytes
+}
+
+func nodeSnapshotBytes(n Node) (bytes int64) {
+	bytes = 64 + int64(len(n.Name)+len(n.Domain)+len(n.Operator)+len(n.DocString))
+	for _, input := range n.Inputs {
+		bytes += 16 + int64(len(input))
+	}
+	for _, output := range n.Outputs {
+		bytes += 16 + int64(len(output))
+	}
+	bytes += propertiesSnapshotBytes(n.Metadata)
+	for _, attr := range n.Attributes {
+		bytes += attributeSnapshotBytes(attr)
+	}
+	return bytes
+}
+
+func attributeSnapshotBytes(a Attribute) (bytes int64) {
+	bytes = 64 + int64(len(a.Name)+len(a.DocString)+len(a.String))
+	bytes += int64(len(a.Floats)) * 4
+	bytes += int64(len(a.Ints)) * 8
+	bytes += int64(len(a.Tensors)) * 8
+	for _, s := range a.Strings {
+		bytes += 24 + int64(len(s))
+	}
+	return bytes
+}
