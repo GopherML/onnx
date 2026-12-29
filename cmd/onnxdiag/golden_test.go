@@ -330,3 +330,54 @@ func Test_SyntheticBenchmark_And_Percentiles(t *testing.T) {
 		t.Fatalf("bad synthetic input error = %q", rep.Error)
 	}
 }
+
+func Test_BuildGPUTelemetry(t *testing.T) {
+	if got := buildGPUTelemetry(onnx.GPUStats{}, onnx.SessionGPUStats{Active: false}, "vulkan"); got != nil {
+		t.Fatalf("inactive buildGPUTelemetry() = %+v, want nil", got)
+	}
+
+	got := buildGPUTelemetry(
+		onnx.GPUStats{
+			Active:             true,
+			Backend:            "vulkan",
+			DeviceName:         "NVIDIA Tesla T4",
+			DriverInfo:         "Vulkan 1.3.280 (driver 0x89840000)",
+			UMA:                false,
+			CoopMatFP16Enabled: true,
+			CoopMatM:           16,
+			CoopMatN:           16,
+			CoopMatK:           16,
+		},
+		onnx.SessionGPUStats{
+			Active:          true,
+			DeviceOps:       128,
+			HostFallbackOps: 0,
+			ScopeSubmits:    1,
+			HostUploads:     1,
+			HostDownloads:   2,
+		},
+		"gpu",
+	)
+	if got == nil {
+		t.Fatalf("buildGPUTelemetry() = nil, want non-nil")
+	}
+	if got.Backend != "vulkan" {
+		t.Fatalf("Backend = %q, want vulkan", got.Backend)
+	}
+	wantDesc := "vulkan: NVIDIA Tesla T4 (CoopMat FP16 16x16x16)"
+	if got.DeviceDescription != wantDesc {
+		t.Fatalf("DeviceDescription = %q, want %q", got.DeviceDescription, wantDesc)
+	}
+	if got.DriverInfo != "Vulkan 1.3.280 (driver 0x89840000)" || got.UMA || !got.CoopMatFP16Enabled || got.CoopMatM != 16 || got.CoopMatN != 16 || got.CoopMatK != 16 {
+		t.Fatalf("unexpected telemetry hardware fields: %+v", got)
+	}
+
+	fallback := buildGPUTelemetry(
+		onnx.GPUStats{},
+		onnx.SessionGPUStats{Active: true, DeviceOps: 3, ScopeSubmits: 1},
+		"metal",
+	)
+	if fallback == nil || fallback.Backend != "metal" || fallback.DeviceDescription != "" {
+		t.Fatalf("fallback buildGPUTelemetry() = %+v, want backend=metal empty description", fallback)
+	}
+}

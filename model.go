@@ -112,14 +112,25 @@ func (m *Model) Metadata() (metadata Metadata) {
 	return m.metadata.clone()
 }
 
-// GPUStats returns immutable model-level Metal residency statistics, including
-// after Close. CPU, nil, and zero models return the zero value.
+// GPUStats returns immutable model-level GPU residency and hardware telemetry,
+// including after Close. CPU, nil, and zero models return the zero value.
 func (m *Model) GPUStats() (stats GPUStats) {
 	if m == nil || !m.initialized {
 		return stats
 	}
 
 	return m.gpuStats
+}
+
+// DeviceDescription returns a concise human-readable description of the active
+// GPU device, including CoopMat FP16 Tensor Core and UMA status, even after
+// Close. CPU, nil, and zero models return the empty string.
+func (m *Model) DeviceDescription() string {
+	if m == nil || !m.initialized {
+		return ""
+	}
+
+	return m.gpuStats.DeviceDescription()
 }
 
 // NewSession reserves one of the plan's finite session slots. Creation and

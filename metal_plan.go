@@ -94,6 +94,9 @@ func newMetalPlanWithDevice(
 		WeightPrecision:     options.WeightPrecision,
 		ActivationPrecision: options.ActivationPrecision,
 	}
+	if device != nil {
+		p.stats = gpuStatsWithDeviceInfo(p.stats, device.Info())
+	}
 
 	if err = p.uploadConstants(ctx, values, steps, lifetimes, outputNames); err != nil {
 		_ = p.close()
