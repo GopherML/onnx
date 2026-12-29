@@ -30,6 +30,28 @@ type Limits struct {
 	MaxSessions         int
 }
 
+// LargeModelLimits returns a production Limits preset sized for large vision
+// and transformer models (up to 1 GiB serialized model size, such as RF-DETR,
+// DINOv2, ViT, and Whisper) while keeping finite DoS bounds on every field.
+func LargeModelLimits() Limits {
+	return Limits{
+		MaxModelBytes:       1 << 30,
+		MaxLoadBytes:        4 << 30,
+		MaxInitializerBytes: 1 << 30,
+		MaxTensorBytes:      512 << 20,
+		MaxLiveBytes:        2 << 30,
+		MaxWorkspaceBytes:   1 << 30,
+		MaxNodes:            250000,
+		MaxValues:           500000,
+		MaxAttributes:       1000000,
+		MaxNameBytes:        4096,
+		MaxRank:             32,
+		MaxDimension:        1<<31 - 1,
+		MaxRecursion:        64,
+		MaxSessions:         16,
+	}
+}
+
 func (l Limits) normalized() (out Limits, err error) {
 	var (
 		bytes         = []*int64{&l.MaxModelBytes, &l.MaxLoadBytes, &l.MaxInitializerBytes, &l.MaxTensorBytes, &l.MaxLiveBytes, &l.MaxWorkspaceBytes, &l.MaxDimension}

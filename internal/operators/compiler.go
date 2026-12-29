@@ -52,13 +52,11 @@ type compiler struct {
 }
 
 func (c *compiler) compile(source *graph.Graph) (err error) {
-	loadBytes, _ := source.Usage()
-	// Each accessor may deep-copy payloads. Reserve a whole-graph upper bound
-	// for each of the five snapshots before requesting any of them.
-	for index := 0; index < 5; index++ {
-		if err = c.reserve(loadBytes); err != nil {
-			return wrapError(err)
-		}
+	// Graph accessors (Metadata, Inputs, Outputs, Values, Nodes) clone structural
+	// slices while sharing immutable *graph.Constant numerical storage. Reserve
+	// the structural snapshot bound rather than re-charging immutable weights 5x.
+	if err = c.reserve(source.SnapshotBytes()); err != nil {
+		return wrapError(err)
 	}
 
 	c.plan.metadata = source.Metadata()

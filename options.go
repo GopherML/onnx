@@ -9,6 +9,12 @@ type Options struct {
 	Execution    ExecutionOptions
 }
 
+// WithLargeModelLimits returns a copy of o configured with LargeModelLimits.
+func (o Options) WithLargeModelLimits() Options {
+	o.Limits = LargeModelLimits()
+	return o
+}
+
 func (o Options) normalized() (out Options, err error) {
 	if o.Limits, err = o.Limits.normalized(); err != nil {
 		return out, err
