@@ -2446,7 +2446,8 @@ func (m *metalEvaluation) tryTranspose(e *evaluation, step operators.Step) (hand
 	)
 
 	inType, inShape = m.valueMeta(e, inIdx)
-	if inType != Float32 || len(inShape) == 0 || len(inShape) > 6 || !validGPUShape(inShape) {
+	isInt64AsInt32 := inType == Int64 && m.values[inIdx] != nil && m.int64AsInt32[inIdx]
+	if (inType != Float32 && !isInt64AsInt32) || len(inShape) == 0 || len(inShape) > 6 || !validGPUShape(inShape) {
 		return false, nil
 	}
 
@@ -2505,6 +2506,10 @@ func (m *metalEvaluation) tryTranspose(e *evaluation, step operators.Step) (hand
 		m.shapes[outIdx] = outShape
 		m.stats.DeviceOps++
 		return true, nil
+	}
+
+	if isInt64AsInt32 {
+		return true, m.publishInt64AsInt32(e, step.Outputs[0], dst, dstRoot, outShape)
 	}
 
 	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
@@ -2770,7 +2775,8 @@ func (m *metalEvaluation) tryGather(e *evaluation, step operators.Step) (handled
 
 	dataType, dataShape = m.valueMeta(e, dataIdx)
 	indicesType, indicesShape = m.valueMeta(e, indicesIdx)
-	if dataType != Float32 || indicesType != Int64 {
+	isDataInt32 := dataType == Int64 && m.values[dataIdx] != nil && m.int64AsInt32[dataIdx]
+	if (dataType != Float32 && !isDataInt32) || indicesType != Int64 {
 		return false, nil
 	}
 
@@ -2783,7 +2789,8 @@ func (m *metalEvaluation) tryGather(e *evaluation, step operators.Step) (handled
 	}
 
 	indicesTensor := e.storage.values[indicesIdx]
-	if indicesTensor == nil {
+	idxIsGPUInt32 := indicesTensor == nil && m.values[indicesIdx] != nil && m.int64AsInt32[indicesIdx]
+	if indicesTensor == nil && !idxIsGPUInt32 {
 		return false, nil
 	}
 
@@ -2817,6 +2824,111 @@ func (m *metalEvaluation) tryGather(e *evaluation, step operators.Step) (handled
 
 	if outer <= 0 || axisDim <= 0 || inner <= 0 {
 		return false, nil
+	}
+
+	if idxIsGPUInt32 {
+		numIndices := metalShapeElements(indicesShape)
+		if outer != 1 || numIndices <= 0 || axisDim > math.MaxInt32 || numIndices*inner > math.MaxInt32 {
+			return false, nil
+		}
+
+		if err = m.validateAndReserve(e, outShape); err != nil {
+			return true, err
+		}
+
+		var (
+			data    *gpu.Tensor
+			data2D  *gpu.Tensor
+			idxSrc  = m.values[indicesIdx]
+			idxCol  *gpu.Tensor
+			idx2D   *gpu.Tensor
+			idxRoot *gpu.Tensor
+			dst     *gpu.Tensor
+			dstRoot *gpu.Tensor
+			dst2D   *gpu.Tensor
+		)
+
+		if data, err = m.ensureDeviceInput(e, dataIdx); err != nil {
+			return true, err
+		}
+
+		dstDType := gpu.Float32
+		if isDataInt32 {
+			dstDType = gpu.Int32
+		} else if m.activationDType() == gpu.Float16 && data.DType() == gpu.Float16 {
+			dstDType = gpu.Float16
+		}
+
+		if dst, dstRoot, err = m.acquireBufferForDType(dstDType, outShape); err != nil {
+			return true, fmt.Errorf("allocate Metal Gather destination: %w", err)
+		}
+
+		data2DShape := []int64{axisDim, inner}
+		if slices.Equal(data.Shape(), data2DShape) {
+			data2D = data
+		} else {
+			if data2D, err = data.View(data2DShape); err != nil {
+				m.releaseBuffer(dstRoot)
+				return true, fmt.Errorf("create Metal Gather data view: %w", err)
+			}
+
+			m.views = append(m.views, data2D)
+		}
+
+		idxColShape := []int64{numIndices, 1}
+		if slices.Equal(idxSrc.Shape(), idxColShape) {
+			idxCol = idxSrc
+		} else {
+			if idxCol, err = idxSrc.View(idxColShape); err != nil {
+				m.releaseBuffer(dstRoot)
+				return true, fmt.Errorf("create Metal Gather index view: %w", err)
+			}
+
+			m.views = append(m.views, idxCol)
+		}
+
+		dst2DShape := []int64{numIndices, inner}
+		if slices.Equal(dst.Shape(), dst2DShape) {
+			dst2D = dst
+		} else {
+			if dst2D, err = dst.View(dst2DShape); err != nil {
+				m.releaseBuffer(dstRoot)
+				return true, fmt.Errorf("create Metal Gather destination view: %w", err)
+			}
+
+			m.views = append(m.views, dst2D)
+		}
+
+		if err = m.ensureScope(); err != nil {
+			m.releaseBuffer(dstRoot)
+			return true, err
+		}
+
+		if inner == 1 {
+			idx2D = idxCol
+		} else {
+			if idx2D, idxRoot, err = m.acquireBufferForDType(gpu.Int32, dst2DShape); err != nil {
+				m.releaseBuffer(dstRoot)
+				return true, fmt.Errorf("allocate Metal Gather tiled indices: %w", err)
+			}
+
+			defer m.releaseBuffer(idxRoot)
+			if err = m.scope.Tile(idxCol, idx2D, []int64{1, inner}); err != nil {
+				m.releaseBuffer(dstRoot)
+				return true, fmt.Errorf("encode Metal Gather index tile: %w", err)
+			}
+		}
+
+		if err = m.scope.GatherElements(data2D, idx2D, dst2D, 0); err != nil {
+			m.releaseBuffer(dstRoot)
+			return true, fmt.Errorf("encode Metal Gather GatherElements: %w", err)
+		}
+
+		if isDataInt32 {
+			return true, m.publishInt64AsInt32(e, step.Outputs[0], dst, dstRoot, outShape)
+		}
+
+		return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
 	}
 
 	var rawIndices []int64
@@ -2878,7 +2990,9 @@ func (m *metalEvaluation) tryGather(e *evaluation, step operators.Step) (handled
 	}
 
 	dstDType := gpu.Float32
-	if m.activationDType() == gpu.Float16 && data.DType() == gpu.Float16 {
+	if isDataInt32 {
+		dstDType = gpu.Int32
+	} else if m.activationDType() == gpu.Float16 && data.DType() == gpu.Float16 {
 		dstDType = gpu.Float16
 	}
 
@@ -2914,6 +3028,10 @@ func (m *metalEvaluation) tryGather(e *evaluation, step operators.Step) (handled
 
 	if err = m.scope.GatherRows(data2D, rows, dst2D); err != nil {
 		return true, fmt.Errorf("encode Metal GatherRows: %w", err)
+	}
+
+	if isDataInt32 {
+		return true, m.publishInt64AsInt32(e, step.Outputs[0], dst, dstRoot, outShape)
 	}
 
 	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
@@ -3955,10 +4073,11 @@ func (m *metalEvaluation) tryConcat(e *evaluation, step operators.Step) (handled
 	}
 
 	var (
-		rank         int
-		axis         int
-		outShape     []int64
-		nonEmptyIdxs []int
+		rank           int
+		axis           int
+		outShape       []int64
+		nonEmptyIdxs   []int
+		isInt64AsInt32 bool
 	)
 
 	for slot, idx := range step.Inputs {
@@ -3972,7 +4091,15 @@ func (m *metalEvaluation) tryConcat(e *evaluation, step operators.Step) (handled
 		)
 
 		inType, inShape = m.valueMeta(e, idx)
-		if inType != Float32 || len(inShape) == 0 || len(inShape) > 6 {
+		if slot == 0 {
+			isInt64AsInt32 = inType == Int64
+		}
+
+		if isInt64AsInt32 {
+			if inType != Int64 || len(inShape) == 0 || len(inShape) > 6 {
+				return false, nil
+			}
+		} else if inType != Float32 || len(inShape) == 0 || len(inShape) > 6 {
 			return false, nil
 		}
 
@@ -4006,6 +4133,10 @@ func (m *metalEvaluation) tryConcat(e *evaluation, step operators.Step) (handled
 				return false, nil
 			}
 
+			if isInt64AsInt32 && (m.values[idx] == nil || !m.int64AsInt32[idx]) {
+				return false, nil
+			}
+
 			nonEmptyIdxs = append(nonEmptyIdxs, idx)
 		}
 	}
@@ -4026,14 +4157,18 @@ func (m *metalEvaluation) tryConcat(e *evaluation, step operators.Step) (handled
 	}
 
 	target := inputs[0].DType()
-	if m.stepActivationDType(step.Index) == gpu.Float32 || (target != gpu.Float16 && target != gpu.Float32) {
-		target = gpu.Float32
-	}
-
-	for _, in := range inputs[1:] {
-		if in.DType() != target {
+	if isInt64AsInt32 {
+		target = gpu.Int32
+	} else {
+		if m.stepActivationDType(step.Index) == gpu.Float32 || (target != gpu.Float16 && target != gpu.Float32) {
 			target = gpu.Float32
-			break
+		}
+
+		for _, in := range inputs[1:] {
+			if in.DType() != target {
+				target = gpu.Float32
+				break
+			}
 		}
 	}
 
@@ -4073,6 +4208,10 @@ func (m *metalEvaluation) tryConcat(e *evaluation, step operators.Step) (handled
 	if err != nil {
 		m.releaseBuffer(dstRoot)
 		return true, fmt.Errorf("encode Metal Concat: %w", err)
+	}
+
+	if isInt64AsInt32 {
+		return true, m.publishInt64AsInt32(e, step.Outputs[0], dst, dstRoot, outShape)
 	}
 
 	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
@@ -4124,6 +4263,48 @@ func (m *metalEvaluation) tryExpand(e *evaluation, step operators.Step) (handled
 
 	if err = m.validateAndReserve(e, outShape); err != nil {
 		return true, err
+	}
+
+	if isInt64 && m.values[dataIdx] != nil && m.int64AsInt32[dataIdx] {
+		src := m.values[dataIdx]
+		paddedShape := make([]int64, len(outShape))
+		pad := len(outShape) - len(dataShape)
+		for i := range pad {
+			paddedShape[i] = 1
+		}
+		copy(paddedShape[pad:], dataShape)
+
+		srcView := src
+		if !slices.Equal(src.Shape(), paddedShape) {
+			if srcView, err = src.View(paddedShape); err != nil {
+				return true, fmt.Errorf("create Metal Expand int32 view: %w", err)
+			}
+			m.views = append(m.views, srcView)
+		}
+
+		repeats := make([]int64, len(outShape))
+		for d := range outShape {
+			repeats[d] = outShape[d] / paddedShape[d]
+		}
+
+		dst, dstRoot, err := m.acquireBufferForDType(gpu.Int32, outShape)
+		if err != nil {
+			return true, fmt.Errorf("allocate Metal Expand int32 destination: %w", err)
+		}
+		if err = m.ensureScope(); err != nil {
+			m.releaseBuffer(dstRoot)
+			return true, err
+		}
+		if allRepeatsOne(repeats) {
+			err = m.scope.Copy(srcView, dst)
+		} else {
+			err = m.scope.Tile(srcView, dst, repeats)
+		}
+		if err != nil {
+			m.releaseBuffer(dstRoot)
+			return true, fmt.Errorf("encode Metal Expand int32: %w", err)
+		}
+		return true, m.publishInt64AsInt32(e, step.Outputs[0], dst, dstRoot, outShape)
 	}
 
 	var (
@@ -5300,7 +5481,8 @@ func (m *metalEvaluation) trySlice(e *evaluation, step operators.Step) (handled 
 	)
 
 	dataType, inShape = m.valueMeta(e, dataIdx)
-	if dataType != Float32 || len(inShape) == 0 || !validGPUShape(inShape) {
+	isInt64AsInt32 := dataType == Int64 && m.values[dataIdx] != nil && m.int64AsInt32[dataIdx]
+	if (dataType != Float32 && !isInt64AsInt32) || len(inShape) == 0 || !validGPUShape(inShape) {
 		return false, nil
 	}
 
@@ -5321,6 +5503,9 @@ func (m *metalEvaluation) trySlice(e *evaluation, step operators.Step) (handled 
 	)
 
 	target := m.stepActivationDType(step.Index)
+	if isInt64AsInt32 {
+		target = gpu.Int32
+	}
 	if input, err = m.ensureDeviceInput(e, dataIdx); err != nil {
 		return true, err
 	}
@@ -5345,6 +5530,10 @@ func (m *metalEvaluation) trySlice(e *evaluation, step operators.Step) (handled 
 			return true, fmt.Errorf("encode Metal Slice copy: %w", err)
 		}
 
+		if isInt64AsInt32 {
+			return true, m.publishInt64AsInt32(e, step.Outputs[0], dst, dstRoot, outShape)
+		}
+
 		return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
 	}
 
@@ -5352,6 +5541,10 @@ func (m *metalEvaluation) trySlice(e *evaluation, step operators.Step) (handled 
 		if err = m.scope.SliceAxis(input, dst, ax, int(start), int(stepVal)); err != nil {
 			m.releaseBuffer(dstRoot)
 			return true, fmt.Errorf("encode Metal SliceAxis: %w", err)
+		}
+
+		if isInt64AsInt32 {
+			return true, m.publishInt64AsInt32(e, step.Outputs[0], dst, dstRoot, outShape)
 		}
 
 		return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
@@ -5390,6 +5583,10 @@ func (m *metalEvaluation) trySlice(e *evaluation, step operators.Step) (handled 
 	if err = m.scope.GatherRows(inView, rows, outView); err != nil {
 		m.releaseBuffer(dstRoot)
 		return true, fmt.Errorf("encode Metal Slice GatherRows: %w", err)
+	}
+
+	if isInt64AsInt32 {
+		return true, m.publishInt64AsInt32(e, step.Outputs[0], dst, dstRoot, outShape)
 	}
 
 	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
@@ -6033,17 +6230,26 @@ func (m *metalEvaluation) ensureDeviceInput(e *evaluation, valueIndex int) (out 
 		return weight, nil
 	}
 
-	host := e.storage.values[valueIndex]
-	if host == nil {
-		return nil, fmt.Errorf("%w: missing value %d for Metal upload", ErrInvalidModel, valueIndex)
-	}
+	var (
+		values []float32
+		shape  []int64
+	)
+	if e.storage.borrowedF32 != nil && e.storage.borrowedF32[valueIndex] != nil {
+		b := e.storage.borrowedF32[valueIndex]
+		values = b.values
+		shape = b.shapeSlice()
+	} else {
+		host := e.storage.values[valueIndex]
+		if host == nil {
+			return nil, fmt.Errorf("%w: missing value %d for Metal upload", ErrInvalidModel, valueIndex)
+		}
 
-	var values []float32
-	if values, err = host.Float32Values(); err != nil {
-		return nil, fmt.Errorf("read host input for Metal upload: %w", err)
-	}
+		if values, err = host.Float32Values(); err != nil {
+			return nil, fmt.Errorf("read host input for Metal upload: %w", err)
+		}
 
-	shape := host.Shape()
+		shape = host.Shape()
+	}
 	uploadShape := shape
 	if len(uploadShape) == 0 {
 		uploadShape = []int64{1}
@@ -6066,7 +6272,12 @@ func (m *metalEvaluation) ensureDeviceInput(e *evaluation, valueIndex int) (out 
 		return nil, fmt.Errorf("allocate Metal input buffer: %w", err)
 	}
 
-	if err = out.UploadFloat32As(values); err != nil {
+	if target == gpu.Float32 {
+		err = out.Upload(values)
+	} else {
+		err = out.UploadFloat32As(values)
+	}
+	if err != nil {
 		m.releaseBuffer(root)
 		return nil, fmt.Errorf("upload host input to Metal: %w", err)
 	}
@@ -6240,6 +6451,13 @@ func (m *metalEvaluation) materializeInputs(e *evaluation, step operators.Step) 
 			continue
 		}
 
+		if e.storage.borrowedF32 != nil && e.storage.borrowedF32[valueIndex] != nil {
+			if _, err = e.ensureHostTensor(valueIndex); err != nil {
+				return err
+			}
+			continue
+		}
+
 		isDeferred := false
 		if m.deferredTransposes != nil {
 			_, isDeferred = m.deferredTransposes[valueIndex]
@@ -6376,6 +6594,10 @@ func (m *metalEvaluation) valueMeta(e *evaluation, valueIndex int) (dataType Dat
 
 	if e.storage.values[valueIndex] != nil {
 		return e.storage.values[valueIndex].DataType(), e.storage.values[valueIndex].Shape()
+	}
+
+	if e.storage.borrowedF32 != nil && e.storage.borrowedF32[valueIndex] != nil {
+		return Float32, e.storage.borrowedF32[valueIndex].shapeSlice()
 	}
 
 	if e.storage.ext != nil && !e.storage.ext[valueIndex].isZero() {

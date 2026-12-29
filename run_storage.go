@@ -23,6 +23,9 @@ func (s *runStorage) reset(lifetimes *valueLifetimes, budget *runBudget) {
 	if len(s.ext) > 0 {
 		clear(s.ext)
 	}
+	if len(s.borrowedF32) > 0 {
+		clear(s.borrowedF32)
+	}
 	if len(s.shared) > 0 {
 		clear(s.shared)
 	}
@@ -41,6 +44,7 @@ type runStorage struct {
 	budget       *runBudget
 	values       []*tensor.Tensor
 	ext          []extValue
+	borrowedF32  []*borrowedFloat32
 	shared       []bool
 	free         *tensor.Tensor
 	reuses       int
@@ -63,6 +67,14 @@ func (s *runStorage) setExt(index int, value extValue) {
 	}
 
 	s.ext[index] = value
+}
+
+func (s *runStorage) setBorrowedF32(index int, value *borrowedFloat32) {
+	if s.borrowedF32 == nil {
+		s.borrowedF32 = make([]*borrowedFloat32, len(s.values))
+	}
+
+	s.borrowedF32[index] = value
 }
 
 func (s *runStorage) destination(dataType DataType, shape []int64, bytes, workspace int64) (out *tensor.Tensor, err error) {
@@ -118,11 +130,18 @@ func (s *runStorage) after(position int) {
 		if s.ext != nil {
 			retiredExt = s.ext[owner]
 		}
+		var retiredBorrowed *borrowedFloat32
+		if s.borrowedF32 != nil {
+			retiredBorrowed = s.borrowedF32[owner]
+		}
 
 		for _, index := range s.lifetimes.members[owner] {
 			s.values[index] = nil
 			if s.ext != nil {
 				s.ext[index] = extValue{}
+			}
+			if s.borrowedF32 != nil {
+				s.borrowedF32[index] = nil
 			}
 			if s.shared != nil {
 				s.shared[index] = false
@@ -134,6 +153,8 @@ func (s *runStorage) after(position int) {
 			if !isShared {
 				retiredExt.recycle()
 			}
+		} else if retiredBorrowed != nil && retired == nil {
+			s.budget.release(retiredBorrowed.byteSize())
 		}
 	}
 }

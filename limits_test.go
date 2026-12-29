@@ -57,6 +57,12 @@ func TestLargeModelLimitsAndOptions(t *testing.T) {
 	if normalized != large {
 		t.Fatalf("LargeModelLimits() had uninitialized fields: got %+v, normalized %+v", large, normalized)
 	}
+	if large.MaxLiveBytes != 4<<30 {
+		t.Fatalf("LargeModelLimits().MaxLiveBytes = %d, want %d", large.MaxLiveBytes, int64(4<<30))
+	}
+	if large.MaxWorkspaceBytes != 2<<30 {
+		t.Fatalf("LargeModelLimits().MaxWorkspaceBytes = %d, want %d", large.MaxWorkspaceBytes, int64(2<<30))
+	}
 	defaults, err := (Limits{}).normalized()
 	if err != nil {
 		t.Fatalf("default normalized: %v", err)

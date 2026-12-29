@@ -2,6 +2,7 @@ package onnx
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/GopherML/neuralnetwork/gpu"
 	"github.com/GopherML/neuralnetwork/tensor"
@@ -212,11 +213,80 @@ func (m *metalEvaluation) tryGridSample(e *evaluation, step operators.Step) (han
 	})
 }
 
+func (m *metalEvaluation) ensureIntAsInt32(e *evaluation, valueIndex int) (out *gpu.Tensor, ok bool, err error) {
+	if m.values[valueIndex] != nil {
+		return m.values[valueIndex], m.int64AsInt32[valueIndex] || m.values[valueIndex].DType() == gpu.Int32, nil
+	}
+
+	var (
+		shape   []int64
+		i32Vals []int32
+		isInt64 bool
+	)
+
+	if host := e.storage.values[valueIndex]; host != nil && host.DataType() == Int64 {
+		isInt64 = true
+		shape = host.Shape()
+		if len(shape) > 0 && !validGPUShape(shape) {
+			return nil, false, nil
+		}
+		var i64Vals []int64
+		if i64Vals, err = host.Int64Values(); err != nil {
+			return nil, false, nil
+		}
+		i32Vals = make([]int32, len(i64Vals))
+		for i, v := range i64Vals {
+			if v < math.MinInt32 || v > math.MaxInt32 {
+				return nil, false, nil
+			}
+			i32Vals[i] = int32(v)
+		}
+	} else if e.storage.ext != nil && e.storage.ext[valueIndex].int32s != nil {
+		it := e.storage.ext[valueIndex].int32s
+		shape = it.shapeCopy()
+		if len(shape) > 0 && !validGPUShape(shape) {
+			return nil, false, nil
+		}
+		i32Vals = it.values
+	} else {
+		return nil, false, nil
+	}
+
+	uploadShape := normalizeUploadShape(shape)
+	var root *gpu.Tensor
+	if out, root, err = m.acquireUploadBufferForDType(gpu.Int32, uploadShape); err != nil {
+		return nil, false, fmt.Errorf("allocate Metal int32 index buffer: %w", err)
+	}
+	if err = out.UploadInt32(i32Vals); err != nil {
+		m.releaseBuffer(root)
+		return nil, false, fmt.Errorf("upload host int32 indices to Metal: %w", err)
+	}
+
+	m.values[valueIndex] = out
+	m.roots[valueIndex] = root
+	m.shapes[valueIndex] = shape
+	if isInt64 {
+		m.int64AsInt32[valueIndex] = true
+	}
+	m.stats.HostUploads++
+	return out, true, nil
+}
+
 func (m *metalEvaluation) tryGatherElements(e *evaluation, step operators.Step) (handled bool, err error) {
 	dataIdx, idxIdx := step.Inputs[0], step.Inputs[1]
 	dataType, dataShape := m.valueMeta(e, dataIdx)
 	idxType, idxShape := m.valueMeta(e, idxIdx)
-	outShape, axis, ok := planGatherElements(step, dataType, dataShape, idxType, idxShape, m.values[idxIdx] != nil && m.int64AsInt32[idxIdx])
+	idxIsGPUInt32 := m.values[idxIdx] != nil && (m.int64AsInt32[idxIdx] || m.values[idxIdx].DType() == gpu.Int32)
+	if !idxIsGPUInt32 && m.values[idxIdx] == nil && (idxType == Int64 || idxType == Int32) {
+		if _, _, eligible := planGatherElements(step, dataType, dataShape, idxType, idxShape, true); eligible {
+			var ok bool
+			if _, ok, err = m.ensureIntAsInt32(e, idxIdx); err != nil {
+				return true, err
+			}
+			idxIsGPUInt32 = ok
+		}
+	}
+	outShape, axis, ok := planGatherElements(step, dataType, dataShape, idxType, idxShape, idxIsGPUInt32)
 	if !ok {
 		return false, nil
 	}
