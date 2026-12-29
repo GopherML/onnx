@@ -1204,11 +1204,13 @@ func (m *metalEvaluation) tryEinsum(e *evaluation, step operators.Step) (handled
 		if vErr != nil {
 			return true, vErr
 		}
+		m.views = append(m.views, a2D)
 
 		b2D, vErr := bReady.View([]int64{kProd, nProd})
 		if vErr != nil {
 			return true, vErr
 		}
+		m.views = append(m.views, b2D)
 
 		if cBuf, cRoot, err = m.acquireBufferForDType(target, []int64{mProd, nProd}); err != nil {
 			return true, err
@@ -1223,11 +1225,13 @@ func (m *metalEvaluation) tryEinsum(e *evaluation, step operators.Step) (handled
 		if vErr != nil {
 			return true, vErr
 		}
+		m.views = append(m.views, a3D)
 
 		b3D, vErr := bReady.View([]int64{bProd, kProd, nProd})
 		if vErr != nil {
 			return true, vErr
 		}
+		m.views = append(m.views, b3D)
 
 		if cBuf, cRoot, err = m.acquireBufferForDType(target, []int64{bProd, mProd, nProd}); err != nil {
 			return true, err
@@ -1244,6 +1248,7 @@ func (m *metalEvaluation) tryEinsum(e *evaluation, step operators.Step) (handled
 		m.releaseBuffer(cRoot)
 		return true, vErr
 	}
+	m.views = append(m.views, cView)
 
 	if isIdentityPerm(outPerm) {
 		return true, m.publishGPUValue(e, step.Outputs[0], cView, cRoot, resolved.OutShape)

@@ -39,3 +39,15 @@ jobs:
           go test ./internal/decode -run '^$' -fuzz '^FuzzTensorDecode$' -fuzztime=3s -parallel=2
           go test ./internal/graph -run '^$' -fuzz '^FuzzGraphReferences$' -fuzztime=3s -parallel=2
           go test . -run '^$' -fuzz '^FuzzShapeAttributePlanning$' -fuzztime=3s -parallel=2
+
+  vulkan-lavapipe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Mesa Vulkan lavapipe ICD
+        run: sudo apt-get update && sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
+      - name: Test Vulkan (lavapipe)
+        run: CGO_ENABLED=1 go test -tags=vulkan -count=1 ./...
