@@ -8,7 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/GopherML/onnx"
 	"github.com/GopherML/onnx/internal/onnxpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -365,6 +367,77 @@ func Test_Run_MissingModelFlag(t *testing.T) {
 	err := run(nil, &stdout, &stderr)
 	if err == nil || !strings.Contains(err.Error(), "-model") {
 		t.Fatalf("run(nil) error = %v, want -model error", err)
+	}
+}
+
+func Test_Run_FlagsAndSyntheticBenchmark(t *testing.T) {
+	modelPath := filepath.Join("..", "..", "testdata", "profile", "identity.onnx")
+
+	// Device parsing matrix including auto fallback and auto hit.
+	for _, tc := range []struct {
+		name  string
+		probe func() (onnx.Device, bool)
+		want  onnx.Device
+	}{
+		{name: "", want: onnx.DeviceCPU},
+		{name: "cpu", want: onnx.DeviceCPU},
+		{name: "metal", want: onnx.DeviceMetal},
+		{name: "vulkan", want: onnx.DeviceVulkan},
+		{name: "gpu", want: onnx.DeviceGPU},
+		{name: "auto", probe: func() (onnx.Device, bool) { return onnx.DeviceCPU, false }, want: onnx.DeviceCPU},
+		{name: "auto", probe: func() (onnx.Device, bool) { return onnx.DeviceVulkan, true }, want: onnx.DeviceVulkan},
+	} {
+		got, err := resolveDevice(tc.name, tc.probe)
+		if err != nil || got != tc.want {
+			t.Fatalf("resolveDevice(%q) = (%v, %v), want %v", tc.name, got, err, tc.want)
+		}
+	}
+
+	// Precision parsing.
+	if wp, ap, label, err := parsePrecision("fp32"); err != nil || wp != onnx.WeightFloat32 || ap != onnx.ActivationFloat32 || label != "fp32" {
+		t.Fatalf("parsePrecision(fp32) = (%v, %v, %q, %v)", wp, ap, label, err)
+	}
+
+	if wp, ap, label, err := parsePrecision("fp16"); err != nil || wp != onnx.WeightFloat16 || ap != onnx.ActivationFloat16 || label != "fp16" {
+		t.Fatalf("parsePrecision(fp16) = (%v, %v, %q, %v)", wp, ap, label, err)
+	}
+
+	if _, _, _, err := parsePrecision("bf16"); err == nil || !strings.Contains(err.Error(), "-precision") {
+		t.Fatalf("parsePrecision(bf16) err = %v, want -precision error", err)
+	}
+
+	// Invalid warmup / iters / precision flags.
+	var stdout, stderr bytes.Buffer
+	for _, args := range [][]string{
+		{"-model", modelPath, "-warmup", "-1"},
+		{"-model", modelPath, "-iters", "0"},
+		{"-model", modelPath, "-precision", "int8"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if err := run(args, &stdout, &stderr); err == nil {
+			t.Fatalf("run(%v) expected error", args)
+		}
+	}
+
+	// Synthetic benchmark mode without -golden.
+	stdout.Reset()
+	stderr.Reset()
+	if err := run([]string{"-model", modelPath, "-device", "auto", "-precision", "fp32", "-warmup", "1", "-iters", "3"}, &stdout, &stderr); err != nil {
+		t.Fatalf("run(synthetic) err = %v (stderr=%s)", err, stderr.String())
+	}
+
+	out := stdout.String()
+	for _, sub := range []string{"--- Synthetic Benchmark", "warmup=1 iters=3", "p50=", "p95="} {
+		if !strings.Contains(out, sub) {
+			t.Fatalf("synthetic output missing %q:\n%s", sub, out)
+		}
+	}
+
+	// Verify latencyPercentiles helper is wired through AnalyzeOptions.
+	p50, p95 := latencyPercentiles([]time.Duration{5 * time.Millisecond, 1 * time.Millisecond, 3 * time.Millisecond})
+	if p50 != 3*time.Millisecond || p95 != 3*time.Millisecond {
+		t.Fatalf("latencyPercentiles = (%s, %s), want (3ms, 3ms)", p50, p95)
 	}
 }
 

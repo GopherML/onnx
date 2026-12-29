@@ -59,6 +59,16 @@ type Analyzer struct {
 	byOp     map[opKey][]capability.Record
 }
 
+// AnalyzeOptions configures device, precision, and benchmark iterations for one diagnostic run.
+type AnalyzeOptions struct {
+	Device              onnx.Device
+	WeightPrecision     onnx.WeightPrecision
+	ActivationPrecision onnx.ActivationPrecision
+	PrecisionLabel      string
+	Warmup              int
+	Iters               int
+}
+
 // AnalyzeFile runs a single-pass diagnostic inspection on modelPath on CPU and optional parity on goldenPath.
 func (a *Analyzer) AnalyzeFile(ctx context.Context, modelPath, goldenPath string) (out *Report, err error) {
 	return a.AnalyzeFileWithDevice(ctx, modelPath, goldenPath, onnx.DeviceCPU)
@@ -66,12 +76,25 @@ func (a *Analyzer) AnalyzeFile(ctx context.Context, modelPath, goldenPath string
 
 // AnalyzeFileWithDevice runs a single-pass diagnostic inspection on modelPath using device and optional parity on goldenPath.
 func (a *Analyzer) AnalyzeFileWithDevice(ctx context.Context, modelPath, goldenPath string, device onnx.Device) (out *Report, err error) {
+	return a.AnalyzeFileWithOptions(ctx, modelPath, goldenPath, AnalyzeOptions{
+		Device:         device,
+		PrecisionLabel: "fp32",
+		Iters:          1,
+	})
+}
+
+// AnalyzeFileWithOptions runs a single-pass diagnostic inspection with device, precision, and benchmark options.
+func (a *Analyzer) AnalyzeFileWithOptions(ctx context.Context, modelPath, goldenPath string, opts AnalyzeOptions) (out *Report, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
-	if !device.Valid() {
-		return nil, fmt.Errorf("invalid execution device %d", device)
+	if !opts.Device.Valid() {
+		return nil, fmt.Errorf("invalid execution device %d", opts.Device)
+	}
+
+	if opts.Iters < 1 {
+		opts.Iters = 1
 	}
 
 	var info os.FileInfo
@@ -82,7 +105,8 @@ func (a *Analyzer) AnalyzeFileWithDevice(ctx context.Context, modelPath, goldenP
 	var report Report
 	report.ModelPath = modelPath
 	report.FileBytes = info.Size()
-	report.Device = device.String()
+	report.Device = opts.Device.String()
+	report.Precision = opts.PrecisionLabel
 
 	var file *os.File
 	if file, err = os.Open(modelPath); err != nil {
@@ -106,7 +130,7 @@ func (a *Analyzer) AnalyzeFileWithDevice(ctx context.Context, modelPath, goldenP
 			Category: "ENVELOPE",
 			Detail:   "top-level GraphProto is missing",
 		})
-		a.attemptLoads(ctx, modelPath, goldenPath, device, &report)
+		a.attemptLoads(ctx, modelPath, goldenPath, opts, &report)
 		return &report, nil
 	}
 
@@ -115,7 +139,7 @@ func (a *Analyzer) AnalyzeFileWithDevice(ctx context.Context, modelPath, goldenP
 	a.seedDeclaredValueInfo(wire.Graph, valueTypes)
 	a.inspectOperators(wire.Graph, valueTypes, &report)
 	a.collectBlockingGaps(&report)
-	a.attemptLoads(ctx, modelPath, goldenPath, device, &report)
+	a.attemptLoads(ctx, modelPath, goldenPath, opts, &report)
 	return &report, nil
 }
 
@@ -693,7 +717,7 @@ func (a *Analyzer) collectBlockingGaps(report *Report) {
 	}
 }
 
-func (a *Analyzer) attemptLoads(ctx context.Context, modelPath, goldenPath string, device onnx.Device, report *Report) {
+func (a *Analyzer) attemptLoads(ctx context.Context, modelPath, goldenPath string, opts AnalyzeOptions, report *Report) {
 	var resolver onnx.ExternalDataResolver
 	if report.ExternalInitializerCount > 0 {
 		dirResolver, resErr := onnx.NewDirectoryResolver(filepath.Dir(modelPath))
@@ -702,7 +726,11 @@ func (a *Analyzer) attemptLoads(ctx context.Context, modelPath, goldenPath strin
 		}
 	}
 
-	execution := onnx.ExecutionOptions{Device: device}
+	execution := onnx.ExecutionOptions{
+		Device:              opts.Device,
+		WeightPrecision:     opts.WeightPrecision,
+		ActivationPrecision: opts.ActivationPrecision,
+	}
 	model, err := onnx.LoadFile(ctx, modelPath, onnx.Options{
 		Execution:    execution,
 		ExternalData: resolver,
@@ -713,12 +741,12 @@ func (a *Analyzer) attemptLoads(ctx context.Context, modelPath, goldenPath strin
 		// TensorDecoder charges encoded + decoded + 2*initializer payloads, and
 		// operator compilation reserves 5 additional graph snapshot multiples.
 		expanded := onnx.Limits{
-			MaxModelBytes:       max(report.FileBytes+1<<20, 64<<20),
-			MaxLoadBytes:        max(report.FileBytes*16+report.InitializerBytes*16+1<<30, 4<<30),
-			MaxInitializerBytes: max(report.InitializerBytes+256<<20, 2<<30),
-			MaxTensorBytes:      max(report.MaxInitializerTensorBytes+64<<20, 512<<20),
-			MaxLiveBytes:        2 << 30,
-			MaxWorkspaceBytes:   1 << 30,
+			MaxModelBytes:       max(report.FileBytes+1<<20, 4<<30),
+			MaxLoadBytes:        max(report.FileBytes*32+report.InitializerBytes*32, 4<<30),
+			MaxInitializerBytes: max(report.InitializerBytes*4+256<<20, 4<<30),
+			MaxTensorBytes:      max(report.MaxInitializerTensorBytes*4+64<<20, 4<<30),
+			MaxLiveBytes:        max(report.FileBytes*32, 4<<30),
+			MaxWorkspaceBytes:   max(report.FileBytes*16, 4<<30),
 		}
 
 		model, err = onnx.LoadFile(ctx, modelPath, onnx.Options{
@@ -742,21 +770,25 @@ func (a *Analyzer) attemptLoads(ctx context.Context, modelPath, goldenPath strin
 	defer func() { _ = model.Close() }()
 
 	if goldenPath == "" {
+		if opts.Warmup > 0 || opts.Iters > 1 {
+			report.Benchmark = runSyntheticBenchmark(ctx, model, report.Inputs, loadMode, opts)
+		}
 		return
 	}
 
 	suite, suiteErr := NewGoldenSuite(goldenPath)
 	if suiteErr != nil {
 		report.Parity = &ParityReport{
-			CasePath: goldenPath,
-			LoadMode: loadMode,
-			Device:   device.String(),
-			Error:    suiteErr.Error(),
+			CasePath:  goldenPath,
+			LoadMode:  loadMode,
+			Device:    opts.Device.String(),
+			Precision: opts.PrecisionLabel,
+			Error:     suiteErr.Error(),
 		}
 		return
 	}
 
-	report.Parity = suite.Verify(ctx, model, loadMode, device.String())
+	report.Parity = suite.VerifyWithOptions(ctx, model, loadMode, opts, opts.Device.String())
 }
 
 func extractValueContract(vi *onnxpb.ValueInfoProto, defaulted bool) (contract ValueContract) {

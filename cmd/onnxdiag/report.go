@@ -86,13 +86,30 @@ type OutputParitySummary struct {
 	Matched     bool
 }
 
-// ParityReport captures golden-reference execution results when a model loads.
+// GPUTelemetry captures execution counters reported by Session.GPUStats().
+type GPUTelemetry struct {
+	Active          bool
+	Backend         string
+	DeviceOps       int
+	HostFallbackOps int
+	ScopeSubmits    int
+	HostUploads     int
+	HostDownloads   int
+}
+
+// ParityReport captures golden-reference or synthetic benchmark execution results when a model loads.
 type ParityReport struct {
 	CasePath        string
 	CaseName        string
 	LoadMode        string
 	Device          string
+	Precision       string
+	Warmup          int
+	Iters           int
 	RunDuration     time.Duration
+	P50Duration     time.Duration
+	P95Duration     time.Duration
+	GPUStats        *GPUTelemetry
 	Matched         bool
 	OutputSummaries []OutputParitySummary
 	Error           string
@@ -102,6 +119,7 @@ type ParityReport struct {
 type Report struct {
 	ModelPath                 string
 	Device                    string
+	Precision                 string
 	FileBytes                 int64
 	IRVersion                 int64
 	ProducerName              string
@@ -128,6 +146,7 @@ type Report struct {
 	LoadSucceeded             bool
 	ExpandedLoadSucceeded     bool
 	Parity                    *ParityReport
+	Benchmark                 *ParityReport
 }
 
 // Render writes a human-readable structured diagnostic report to w.
@@ -270,7 +289,12 @@ func (r *Report) writeBlockers(b *strings.Builder) {
 }
 
 func (r *Report) writeLoadAndParity(b *strings.Builder) {
-	fmt.Fprintf(b, "\n--- onnx.LoadFile Attempt (device=%s) ---\n", r.Device)
+	if r.Precision != "" {
+		fmt.Fprintf(b, "\n--- onnx.LoadFile Attempt (device=%s, precision=%s) ---\n", r.Device, r.Precision)
+	} else {
+		fmt.Fprintf(b, "\n--- onnx.LoadFile Attempt (device=%s) ---\n", r.Device)
+	}
+
 	if r.DefaultLoadError == "" {
 		fmt.Fprintf(b, "  default_limits: SUCCESS\n")
 	} else {
@@ -283,22 +307,54 @@ func (r *Report) writeLoadAndParity(b *strings.Builder) {
 		fmt.Fprintf(b, "  expanded_limits: SUCCESS\n")
 	}
 
-	if r.Parity == nil {
+	if r.Parity != nil {
+		fmt.Fprintf(b, "\n--- Golden Parity (%s, case=%s, mode=%s, device=%s) ---\n", r.Parity.CasePath, r.Parity.CaseName, r.Parity.LoadMode, r.Parity.Device)
+		if r.Parity.Error != "" {
+			fmt.Fprintf(b, "  status: ERROR: %s\n", r.Parity.Error)
+		} else {
+			fmt.Fprintf(b, "  matched: %t | latency: %s\n", r.Parity.Matched, r.Parity.RunDuration)
+			writeBenchmarkMetrics(b, r.Parity)
+			writeGPUTelemetry(b, r.Parity.GPUStats)
+			for _, out := range r.Parity.OutputSummaries {
+				fmt.Fprintf(b, "  - %s (%s %v elems=%d): matched=%t exact=%t max_abs=%.6g mean_abs=%.6g max_rel=%.6g\n",
+					out.Name, out.DataType, out.Shape, out.Elements, out.Matched, out.ExactMatch,
+					out.MaxAbsDiff, out.MeanAbsDiff, out.MaxRelDiff)
+			}
+		}
+	}
+
+	if r.Benchmark != nil {
+		fmt.Fprintf(b, "\n--- Synthetic Benchmark (mode=%s, device=%s, precision=%s) ---\n", r.Benchmark.LoadMode, r.Benchmark.Device, r.Benchmark.Precision)
+		if r.Benchmark.Error != "" {
+			fmt.Fprintf(b, "  status: ERROR: %s\n", r.Benchmark.Error)
+			return
+		}
+
+		fmt.Fprintf(b, "  latency: %s\n", r.Benchmark.RunDuration)
+		writeBenchmarkMetrics(b, r.Benchmark)
+		writeGPUTelemetry(b, r.Benchmark.GPUStats)
+	}
+}
+
+func writeBenchmarkMetrics(b *strings.Builder, p *ParityReport) {
+	if p == nil || (p.Warmup == 0 && p.Iters <= 1) {
 		return
 	}
 
-	fmt.Fprintf(b, "\n--- Golden Parity (%s, case=%s, mode=%s, device=%s) ---\n", r.Parity.CasePath, r.Parity.CaseName, r.Parity.LoadMode, r.Parity.Device)
-	if r.Parity.Error != "" {
-		fmt.Fprintf(b, "  status: ERROR: %s\n", r.Parity.Error)
+	fmt.Fprintf(b, "  benchmark: warmup=%d iters=%d p50=%s p95=%s\n", p.Warmup, p.Iters, p.P50Duration, p.P95Duration)
+}
+
+func writeGPUTelemetry(b *strings.Builder, stats *GPUTelemetry) {
+	if stats == nil || !stats.Active {
 		return
 	}
 
-	fmt.Fprintf(b, "  matched: %t | latency: %s\n", r.Parity.Matched, r.Parity.RunDuration)
-	for _, out := range r.Parity.OutputSummaries {
-		fmt.Fprintf(b, "  - %s (%s %v elems=%d): matched=%t exact=%t max_abs=%.6g mean_abs=%.6g max_rel=%.6g\n",
-			out.Name, out.DataType, out.Shape, out.Elements, out.Matched, out.ExactMatch,
-			out.MaxAbsDiff, out.MeanAbsDiff, out.MaxRelDiff)
+	if stats.Backend != "" {
+		fmt.Fprintf(b, "  gpu_backend: %s (active=%t)\n", stats.Backend, stats.Active)
 	}
+
+	fmt.Fprintf(b, "  gpu_stats: scope_submits=%d device_ops=%d host_fallback_ops=%d uploads=%d downloads=%d\n",
+		stats.ScopeSubmits, stats.DeviceOps, stats.HostFallbackOps, stats.HostUploads, stats.HostDownloads)
 }
 
 func formatShape(contract ValueContract) (out string) {

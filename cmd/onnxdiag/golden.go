@@ -57,11 +57,23 @@ type GoldenSuite struct {
 
 // Verify runs model on the golden inputs and compares outputs against expected values.
 func (g *GoldenSuite) Verify(ctx context.Context, model *onnx.Model, loadMode, device string) (report *ParityReport) {
+	return g.VerifyWithOptions(ctx, model, loadMode, AnalyzeOptions{
+		Device:         onnx.DeviceCPU,
+		PrecisionLabel: "fp32",
+		Iters:          1,
+	}, device)
+}
+
+// VerifyWithOptions runs model with warmup/benchmark options and compares outputs against expected values.
+func (g *GoldenSuite) VerifyWithOptions(ctx context.Context, model *onnx.Model, loadMode string, opts AnalyzeOptions, device string) (report *ParityReport) {
 	var out ParityReport
 	out.CasePath = g.path
 	out.CaseName = g.Case
 	out.LoadMode = loadMode
 	out.Device = device
+	out.Precision = opts.PrecisionLabel
+	out.Warmup = opts.Warmup
+	out.Iters = max(opts.Iters, 1)
 	if model == nil {
 		out.Error = "model is nil"
 		return &out
@@ -89,14 +101,16 @@ func (g *GoldenSuite) Verify(ctx context.Context, model *onnx.Model, loadMode, d
 		feed[entry.Name] = t
 	}
 
-	start := time.Now()
 	var results []onnx.NamedTensor
-	if results, err = session.Run(ctx, feed, onnx.RunOptions{}); err != nil {
-		out.Error = fmt.Sprintf("session.Run: %v", err)
+	var samples []time.Duration
+	if results, samples, err = runTimedIterations(ctx, session, feed, opts.Warmup, out.Iters); err != nil {
+		out.Error = err.Error()
 		return &out
 	}
 
-	out.RunDuration = time.Since(start)
+	out.RunDuration = samples[len(samples)-1]
+	out.P50Duration, out.P95Duration = latencyPercentiles(samples)
+	out.GPUStats = captureGPUTelemetry(session, device)
 
 	byName := make(map[string]*onnx.Tensor, len(results))
 	for _, named := range results {
@@ -126,6 +140,160 @@ func (g *GoldenSuite) Verify(ctx context.Context, model *onnx.Model, loadMode, d
 
 	out.Matched = allMatched
 	return &out
+}
+
+func runSyntheticBenchmark(ctx context.Context, model *onnx.Model, inputs []ValueContract, loadMode string, opts AnalyzeOptions) (report *ParityReport) {
+	device := opts.Device.String()
+	out := &ParityReport{
+		CaseName:  "synthetic_zero",
+		LoadMode:  loadMode,
+		Device:    device,
+		Precision: opts.PrecisionLabel,
+		Warmup:    opts.Warmup,
+		Iters:     max(opts.Iters, 1),
+	}
+	if model == nil {
+		out.Error = "model is nil"
+		return out
+	}
+
+	feed, err := buildSyntheticInputs(inputs)
+	if err != nil {
+		out.Error = fmt.Sprintf("build synthetic inputs: %v", err)
+		return out
+	}
+
+	session, err := model.NewSession()
+	if err != nil {
+		out.Error = fmt.Sprintf("new session: %v", err)
+		return out
+	}
+	defer func() { _ = session.Close() }()
+
+	var samples []time.Duration
+	if _, samples, err = runTimedIterations(ctx, session, feed, opts.Warmup, out.Iters); err != nil {
+		out.Error = err.Error()
+		return out
+	}
+
+	out.RunDuration = samples[len(samples)-1]
+	out.P50Duration, out.P95Duration = latencyPercentiles(samples)
+	out.GPUStats = captureGPUTelemetry(session, device)
+	out.Matched = true
+	return out
+}
+
+func runTimedIterations(ctx context.Context, session *onnx.Session, feed map[string]*onnx.Tensor, warmup, iters int) (last []onnx.NamedTensor, samples []time.Duration, err error) {
+	for i := 0; i < warmup; i++ {
+		if _, err = session.Run(ctx, feed, onnx.RunOptions{}); err != nil {
+			return nil, nil, fmt.Errorf("session.Run: %w", err)
+		}
+	}
+
+	samples = make([]time.Duration, 0, iters)
+	for i := 0; i < iters; i++ {
+		start := time.Now()
+		last, err = session.Run(ctx, feed, onnx.RunOptions{})
+		if err != nil {
+			return nil, nil, fmt.Errorf("session.Run: %w", err)
+		}
+
+		samples = append(samples, time.Since(start))
+	}
+
+	return last, samples, nil
+}
+
+func latencyPercentiles(samples []time.Duration) (p50, p95 time.Duration) {
+	if len(samples) == 0 {
+		return 0, 0
+	}
+
+	sorted := slices.Clone(samples)
+	slices.Sort(sorted)
+	p50Idx := (len(sorted) - 1) * 50 / 100
+	p95Idx := (len(sorted) - 1) * 95 / 100
+	return sorted[p50Idx], sorted[p95Idx]
+}
+
+func captureGPUTelemetry(session *onnx.Session, backend string) (out *GPUTelemetry) {
+	stats, err := session.GPUStats()
+	if err != nil || !stats.Active {
+		return nil
+	}
+
+	return &GPUTelemetry{
+		Active:          stats.Active,
+		Backend:         backend,
+		DeviceOps:       stats.DeviceOps,
+		HostFallbackOps: stats.HostFallbackOps,
+		ScopeSubmits:    stats.ScopeSubmits,
+		HostUploads:     stats.HostUploads,
+		HostDownloads:   stats.HostDownloads,
+	}
+}
+
+func buildSyntheticInputs(contracts []ValueContract) (feed map[string]*onnx.Tensor, err error) {
+	feed = make(map[string]*onnx.Tensor, len(contracts))
+	for _, contract := range contracts {
+		if contract.Defaulted {
+			continue
+		}
+
+		if !contract.ShapeKnown {
+			return nil, fmt.Errorf("input %q has unknown rank", contract.Name)
+		}
+
+		shape := make([]int64, len(contract.Dimensions))
+		for axis, dim := range contract.Dimensions {
+			if dim.Kind == "fixed" && dim.Value > 0 {
+				shape[axis] = dim.Value
+				continue
+			}
+
+			if axis == 0 {
+				shape[axis] = 1
+				continue
+			}
+
+			return nil, fmt.Errorf("input %q has dynamic non-leading axis %d", contract.Name, axis)
+		}
+
+		dt, ok := onnxDataTypeFromName(contract.DataType)
+		if !ok {
+			return nil, fmt.Errorf("input %q has unsupported synthetic dtype %q", contract.Name, contract.DataType)
+		}
+
+		t, tErr := onnx.NewTensor(dt, shape)
+		if tErr != nil {
+			return nil, fmt.Errorf("allocate synthetic input %q: %w", contract.Name, tErr)
+		}
+
+		feed[contract.Name] = t
+	}
+
+	return feed, nil
+}
+
+func onnxDataTypeFromName(name string) (dt onnx.DataType, ok bool) {
+	switch name {
+	case "float32":
+		return onnx.Float32, true
+	case "float16":
+		return onnx.Float16, true
+	case "int64":
+		return onnx.Int64, true
+	case "int32":
+		return onnx.Int32, true
+	case "int8":
+		return onnx.Int8, true
+	case "uint8":
+		return onnx.Uint8, true
+	case "bool":
+		return onnx.Bool, true
+	default:
+		return 0, false
+	}
 }
 
 func toONNXTensor(entry GoldenTensor) (out *onnx.Tensor, err error) {
