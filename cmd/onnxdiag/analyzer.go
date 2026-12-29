@@ -738,19 +738,8 @@ func (a *Analyzer) attemptLoads(ctx context.Context, modelPath, goldenPath strin
 	loadMode := "default"
 	if err != nil {
 		report.DefaultLoadError = err.Error()
-		// TensorDecoder charges encoded + decoded + 2*initializer payloads, and
-		// operator compilation reserves 5 additional graph snapshot multiples.
-		expanded := onnx.Limits{
-			MaxModelBytes:       max(report.FileBytes+1<<20, 4<<30),
-			MaxLoadBytes:        max(report.FileBytes*32+report.InitializerBytes*32, 4<<30),
-			MaxInitializerBytes: max(report.InitializerBytes*4+256<<20, 4<<30),
-			MaxTensorBytes:      max(report.MaxInitializerTensorBytes*4+64<<20, 4<<30),
-			MaxLiveBytes:        max(report.FileBytes*32, 4<<30),
-			MaxWorkspaceBytes:   max(report.FileBytes*16, 4<<30),
-		}
-
 		model, err = onnx.LoadFile(ctx, modelPath, onnx.Options{
-			Limits:       expanded,
+			Limits:       expandedLimitsForReport(report),
 			Execution:    execution,
 			ExternalData: resolver,
 		})
@@ -767,11 +756,22 @@ func (a *Analyzer) attemptLoads(ctx context.Context, modelPath, goldenPath strin
 	if model == nil {
 		return
 	}
-	defer func() { _ = model.Close() }()
+	defer func() {
+		if model != nil {
+			_ = model.Close()
+		}
+	}()
 
 	if goldenPath == "" {
 		if opts.Warmup > 0 || opts.Iters > 1 {
 			report.Benchmark = runSyntheticBenchmark(ctx, model, report.Inputs, loadMode, opts)
+			if report.Benchmark != nil && isResourceLimitError(report.Benchmark.Error) && loadMode == "default" {
+				if expandedModel, ok := reloadWithExpandedLimits(ctx, modelPath, report, execution, resolver); ok {
+					_ = model.Close()
+					model, loadMode = expandedModel, "expanded"
+					report.Benchmark = runSyntheticBenchmark(ctx, model, report.Inputs, loadMode, opts)
+				}
+			}
 		}
 		return
 	}
@@ -789,6 +789,49 @@ func (a *Analyzer) attemptLoads(ctx context.Context, modelPath, goldenPath strin
 	}
 
 	report.Parity = suite.VerifyWithOptions(ctx, model, loadMode, opts, opts.Device.String())
+	if report.Parity != nil && isResourceLimitError(report.Parity.Error) && loadMode == "default" {
+		if expandedModel, ok := reloadWithExpandedLimits(ctx, modelPath, report, execution, resolver); ok {
+			_ = model.Close()
+			model, loadMode = expandedModel, "expanded"
+			report.Parity = suite.VerifyWithOptions(ctx, model, loadMode, opts, opts.Device.String())
+		}
+	}
+}
+
+func expandedLimitsForReport(report *Report) onnx.Limits {
+	return onnx.Limits{
+		MaxModelBytes:       max(report.FileBytes+1<<20, 4<<30),
+		MaxLoadBytes:        max(report.FileBytes*32+report.InitializerBytes*32, 4<<30),
+		MaxInitializerBytes: max(report.InitializerBytes*4+256<<20, 4<<30),
+		MaxTensorBytes:      max(report.MaxInitializerTensorBytes*4+64<<20, 4<<30),
+		MaxLiveBytes:        max(report.FileBytes*32, 4<<30),
+		MaxWorkspaceBytes:   max(report.FileBytes*16, 4<<30),
+	}
+}
+
+func isResourceLimitError(errMsg string) bool {
+	return strings.Contains(errMsg, "resource limit exceeded")
+}
+
+func reloadWithExpandedLimits(
+	ctx context.Context,
+	modelPath string,
+	report *Report,
+	execution onnx.ExecutionOptions,
+	resolver onnx.ExternalDataResolver,
+) (*onnx.Model, bool) {
+	expandedModel, err := onnx.LoadFile(ctx, modelPath, onnx.Options{
+		Limits:       expandedLimitsForReport(report),
+		Execution:    execution,
+		ExternalData: resolver,
+	})
+	if err != nil {
+		report.ExpandedLoadError = err.Error()
+		return nil, false
+	}
+
+	report.ExpandedLoadSucceeded = true
+	return expandedModel, true
 }
 
 func extractValueContract(vi *onnxpb.ValueInfoProto, defaulted bool) (contract ValueContract) {

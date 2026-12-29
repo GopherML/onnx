@@ -86,15 +86,22 @@ type OutputParitySummary struct {
 	Matched     bool
 }
 
-// GPUTelemetry captures execution counters reported by Session.GPUStats().
+// GPUTelemetry captures hardware info and execution counters reported by Model.GPUStats() and Session.GPUStats().
 type GPUTelemetry struct {
-	Active          bool
-	Backend         string
-	DeviceOps       int
-	HostFallbackOps int
-	ScopeSubmits    int
-	HostUploads     int
-	HostDownloads   int
+	Active             bool
+	Backend            string
+	DeviceDescription  string
+	DriverInfo         string
+	UMA                bool
+	CoopMatFP16Enabled bool
+	CoopMatM           uint32
+	CoopMatN           uint32
+	CoopMatK           uint32
+	DeviceOps          int
+	HostFallbackOps    int
+	ScopeSubmits       int
+	HostUploads        int
+	HostDownloads      int
 }
 
 // ParityReport captures golden-reference or synthetic benchmark execution results when a model loads.
@@ -347,6 +354,29 @@ func writeBenchmarkMetrics(b *strings.Builder, p *ParityReport) {
 func writeGPUTelemetry(b *strings.Builder, stats *GPUTelemetry) {
 	if stats == nil || !stats.Active {
 		return
+	}
+
+	if stats.DeviceDescription != "" {
+		fmt.Fprintf(b, "  gpu_device: %s\n", stats.DeviceDescription)
+	}
+
+	if stats.DeviceDescription != "" || stats.DriverInfo != "" {
+		mode := "VRAM"
+		if stats.UMA {
+			mode = "UMA"
+		}
+
+		coopMat := "inactive"
+		if stats.CoopMatFP16Enabled {
+			coopMat = fmt.Sprintf("active (%dx%dx%d)", stats.CoopMatM, stats.CoopMatN, stats.CoopMatK)
+		}
+
+		driver := stats.DriverInfo
+		if driver == "" {
+			driver = "unknown"
+		}
+
+		fmt.Fprintf(b, "  gpu_driver: %s | memory=%s | coopmat_fp16=%s\n", driver, mode, coopMat)
 	}
 
 	if stats.Backend != "" {

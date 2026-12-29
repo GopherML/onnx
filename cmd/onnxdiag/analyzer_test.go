@@ -648,3 +648,30 @@ func Test_Analyzer_RecursiveSubgraphInspection(t *testing.T) {
 		}
 	}
 }
+
+func Test_ReloadWithExpandedLimits(t *testing.T) {
+	if !isResourceLimitError("session.Run: onnx decode: resource limit exceeded: live tensor") {
+		t.Fatalf("expected resource limit error to be detected")
+	}
+	if isResourceLimitError("session.Run: shape mismatch") {
+		t.Fatalf("unexpected resource limit match")
+	}
+
+	rep := &Report{FileBytes: 1024, InitializerBytes: 512, MaxInitializerTensorBytes: 256}
+	lim := expandedLimitsForReport(rep)
+	if lim.MaxLiveBytes < 4<<30 || lim.MaxWorkspaceBytes < 4<<30 {
+		t.Fatalf("unexpected expanded limits: %+v", lim)
+	}
+
+	modelPath := filepath.Join("..", "..", "testdata", "profile", "identity.onnx")
+	m, ok := reloadWithExpandedLimits(context.Background(), modelPath, rep, onnx.ExecutionOptions{Device: onnx.DeviceCPU}, nil)
+	if !ok || m == nil || !rep.ExpandedLoadSucceeded {
+		t.Fatalf("reloadWithExpandedLimits(valid) = (%v, %t, succeeded=%t), want success", m, ok, rep.ExpandedLoadSucceeded)
+	}
+	_ = m.Close()
+
+	badRep := &Report{}
+	if m, ok := reloadWithExpandedLimits(context.Background(), filepath.Join(t.TempDir(), "missing.onnx"), badRep, onnx.ExecutionOptions{Device: onnx.DeviceCPU}, nil); ok || m != nil || badRep.ExpandedLoadError == "" {
+		t.Fatalf("reloadWithExpandedLimits(missing) = (%v, %t, err=%q), want error", m, ok, badRep.ExpandedLoadError)
+	}
+}

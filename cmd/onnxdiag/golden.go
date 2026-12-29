@@ -110,7 +110,7 @@ func (g *GoldenSuite) VerifyWithOptions(ctx context.Context, model *onnx.Model, 
 
 	out.RunDuration = samples[len(samples)-1]
 	out.P50Duration, out.P95Duration = latencyPercentiles(samples)
-	out.GPUStats = captureGPUTelemetry(session, device)
+	out.GPUStats = captureGPUTelemetry(model, session, device)
 
 	byName := make(map[string]*onnx.Tensor, len(results))
 	for _, named := range results {
@@ -178,7 +178,7 @@ func runSyntheticBenchmark(ctx context.Context, model *onnx.Model, inputs []Valu
 
 	out.RunDuration = samples[len(samples)-1]
 	out.P50Duration, out.P95Duration = latencyPercentiles(samples)
-	out.GPUStats = captureGPUTelemetry(session, device)
+	out.GPUStats = captureGPUTelemetry(model, session, device)
 	out.Matched = true
 	return out
 }
@@ -216,20 +216,45 @@ func latencyPercentiles(samples []time.Duration) (p50, p95 time.Duration) {
 	return sorted[p50Idx], sorted[p95Idx]
 }
 
-func captureGPUTelemetry(session *onnx.Session, backend string) (out *GPUTelemetry) {
+func captureGPUTelemetry(model *onnx.Model, session *onnx.Session, backend string) (out *GPUTelemetry) {
 	stats, err := session.GPUStats()
 	if err != nil || !stats.Active {
 		return nil
 	}
 
+	var modelStats onnx.GPUStats
+	if model != nil {
+		modelStats = model.GPUStats()
+	}
+
+	return buildGPUTelemetry(modelStats, stats, backend)
+}
+
+func buildGPUTelemetry(modelStats onnx.GPUStats, stats onnx.SessionGPUStats, fallbackBackend string) (out *GPUTelemetry) {
+	if !stats.Active {
+		return nil
+	}
+
+	backend := modelStats.Backend
+	if backend == "" {
+		backend = fallbackBackend
+	}
+
 	return &GPUTelemetry{
-		Active:          stats.Active,
-		Backend:         backend,
-		DeviceOps:       stats.DeviceOps,
-		HostFallbackOps: stats.HostFallbackOps,
-		ScopeSubmits:    stats.ScopeSubmits,
-		HostUploads:     stats.HostUploads,
-		HostDownloads:   stats.HostDownloads,
+		Active:             stats.Active,
+		Backend:            backend,
+		DeviceDescription:  modelStats.DeviceDescription(),
+		DriverInfo:         modelStats.DriverInfo,
+		UMA:                modelStats.UMA,
+		CoopMatFP16Enabled: modelStats.CoopMatFP16Enabled,
+		CoopMatM:           modelStats.CoopMatM,
+		CoopMatN:           modelStats.CoopMatN,
+		CoopMatK:           modelStats.CoopMatK,
+		DeviceOps:          stats.DeviceOps,
+		HostFallbackOps:    stats.HostFallbackOps,
+		ScopeSubmits:       stats.ScopeSubmits,
+		HostUploads:        stats.HostUploads,
+		HostDownloads:      stats.HostDownloads,
 	}
 }
 

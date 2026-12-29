@@ -154,13 +154,20 @@ func Test_Report_Render(t *testing.T) {
 				P50Duration: 11 * time.Millisecond,
 				P95Duration: 15 * time.Millisecond,
 				GPUStats: &GPUTelemetry{
-					Active:          true,
-					Backend:         "vulkan",
-					ScopeSubmits:    1,
-					DeviceOps:       42,
-					HostFallbackOps: 0,
-					HostUploads:     1,
-					HostDownloads:   2,
+					Active:             true,
+					Backend:            "vulkan",
+					DeviceDescription:  "vulkan: NVIDIA Tesla T4 (CoopMat FP16 16x16x16)",
+					DriverInfo:         "Vulkan 1.3.280 (driver 0x89840000)",
+					UMA:                false,
+					CoopMatFP16Enabled: true,
+					CoopMatM:           16,
+					CoopMatN:           16,
+					CoopMatK:           16,
+					ScopeSubmits:       1,
+					DeviceOps:          42,
+					HostFallbackOps:    0,
+					HostUploads:        1,
+					HostDownloads:      2,
 				},
 			},
 		}
@@ -175,11 +182,33 @@ func Test_Report_Render(t *testing.T) {
 			"device=vulkan, precision=fp16",
 			"--- Synthetic Benchmark (mode=expanded, device=vulkan, precision=fp16) ---",
 			"benchmark: warmup=2 iters=5 p50=11ms p95=15ms",
+			"gpu_device: vulkan: NVIDIA Tesla T4 (CoopMat FP16 16x16x16)",
+			"gpu_driver: Vulkan 1.3.280 (driver 0x89840000) | memory=VRAM | coopmat_fp16=active (16x16x16)",
 			"gpu_backend: vulkan (active=true)",
 			"gpu_stats: scope_submits=1 device_ops=42 host_fallback_ops=0 uploads=1 downloads=2",
 		} {
 			if !strings.Contains(out, sub) {
 				t.Fatalf("rendered output missing %q:\n%s", sub, out)
+			}
+		}
+
+		// UMA + inactive CoopMat + empty driver fallback formatting.
+		var umaBuf strings.Builder
+		writeGPUTelemetry(&umaBuf, &GPUTelemetry{
+			Active:            true,
+			Backend:           "vulkan",
+			DeviceDescription: "vulkan: Apple M3 [UMA]",
+			UMA:               true,
+			ScopeSubmits:      1,
+			DeviceOps:         10,
+		})
+		for _, sub := range []string{
+			"gpu_device: vulkan: Apple M3 [UMA]",
+			"gpu_driver: unknown | memory=UMA | coopmat_fp16=inactive",
+			"gpu_backend: vulkan (active=true)",
+		} {
+			if !strings.Contains(umaBuf.String(), sub) {
+				t.Fatalf("UMA telemetry missing %q:\n%s", sub, umaBuf.String())
 			}
 		}
 
