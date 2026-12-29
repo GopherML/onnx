@@ -984,6 +984,14 @@ func (m *metalEvaluation) tryTile(e *evaluation, step operators.Step) (handled b
 	})
 }
 
+func (m *metalEvaluation) recordViews(views ...*gpu.Tensor) {
+	for _, v := range views {
+		if v != nil {
+			m.views = append(m.views, v)
+		}
+	}
+}
+
 func (m *metalEvaluation) tryEinsum(e *evaluation, step operators.Step) (handled bool, err error) {
 	if len(step.Inputs) != 2 || step.Inputs[0] < 0 || step.Inputs[1] < 0 || len(step.Outputs) == 0 || step.Outputs[0] < 0 {
 		return false, nil
@@ -1195,60 +1203,57 @@ func (m *metalEvaluation) tryEinsum(e *evaluation, step operators.Step) (handled
 	}
 
 	var (
-		cBuf  *gpu.Tensor
-		cRoot *gpu.Tensor
+		aView, bView, cView *gpu.Tensor
+		cBuf                *gpu.Tensor
+		cRoot               *gpu.Tensor
 	)
+	defer func() {
+		m.recordViews(aView, bView, cView)
+	}()
 
 	if bProd == 1 {
-		a2D, vErr := aReady.View([]int64{mProd, kProd})
-		if vErr != nil {
+		var vErr error
+		if aView, vErr = aReady.View([]int64{mProd, kProd}); vErr != nil {
 			return true, vErr
 		}
-		m.views = append(m.views, a2D)
 
-		b2D, vErr := bReady.View([]int64{kProd, nProd})
-		if vErr != nil {
+		if bView, vErr = bReady.View([]int64{kProd, nProd}); vErr != nil {
 			return true, vErr
 		}
-		m.views = append(m.views, b2D)
 
 		if cBuf, cRoot, err = m.acquireBufferForDType(target, []int64{mProd, nProd}); err != nil {
 			return true, err
 		}
 
-		if err = m.scope.MatMul(a2D, b2D, cBuf); err != nil {
+		if err = m.scope.MatMul(aView, bView, cBuf); err != nil {
 			m.releaseBuffer(cRoot)
 			return true, fmt.Errorf("encode Metal Einsum MatMul: %w", err)
 		}
 	} else {
-		a3D, vErr := aReady.View([]int64{bProd, mProd, kProd})
-		if vErr != nil {
+		var vErr error
+		if aView, vErr = aReady.View([]int64{bProd, mProd, kProd}); vErr != nil {
 			return true, vErr
 		}
-		m.views = append(m.views, a3D)
 
-		b3D, vErr := bReady.View([]int64{bProd, kProd, nProd})
-		if vErr != nil {
+		if bView, vErr = bReady.View([]int64{bProd, kProd, nProd}); vErr != nil {
 			return true, vErr
 		}
-		m.views = append(m.views, b3D)
 
 		if cBuf, cRoot, err = m.acquireBufferForDType(target, []int64{bProd, mProd, nProd}); err != nil {
 			return true, err
 		}
 
-		if err = m.scope.BatchedMatMul(a3D, b3D, cBuf); err != nil {
+		if err = m.scope.BatchedMatMul(aView, bView, cBuf); err != nil {
 			m.releaseBuffer(cRoot)
 			return true, fmt.Errorf("encode Metal Einsum BatchedMatMul: %w", err)
 		}
 	}
 
-	cView, vErr := cBuf.View(cShape)
-	if vErr != nil {
+	var vErr error
+	if cView, vErr = cBuf.View(cShape); vErr != nil {
 		m.releaseBuffer(cRoot)
 		return true, vErr
 	}
-	m.views = append(m.views, cView)
 
 	if isIdentityPerm(outPerm) {
 		return true, m.publishGPUValue(e, step.Outputs[0], cView, cRoot, resolved.OutShape)
