@@ -1627,13 +1627,12 @@ func (m *metalEvaluation) finishFusedSDPA(e *evaluation, step operators.Step, mm
 			{&dstIn, dst, []int64{batch, heads, held.qShape[1], vShape[2]}},
 		}
 		for _, spec := range specs {
-			view, viewErr := spec.src.View(spec.shape)
+			view, viewErr := m.scopeView(spec.src, spec.shape)
 			if viewErr != nil {
 				m.releaseBuffer(dstRoot)
 				return fmt.Errorf("create Metal SDPA 4D view: %w", viewErr)
 			}
 
-			m.views = append(m.views, view)
 			*spec.dst = view
 		}
 	}
