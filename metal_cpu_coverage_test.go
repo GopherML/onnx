@@ -4264,4 +4264,19 @@ func TestRFDetrGPUOpPlannersAndInt64AsInt32(t *testing.T) {
 	if !dm.int64AsInt32[9] || dm.int64AsFloat32[9] {
 		t.Fatalf("expected tryIf output 9 to preserve int64AsInt32=true, int64AsFloat32=false")
 	}
+
+	// recordViews helper and planEinsumMatMulShapes (2D and 3D paths).
+	beforeViews := len(dm.views)
+	dm.recordViews(nil, dummy)
+	if len(dm.views) != beforeViews+1 {
+		t.Fatalf("recordViews len = %d, want %d", len(dm.views), beforeViews+1)
+	}
+	a2, b2, c2, bat2 := planEinsumMatMulShapes(1, 2, 3, 4)
+	if bat2 || !slices.Equal(a2, []int64{2, 4}) || !slices.Equal(b2, []int64{4, 3}) || !slices.Equal(c2, []int64{2, 3}) {
+		t.Fatalf("planEinsumMatMulShapes(2D) = (%v, %v, %v, %v)", a2, b2, c2, bat2)
+	}
+	a3, b3, c3, bat3 := planEinsumMatMulShapes(5, 2, 3, 4)
+	if !bat3 || !slices.Equal(a3, []int64{5, 2, 4}) || !slices.Equal(b3, []int64{5, 4, 3}) || !slices.Equal(c3, []int64{5, 2, 3}) {
+		t.Fatalf("planEinsumMatMulShapes(3D) = (%v, %v, %v, %v)", a3, b3, c3, bat3)
+	}
 }
