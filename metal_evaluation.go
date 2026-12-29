@@ -54,6 +54,8 @@ func (m *metalEvaluation) reset(ctx context.Context, plan *metalPlan, cache *met
 	}
 	clear(m.views)
 	m.views = m.views[:0]
+	clear(m.scopeOwnedViews)
+	m.parent = nil
 	clear(m.foldedConvRan)
 	clear(m.fusedConvActRan)
 	clear(m.fusedLNOut)
@@ -97,6 +99,8 @@ type metalEvaluation struct {
 	refs               map[*gpu.Tensor]int
 	scopeLeased        map[*gpu.Tensor]bool
 	views              []*gpu.Tensor
+	scopeOwnedViews    map[*gpu.Tensor]struct{}
+	parent             *metalEvaluation
 	foldedConvRan      map[int]bool
 	fusedConvActRan    map[int]bool
 	fusedLNOut         map[int]fusedLNResult
@@ -1215,13 +1219,12 @@ func (m *metalEvaluation) tryEinsum(e *evaluation, step operators.Step) (handled
 		cRoot               *gpu.Tensor
 		vErr                error
 	)
-	defer func() { m.recordViews(aView, bView, cView) }()
 
 	aMatShape, bMatShape, cMatShape, batched := planEinsumMatMulShapes(bProd, mProd, nProd, kProd)
-	if aView, vErr = aReady.View(aMatShape); vErr != nil {
+	if aView, vErr = m.scopeView(aReady, aMatShape); vErr != nil {
 		return true, vErr
 	}
-	if bView, vErr = bReady.View(bMatShape); vErr != nil {
+	if bView, vErr = m.scopeView(bReady, bMatShape); vErr != nil {
 		return true, vErr
 	}
 	if cBuf, cRoot, err = m.acquireBufferForDType(target, cMatShape); err != nil {
@@ -1238,13 +1241,17 @@ func (m *metalEvaluation) tryEinsum(e *evaluation, step operators.Step) (handled
 			return true, fmt.Errorf("encode Metal Einsum MatMul: %w", err)
 		}
 	}
-	if cView, vErr = cBuf.View(cShape); vErr != nil {
+	if isIdentityPerm(outPerm) {
+		if cView, vErr = m.scopeValueView(cBuf, cShape); vErr != nil {
+			m.releaseBuffer(cRoot)
+			return true, vErr
+		}
+
+		return true, m.publishGPUValue(e, step.Outputs[0], cView, cRoot, resolved.OutShape)
+	}
+	if cView, vErr = m.scopeView(cBuf, cShape); vErr != nil {
 		m.releaseBuffer(cRoot)
 		return true, vErr
-	}
-
-	if isIdentityPerm(outPerm) {
-		return true, m.publishGPUValue(e, step.Outputs[0], cView, cRoot, resolved.OutShape)
 	}
 
 	defer m.releaseBuffer(cRoot)
@@ -1772,20 +1779,20 @@ func (m *metalEvaluation) encodeFlattenedMatMulRightTranspose(
 	nDim := outShape[len(outShape)-1]
 
 	var (
-		left2D *gpu.Tensor
-		dst2D  *gpu.Tensor
+		left2D      *gpu.Tensor
+		dst2D       *gpu.Tensor
+		left2DShape = [2]int64{outerRows, kDim}
+		dst2DShape  = [2]int64{outerRows, nDim}
 	)
 
-	if left2D, err = left.View([]int64{outerRows, kDim}); err != nil {
+	if left2D, err = m.scopeView(left, left2DShape[:]); err != nil {
 		return err
 	}
 
-	m.views = append(m.views, left2D)
-	if dst2D, err = dst.View([]int64{outerRows, nDim}); err != nil {
+	if dst2D, err = m.scopeView(dst, dst2DShape[:]); err != nil {
 		return err
 	}
 
-	m.views = append(m.views, dst2D)
 	return m.scope.MatMulRightTranspose(left2D, right, dst2D)
 }
 
@@ -1805,20 +1812,20 @@ func (m *metalEvaluation) encodeFlattenedMatMul(
 	nDim := outShape[len(outShape)-1]
 
 	var (
-		left2D *gpu.Tensor
-		dst2D  *gpu.Tensor
+		left2D      *gpu.Tensor
+		dst2D       *gpu.Tensor
+		left2DShape = [2]int64{outerRows, kDim}
+		dst2DShape  = [2]int64{outerRows, nDim}
 	)
 
-	if left2D, err = left.View([]int64{outerRows, kDim}); err != nil {
+	if left2D, err = m.scopeView(left, left2DShape[:]); err != nil {
 		return err
 	}
 
-	m.views = append(m.views, left2D)
-	if dst2D, err = dst.View([]int64{outerRows, nDim}); err != nil {
+	if dst2D, err = m.scopeView(dst, dst2DShape[:]); err != nil {
 		return err
 	}
 
-	m.views = append(m.views, dst2D)
 	return m.scope.MatMul(left2D, right, dst2D)
 }
 
@@ -2747,11 +2754,10 @@ func (m *metalEvaluation) tryShapeView(e *evaluation, step operators.Step) (hand
 		return true, err
 	}
 
-	if view, err = input.View(outShape); err != nil {
+	if view, err = m.scopeValueView(input, outShape); err != nil {
 		return true, fmt.Errorf("create Metal %s view: %w", step.Operator, err)
 	}
 
-	m.views = append(m.views, view)
 	if isGPUInt32 {
 		return true, m.publishInt64AsInt32Alias(e, step.Outputs[0], inIdx, view, outShape)
 	}
@@ -2863,45 +2869,39 @@ func (m *metalEvaluation) tryGather(e *evaluation, step operators.Step) (handled
 			return true, fmt.Errorf("allocate Metal Gather destination: %w", err)
 		}
 
+		if err = m.ensureScope(); err != nil {
+			m.releaseBuffer(dstRoot)
+			return true, err
+		}
+
 		data2DShape := []int64{axisDim, inner}
 		if slices.Equal(data.Shape(), data2DShape) {
 			data2D = data
 		} else {
-			if data2D, err = data.View(data2DShape); err != nil {
+			if data2D, err = m.scopeView(data, data2DShape); err != nil {
 				m.releaseBuffer(dstRoot)
 				return true, fmt.Errorf("create Metal Gather data view: %w", err)
 			}
-
-			m.views = append(m.views, data2D)
 		}
 
 		idxColShape := []int64{numIndices, 1}
 		if slices.Equal(idxSrc.Shape(), idxColShape) {
 			idxCol = idxSrc
 		} else {
-			if idxCol, err = idxSrc.View(idxColShape); err != nil {
+			if idxCol, err = m.scopeView(idxSrc, idxColShape); err != nil {
 				m.releaseBuffer(dstRoot)
 				return true, fmt.Errorf("create Metal Gather index view: %w", err)
 			}
-
-			m.views = append(m.views, idxCol)
 		}
 
 		dst2DShape := []int64{numIndices, inner}
 		if slices.Equal(dst.Shape(), dst2DShape) {
 			dst2D = dst
 		} else {
-			if dst2D, err = dst.View(dst2DShape); err != nil {
+			if dst2D, err = m.scopeView(dst, dst2DShape); err != nil {
 				m.releaseBuffer(dstRoot)
 				return true, fmt.Errorf("create Metal Gather destination view: %w", err)
 			}
-
-			m.views = append(m.views, dst2D)
-		}
-
-		if err = m.ensureScope(); err != nil {
-			m.releaseBuffer(dstRoot)
-			return true, err
 		}
 
 		if inner == 1 {
@@ -3000,30 +3000,26 @@ func (m *metalEvaluation) tryGather(e *evaluation, step operators.Step) (handled
 		return true, fmt.Errorf("allocate Metal Gather destination: %w", err)
 	}
 
+	if err = m.ensureScope(); err != nil {
+		return true, err
+	}
+
 	data2DShape := []int64{outer * axisDim, inner}
 	if slices.Equal(data.Shape(), data2DShape) {
 		data2D = data
 	} else {
-		if data2D, err = data.View(data2DShape); err != nil {
+		if data2D, err = m.scopeView(data, data2DShape); err != nil {
 			return true, fmt.Errorf("create Metal Gather data view: %w", err)
 		}
-
-		m.views = append(m.views, data2D)
 	}
 
 	dst2DShape := []int64{outer * numIndices, inner}
 	if slices.Equal(dst.Shape(), dst2DShape) {
 		dst2D = dst
 	} else {
-		if dst2D, err = dst.View(dst2DShape); err != nil {
+		if dst2D, err = m.scopeView(dst, dst2DShape); err != nil {
 			return true, fmt.Errorf("create Metal Gather destination view: %w", err)
 		}
-
-		m.views = append(m.views, dst2D)
-	}
-
-	if err = m.ensureScope(); err != nil {
-		return true, err
 	}
 
 	if err = m.scope.GatherRows(data2D, rows, dst2D); err != nil {
@@ -3169,21 +3165,17 @@ func (m *metalEvaluation) tryConv(e *evaluation, step operators.Step) (handled b
 	convWeights := weights
 	convDst := dst
 	if len(xShape) == 3 {
-		if convInput, err = input.View(x2DShape); err != nil {
+		if convInput, err = m.scopeView(input, x2DShape); err != nil {
 			return true, fmt.Errorf("create Metal Conv1D input view: %w", err)
 		}
 
-		m.views = append(m.views, convInput)
-		if convWeights, err = weights.View(w2DShape); err != nil {
+		if convWeights, err = m.scopeView(weights, w2DShape); err != nil {
 			return true, fmt.Errorf("create Metal Conv1D weights view: %w", err)
 		}
 
-		m.views = append(m.views, convWeights)
-		if convDst, err = dst.View(out2DShape); err != nil {
+		if convDst, err = m.scopeView(dst, out2DShape); err != nil {
 			return true, fmt.Errorf("create Metal Conv1D output view: %w", err)
 		}
-
-		m.views = append(m.views, convDst)
 	}
 
 	if err = m.scope.Conv2D(convInput, convWeights, bias, convDst, gpuCfg); err != nil {
@@ -3528,24 +3520,20 @@ func (m *metalEvaluation) tryConvInteger(e *evaluation, step operators.Step) (ha
 	convWeights := wInfo.weight
 	convDst := dst
 	if len(xShape) == 3 {
-		if convInput, err = convInput.View(x2DShape); err != nil {
+		if convInput, err = m.scopeView(convInput, x2DShape); err != nil {
 			m.releaseBuffer(dstRoot)
 			return true, fmt.Errorf("create Metal ConvInteger 1D input view: %w", err)
 		}
 
-		m.views = append(m.views, convInput)
-		if convWeights, err = convWeights.View(w2DShape); err != nil {
+		if convWeights, err = m.scopeView(convWeights, w2DShape); err != nil {
 			m.releaseBuffer(dstRoot)
 			return true, fmt.Errorf("create Metal ConvInteger 1D weights view: %w", err)
 		}
 
-		m.views = append(m.views, convWeights)
-		if convDst, err = dst.View(out2DShape); err != nil {
+		if convDst, err = m.scopeView(dst, out2DShape); err != nil {
 			m.releaseBuffer(dstRoot)
 			return true, fmt.Errorf("create Metal ConvInteger 1D output view: %w", err)
 		}
-
-		m.views = append(m.views, convDst)
 	}
 
 	if err = m.scope.Conv2D(convInput, convWeights, nil, convDst, gpuCfg); err != nil {
@@ -3685,33 +3673,29 @@ func (m *metalEvaluation) tryFusedGatherDQStart(e *evaluation, step operators.St
 		return true, fmt.Errorf("allocate Metal fused Gather+Dequantize destination: %w", err)
 	}
 
+	if err = m.ensureScope(); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, err
+	}
+
 	data2DShape := []int64{outer * axisDim, inner}
 	if slices.Equal(data.Shape(), data2DShape) {
 		data2D = data
 	} else {
-		if data2D, err = data.View(data2DShape); err != nil {
+		if data2D, err = m.scopeView(data, data2DShape); err != nil {
 			m.releaseBuffer(dstRoot)
 			return true, fmt.Errorf("create Metal fused Gather+Dequantize data view: %w", err)
 		}
-
-		m.views = append(m.views, data2D)
 	}
 
 	dst2DShape := []int64{outer * numIndices, inner}
 	if slices.Equal(dst.Shape(), dst2DShape) {
 		dst2D = dst
 	} else {
-		if dst2D, err = dst.View(dst2DShape); err != nil {
+		if dst2D, err = m.scopeView(dst, dst2DShape); err != nil {
 			m.releaseBuffer(dstRoot)
 			return true, fmt.Errorf("create Metal fused Gather+Dequantize destination view: %w", err)
 		}
-
-		m.views = append(m.views, dst2D)
-	}
-
-	if err = m.ensureScope(); err != nil {
-		m.releaseBuffer(dstRoot)
-		return true, err
 	}
 
 	if err = m.scope.GatherRows(data2D, rows, dst2D); err != nil {
@@ -4274,14 +4258,6 @@ func (m *metalEvaluation) tryExpand(e *evaluation, step operators.Step) (handled
 		}
 		copy(paddedShape[pad:], dataShape)
 
-		srcView := src
-		if !slices.Equal(src.Shape(), paddedShape) {
-			if srcView, err = src.View(paddedShape); err != nil {
-				return true, fmt.Errorf("create Metal Expand int32 view: %w", err)
-			}
-			m.views = append(m.views, srcView)
-		}
-
 		repeats := make([]int64, len(outShape))
 		for d := range outShape {
 			repeats[d] = outShape[d] / paddedShape[d]
@@ -4294,6 +4270,14 @@ func (m *metalEvaluation) tryExpand(e *evaluation, step operators.Step) (handled
 		if err = m.ensureScope(); err != nil {
 			m.releaseBuffer(dstRoot)
 			return true, err
+		}
+
+		srcView := src
+		if !slices.Equal(src.Shape(), paddedShape) {
+			if srcView, err = m.scopeView(src, paddedShape); err != nil {
+				m.releaseBuffer(dstRoot)
+				return true, fmt.Errorf("create Metal Expand int32 view: %w", err)
+			}
 		}
 		if allRepeatsOne(repeats) {
 			err = m.scope.Copy(srcView, dst)
@@ -4713,14 +4697,13 @@ func (m *metalEvaluation) encodeSplitOuterOne(
 		return m.publishGPUValueRecord(e, outIdx, dst, dstRoot, outShapes[0])
 	}
 
-	var inView *gpu.Tensor
-	if inView, err = input.View([]int64{axisLen, inner}); err != nil {
+	var (
+		inView      *gpu.Tensor
+		inViewShape = [2]int64{axisLen, inner}
+	)
+	if inView, err = m.scopeView(input, inViewShape[:]); err != nil {
 		return fmt.Errorf("create Metal Split input view: %w", err)
 	}
-
-	defer func() {
-		_ = inView.Close()
-	}()
 
 	offset := int64(0)
 	for slot, size := range splits {
@@ -4736,23 +4719,22 @@ func (m *metalEvaluation) encodeSplitOuterOne(
 		}
 
 		var (
-			dst     *gpu.Tensor
-			dstRoot *gpu.Tensor
-			outView *gpu.Tensor
+			dst          *gpu.Tensor
+			dstRoot      *gpu.Tensor
+			outView      *gpu.Tensor
+			outViewShape = [2]int64{size, inner}
 		)
 
 		if dst, dstRoot, err = m.acquireBufferForDType(input.DType(), outShapes[slot]); err != nil {
 			return fmt.Errorf("allocate Metal Split destination %d: %w", slot, err)
 		}
 
-		if outView, err = dst.View([]int64{size, inner}); err != nil {
+		if outView, err = m.scopeView(dst, outViewShape[:]); err != nil {
 			m.releaseBuffer(dstRoot)
 			return fmt.Errorf("create Metal Split output view %d: %w", slot, err)
 		}
 
-		err = m.scope.GatherRows(inView, rows, outView)
-		_ = outView.Close()
-		if err != nil {
+		if err = m.scope.GatherRows(inView, rows, outView); err != nil {
 			m.releaseBuffer(dstRoot)
 			return fmt.Errorf("encode Metal Split GatherRows %d: %w", slot, err)
 		}
@@ -4806,35 +4788,30 @@ func (m *metalEvaluation) encodeSplitEqualOuterMany(
 	totalOutElems := outer * chunkInner
 
 	var (
-		inView  *gpu.Tensor
-		tmp     *gpu.Tensor
-		tmpRoot *gpu.Tensor
-		tmpView *gpu.Tensor
+		inView       *gpu.Tensor
+		tmp          *gpu.Tensor
+		tmpRoot      *gpu.Tensor
+		tmpView      *gpu.Tensor
+		inViewShape  = [3]int64{outer, int64(numOutputs), chunkInner}
+		tmpViewShape = [2]int64{int64(numOutputs), totalOutElems}
 	)
 
-	if inView, err = input.View([]int64{outer, int64(numOutputs), chunkInner}); err != nil {
+	if inView, err = m.scopeView(input, inViewShape[:]); err != nil {
 		return fmt.Errorf("create Metal Split input view: %w", err)
 	}
 
 	if tmp, tmpRoot, err = m.acquireBufferForDType(input.DType(), []int64{int64(numOutputs), outer, chunkInner}); err != nil {
-		_ = inView.Close()
 		return fmt.Errorf("allocate Metal Split transpose scratch: %w", err)
 	}
 
 	defer m.releaseBuffer(tmpRoot)
-	err = m.scope.Transpose(inView, tmp, []int{1, 0, 2})
-	_ = inView.Close()
-	if err != nil {
+	if err = m.scope.Transpose(inView, tmp, []int{1, 0, 2}); err != nil {
 		return fmt.Errorf("encode Metal Split Transpose: %w", err)
 	}
 
-	if tmpView, err = tmp.View([]int64{int64(numOutputs), totalOutElems}); err != nil {
+	if tmpView, err = m.scopeView(tmp, tmpViewShape[:]); err != nil {
 		return fmt.Errorf("create Metal Split transpose view: %w", err)
 	}
-
-	defer func() {
-		_ = tmpView.Close()
-	}()
 
 	var row [1]int64
 	for slot := range numOutputs {
@@ -4844,24 +4821,23 @@ func (m *metalEvaluation) encodeSplitEqualOuterMany(
 		}
 
 		var (
-			dst     *gpu.Tensor
-			dstRoot *gpu.Tensor
-			outView *gpu.Tensor
+			dst          *gpu.Tensor
+			dstRoot      *gpu.Tensor
+			outView      *gpu.Tensor
+			outViewShape = [2]int64{1, totalOutElems}
 		)
 
 		if dst, dstRoot, err = m.acquireBufferForDType(input.DType(), outShapes[slot]); err != nil {
 			return fmt.Errorf("allocate Metal Split destination %d: %w", slot, err)
 		}
 
-		if outView, err = dst.View([]int64{1, totalOutElems}); err != nil {
+		if outView, err = m.scopeView(dst, outViewShape[:]); err != nil {
 			m.releaseBuffer(dstRoot)
 			return fmt.Errorf("create Metal Split output view %d: %w", slot, err)
 		}
 
 		row[0] = int64(slot)
-		err = m.scope.GatherRows(tmpView, row[:], outView)
-		_ = outView.Close()
-		if err != nil {
+		if err = m.scope.GatherRows(tmpView, row[:], outView); err != nil {
 			m.releaseBuffer(dstRoot)
 			return fmt.Errorf("encode Metal Split GatherRows %d: %w", slot, err)
 		}
@@ -4956,30 +4932,23 @@ func (m *metalEvaluation) tryReduceMean(e *evaluation, step operators.Step) (han
 	}
 
 	defer m.releaseBuffer(inputTmpRoot)
-	if inView, err = input.View(inPoolShape); err != nil {
-		return true, fmt.Errorf("create Metal ReduceMean input view: %w", err)
-	}
-
-	defer func() {
-		_ = inView.Close()
-	}()
-
 	if dst, dstRoot, err = m.acquireBufferForDType(target, bufShape); err != nil {
 		return true, fmt.Errorf("allocate Metal ReduceMean destination: %w", err)
 	}
 
-	if outView, err = dst.View(outPoolShape); err != nil {
-		m.releaseBuffer(dstRoot)
-		return true, fmt.Errorf("create Metal ReduceMean output view: %w", err)
-	}
-
-	defer func() {
-		_ = outView.Close()
-	}()
-
 	if err = m.ensureScope(); err != nil {
 		m.releaseBuffer(dstRoot)
 		return true, err
+	}
+
+	if inView, err = m.scopeView(input, inPoolShape); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, fmt.Errorf("create Metal ReduceMean input view: %w", err)
+	}
+
+	if outView, err = m.scopeView(dst, outPoolShape); err != nil {
+		m.releaseBuffer(dstRoot)
+		return true, fmt.Errorf("create Metal ReduceMean output view: %w", err)
 	}
 
 	if err = m.scope.AvgPool2D(inView, outView, gpuCfg); err != nil {
@@ -5551,29 +5520,23 @@ func (m *metalEvaluation) trySlice(e *evaluation, step operators.Step) (handled 
 	}
 
 	var (
-		axisLen = inShape[ax]
-		inner   = metalShapeElements(inShape[ax+1:])
-		inView  *gpu.Tensor
-		outView *gpu.Tensor
+		axisLen      = inShape[ax]
+		inner        = metalShapeElements(inShape[ax+1:])
+		inView       *gpu.Tensor
+		outView      *gpu.Tensor
+		inViewShape  = [2]int64{axisLen, inner}
+		outViewShape = [2]int64{outShape[ax], inner}
 	)
 
-	if inView, err = input.View([]int64{axisLen, inner}); err != nil {
+	if inView, err = m.scopeView(input, inViewShape[:]); err != nil {
 		m.releaseBuffer(dstRoot)
 		return true, fmt.Errorf("create Metal Slice input view: %w", err)
 	}
 
-	defer func() {
-		_ = inView.Close()
-	}()
-
-	if outView, err = dst.View([]int64{outShape[ax], inner}); err != nil {
+	if outView, err = m.scopeView(dst, outViewShape[:]); err != nil {
 		m.releaseBuffer(dstRoot)
 		return true, fmt.Errorf("create Metal Slice output view: %w", err)
 	}
-
-	defer func() {
-		_ = outView.Close()
-	}()
 
 	rows := make([]int64, outShape[ax])
 	for j := range rows {
@@ -5870,12 +5833,132 @@ func (m *metalEvaluation) acquireBufferForDType(dtype gpu.DType, shape []int64) 
 		return root, root, nil
 	}
 
-	if out, err = root.View(shape); err != nil {
+	if out, err = m.scopeValueView(root, shape); err != nil {
 		return nil, nil, err
 	}
 
-	m.views = append(m.views, out)
 	return out, root, nil
+}
+
+// scopeView creates a zero-alloc scope-owned view when an active GPU scope is
+// open, falling back to a standalone tracked view when m.scope is nil.
+// Returned handles must only be used within the current scope before m.flush().
+func (m *metalEvaluation) scopeView(src *gpu.Tensor, shape []int64) (view *gpu.Tensor, err error) {
+	if m.scope != nil {
+		return m.scope.View(src, shape)
+	}
+
+	if view, err = src.View(shape); err != nil {
+		return nil, err
+	}
+
+	m.views = append(m.views, view)
+	return view, nil
+}
+
+// scopeValueView creates a zero-alloc scope-owned view that may be published
+// into m.values or held across steps; m.flush() promotes any still-live
+// scope-owned views to standalone views before closing the scope.
+func (m *metalEvaluation) scopeValueView(src *gpu.Tensor, shape []int64) (view *gpu.Tensor, err error) {
+	if m.scope != nil {
+		if view, err = m.scope.View(src, shape); err != nil {
+			return nil, err
+		}
+
+		if m.scopeOwnedViews == nil {
+			m.scopeOwnedViews = make(map[*gpu.Tensor]struct{})
+		}
+
+		m.scopeOwnedViews[view] = struct{}{}
+		return view, nil
+	}
+
+	if view, err = src.View(shape); err != nil {
+		return nil, err
+	}
+
+	m.views = append(m.views, view)
+	return view, nil
+}
+
+func (m *metalEvaluation) promoteScopeView(t *gpu.Tensor) (out *gpu.Tensor, err error) {
+	if t == nil {
+		return nil, nil
+	}
+
+	if _, ok := m.scopeOwnedViews[t]; !ok {
+		return t, nil
+	}
+
+	if out, err = t.View(t.Shape()); err != nil {
+		return nil, err
+	}
+
+	m.views = append(m.views, out)
+	return out, nil
+}
+
+func (m *metalEvaluation) promoteScopeViews() (err error) {
+	if len(m.scopeOwnedViews) == 0 {
+		return nil
+	}
+
+	for cur := m; cur != nil; cur = cur.parent {
+		for i, v := range cur.values {
+			if v != nil {
+				if cur.values[i], err = m.promoteScopeView(v); err != nil {
+					return err
+				}
+			}
+		}
+
+		for idx, res := range cur.fusedLNOut {
+			if res.tensor, err = m.promoteScopeView(res.tensor); err != nil {
+				return err
+			}
+
+			cur.fusedLNOut[idx] = res
+		}
+
+		for idx, held := range cur.fusedSDPAHeld {
+			if held == nil {
+				continue
+			}
+
+			if held.q, err = m.promoteScopeView(held.q); err != nil {
+				return err
+			}
+
+			if held.k, err = m.promoteScopeView(held.k); err != nil {
+				return err
+			}
+
+			if held.mask, err = m.promoteScopeView(held.mask); err != nil {
+				return err
+			}
+
+			cur.fusedSDPAHeld[idx] = held
+		}
+
+		for idx, res := range cur.fusedGatherDQOut {
+			if res.tensor, err = m.promoteScopeView(res.tensor); err != nil {
+				return err
+			}
+
+			cur.fusedGatherDQOut[idx] = res
+		}
+
+		for idx, dt := range cur.deferredTransposes {
+			if dt.srcTensor, err = m.promoteScopeView(dt.srcTensor); err != nil {
+				return err
+			}
+
+			cur.deferredTransposes[idx] = dt
+		}
+	}
+
+	clear(m.scopeOwnedViews)
+	return nil
 }
 
 func (m *metalEvaluation) acquireUploadBufferForDType(dtype gpu.DType, shape []int64) (out, root *gpu.Tensor, err error) {
@@ -6382,6 +6465,7 @@ func (m *metalEvaluation) materialize(e *evaluation, valueIndex int) (out *tenso
 			return nil, err
 		}
 
+		resident = m.values[valueIndex]
 		elements, _, err := tensor.ValidateShape(m.shapes[valueIndex], Int32)
 		if err != nil {
 			return nil, fmt.Errorf("validate Metal int32 index shape: %w", err)
@@ -6516,6 +6600,10 @@ func (m *metalEvaluation) downloadFloat32(src *gpu.Tensor, logicalShape []int64,
 		if err = m.scope.Cast(src, downloadTensor); err != nil {
 			return nil, fmt.Errorf("encode Metal %s->float32 %s cast: %w", src.DType(), opName, err)
 		}
+
+		downloadTensor = f32Root
+	} else if downloadTensor, err = m.promoteScopeView(downloadTensor); err != nil {
+		return nil, err
 	}
 
 	if err = m.flush(); err != nil {
@@ -6548,6 +6636,12 @@ func (m *metalEvaluation) downloadFloat32(src *gpu.Tensor, logicalShape []int64,
 func (m *metalEvaluation) flush() (err error) {
 	if m.scope == nil {
 		return nil
+	}
+
+	if err = m.promoteScopeViews(); err != nil {
+		_ = m.scope.Close()
+		m.scope = nil
+		return err
 	}
 
 	scope := m.scope
@@ -6625,6 +6719,7 @@ func (m *metalEvaluation) close() (err error) {
 		m.scope = nil
 	}
 
+	clear(m.scopeOwnedViews)
 	for _, view := range m.views {
 		if view != nil {
 			err = errors.Join(err, view.Close())
@@ -6633,6 +6728,7 @@ func (m *metalEvaluation) close() (err error) {
 
 	clear(m.views)
 	m.views = m.views[:0]
+	m.parent = nil
 	for idx, res := range m.fusedLNOut {
 		m.releaseBuffer(res.root)
 		delete(m.fusedLNOut, idx)
@@ -6704,6 +6800,11 @@ func (m *metalEvaluation) tryIf(e *evaluation, step operators.Step) (handled boo
 	subMetal.dynQuantShifted = make([]bool, len(branchPlan.values))
 	subMetal.refs = m.refs
 	subMetal.scopeLeased = m.scopeLeased
+	if m.scopeOwnedViews == nil {
+		m.scopeOwnedViews = make(map[*gpu.Tensor]struct{})
+	}
+	subMetal.scopeOwnedViews = m.scopeOwnedViews
+	subMetal.parent = m
 	subMetal.stepPosition = -1
 	subMetal.stats.Active = true
 	subEval.metal = &subMetal
