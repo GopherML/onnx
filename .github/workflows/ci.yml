@@ -50,3 +50,31 @@ jobs:
           name: coverage-ubuntu-latest
           files: ./coverage.out
           verbose: true
+
+  vulkan-lavapipe-coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.3"
+
+      - name: Install Vulkan Mesa lavapipe ICD
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
+
+      - name: Test Vulkan with coverage (lavapipe)
+        run: CGO_ENABLED=1 go test -tags=vulkan -count=1 -covermode=atomic -coverprofile=coverage-vulkan.out ./...
+
+      - name: Upload Vulkan coverage to Codecov
+        uses: codecov/codecov-action@v5
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          slug: GopherML/onnx
+          name: coverage-vulkan-lavapipe
+          files: ./coverage-vulkan.out
+          verbose: true
