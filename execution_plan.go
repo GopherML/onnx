@@ -97,7 +97,7 @@ func newExecutionPlanInternal(
 		}
 	}
 
-	if err = p.prepareCalls(ctx, execution.Device != DeviceMetal); err != nil {
+	if err = p.prepareCalls(ctx, !execution.Device.isGPU()); err != nil {
 		return nil, err
 	}
 
@@ -105,7 +105,7 @@ func newExecutionPlanInternal(
 		return nil, err
 	}
 
-	if execution.Device != DeviceMetal {
+	if !execution.Device.isGPU() {
 		if err = p.detectCPUFusedTransposeMatMul(ctx); err != nil {
 			return nil, err
 		}
@@ -116,7 +116,7 @@ func newExecutionPlanInternal(
 	}
 
 	p.destinationLimit = p.destinationBudget(ctx)
-	if execution.Device == DeviceMetal {
+	if execution.Device.isGPU() {
 		if sharedDevice != nil {
 			p.metal, err = newMetalPlanWithDevice(ctx, sharedDevice, false, sharedWeights, p.values, p.steps, p.lifetimes, p.outputNames, execution)
 		} else {
