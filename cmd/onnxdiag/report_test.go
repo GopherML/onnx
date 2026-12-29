@@ -138,4 +138,73 @@ func Test_Report_Render(t *testing.T) {
 			t.Fatalf("missing expanded_limits: SUCCESS")
 		}
 	})
+
+	t.Run("precision_benchmark_and_gpu_telemetry", func(t *testing.T) {
+		rep := &Report{
+			ModelPath: "rfdetr.onnx",
+			Device:    "vulkan",
+			Precision: "fp16",
+			Benchmark: &ParityReport{
+				LoadMode:    "expanded",
+				Device:      "vulkan",
+				Precision:   "fp16",
+				Warmup:      2,
+				Iters:       5,
+				RunDuration: 12 * time.Millisecond,
+				P50Duration: 11 * time.Millisecond,
+				P95Duration: 15 * time.Millisecond,
+				GPUStats: &GPUTelemetry{
+					Active:          true,
+					Backend:         "vulkan",
+					ScopeSubmits:    1,
+					DeviceOps:       42,
+					HostFallbackOps: 0,
+					HostUploads:     1,
+					HostDownloads:   2,
+				},
+			},
+		}
+
+		var buf bytes.Buffer
+		if err := rep.Render(&buf); err != nil {
+			t.Fatalf("Render() err = %v", err)
+		}
+
+		out := buf.String()
+		for _, sub := range []string{
+			"device=vulkan, precision=fp16",
+			"--- Synthetic Benchmark (mode=expanded, device=vulkan, precision=fp16) ---",
+			"benchmark: warmup=2 iters=5 p50=11ms p95=15ms",
+			"gpu_backend: vulkan (active=true)",
+			"gpu_stats: scope_submits=1 device_ops=42 host_fallback_ops=0 uploads=1 downloads=2",
+		} {
+			if !strings.Contains(out, sub) {
+				t.Fatalf("rendered output missing %q:\n%s", sub, out)
+			}
+		}
+
+		// Benchmark error branch.
+		rep.Benchmark = &ParityReport{LoadMode: "default", Device: "cpu", Precision: "fp32", Error: "bad input"}
+		buf.Reset()
+		if err := rep.Render(&buf); err != nil {
+			t.Fatalf("Render() err = %v", err)
+		}
+
+		if !strings.Contains(buf.String(), "status: ERROR: bad input") {
+			t.Fatalf("missing benchmark error status")
+		}
+
+		// Inactive GPU telemetry is omitted.
+		buf.Reset()
+		var sb strings.Builder
+		writeGPUTelemetry(&sb, &GPUTelemetry{Active: false})
+		if sb.Len() != 0 {
+			t.Fatalf("expected inactive GPU telemetry to be omitted, got %q", sb.String())
+		}
+
+		writeBenchmarkMetrics(&sb, &ParityReport{Warmup: 0, Iters: 1})
+		if sb.Len() != 0 {
+			t.Fatalf("expected single-iter benchmark metrics to be omitted, got %q", sb.String())
+		}
+	})
 }

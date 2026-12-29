@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/GopherML/onnx"
 )
@@ -250,5 +251,82 @@ func Test_Golden_AllDTypesAndCompareBranches(t *testing.T) {
 	loaded, err := NewGoldenSuite(p)
 	if err != nil || loaded.Case != "ok" {
 		t.Fatalf("NewGoldenSuite() = (%+v, %v)", loaded, err)
+	}
+}
+
+func Test_SyntheticBenchmark_And_Percentiles(t *testing.T) {
+	// Percentiles on empty, single, and multi-element unsorted slices.
+	if p50, p95 := latencyPercentiles(nil); p50 != 0 || p95 != 0 {
+		t.Fatalf("latencyPercentiles(nil) = (%s, %s)", p50, p95)
+	}
+
+	samples := make([]time.Duration, 21)
+	for i := range samples {
+		samples[i] = time.Duration(21-i) * time.Millisecond
+	}
+
+	p50, p95 := latencyPercentiles(samples)
+	if p50 != 11*time.Millisecond || p95 != 20*time.Millisecond {
+		t.Fatalf("latencyPercentiles(1..21ms) = (%s, %s), want (11ms, 20ms)", p50, p95)
+	}
+
+	// All supported synthetic dtype mappings + unsupported.
+	for _, dt := range []string{"float32", "float16", "int64", "int32", "int8", "uint8", "bool"} {
+		if _, ok := onnxDataTypeFromName(dt); !ok {
+			t.Fatalf("onnxDataTypeFromName(%q) returned false", dt)
+		}
+	}
+
+	if _, ok := onnxDataTypeFromName("float64"); ok {
+		t.Fatalf("onnxDataTypeFromName(float64) returned true")
+	}
+
+	// buildSyntheticInputs success (dynamic leading axis -> 1, defaulted skipped).
+	feed, err := buildSyntheticInputs([]ValueContract{
+		{Name: "defaulted_init", Defaulted: true},
+		{
+			Name:       "x",
+			DataType:   "float32",
+			ShapeKnown: true,
+			Dimensions: []DimensionSummary{{Kind: "symbolic", Symbol: "N"}, {Kind: "fixed", Value: 4}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("buildSyntheticInputs() err = %v", err)
+	}
+
+	if len(feed) != 1 || feed["x"].Shape()[0] != 1 || feed["x"].Shape()[1] != 4 {
+		t.Fatalf("unexpected synthetic feed: %+v", feed)
+	}
+
+	// buildSyntheticInputs error cases.
+	for _, bad := range []struct {
+		name      string
+		contracts []ValueContract
+		sub       string
+	}{
+		{name: "unknown_rank", contracts: []ValueContract{{Name: "x", ShapeKnown: false}}, sub: "unknown rank"},
+		{name: "dynamic_non_leading", contracts: []ValueContract{{Name: "x", ShapeKnown: true, Dimensions: []DimensionSummary{{Kind: "fixed", Value: 1}, {Kind: "symbolic", Symbol: "H"}}}}, sub: "dynamic non-leading axis"},
+		{name: "unsupported_dtype", contracts: []ValueContract{{Name: "x", DataType: "float64", ShapeKnown: true, Dimensions: []DimensionSummary{{Kind: "fixed", Value: 2}}}}, sub: "unsupported synthetic dtype"},
+	} {
+		if _, err := buildSyntheticInputs(bad.contracts); err == nil || !strings.Contains(err.Error(), bad.sub) {
+			t.Fatalf("%s: got err=%v, want substring %q", bad.name, err, bad.sub)
+		}
+	}
+
+	// runSyntheticBenchmark nil model and input error.
+	if rep := runSyntheticBenchmark(context.Background(), nil, nil, "default", AnalyzeOptions{Device: onnx.DeviceCPU}); rep.Error != "model is nil" {
+		t.Fatalf("nil model error = %q", rep.Error)
+	}
+
+	modelPath := filepath.Join("..", "..", "testdata", "profile", "identity.onnx")
+	model, err := onnx.LoadFile(context.Background(), modelPath, onnx.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = model.Close() }()
+
+	if rep := runSyntheticBenchmark(context.Background(), model, []ValueContract{{Name: "x", ShapeKnown: false}}, "default", AnalyzeOptions{Device: onnx.DeviceCPU}); !strings.Contains(rep.Error, "build synthetic inputs") {
+		t.Fatalf("bad synthetic input error = %q", rep.Error)
 	}
 }

@@ -376,14 +376,11 @@ func runVulkanParityCase(t *testing.T, graphBytes []byte, cpuOutputs []NamedTens
 func TestVulkanTransformerBlockParity(t *testing.T) {
 	requireVulkan(t)
 	const (
-		batch  int64 = 2
-		seqLen int64 = 8
-		// Keep hidden = heads*headDim = 8 so lavapipe stays green while pinned to
-		// neuralnetwork v0.37.0 (its layernorm.comp multi-warp barrier race for
-		// width > 8 is fixed in neuralnetwork v0.38.0).
-		heads   int64 = 2
-		headDim int64 = 4
-		ffn     int64 = 16
+		batch   int64 = 2
+		seqLen  int64 = 8
+		heads   int64 = 4
+		headDim int64 = 16
+		ffn     int64 = 128
 	)
 
 	hidden := heads * headDim
@@ -513,6 +510,191 @@ func TestVulkanBatchedEinsumParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	cases := []vulkanPrecisionCase{
+		{name: "fp32", wp: WeightFloat32, ap: ActivationFloat32, atol: 1e-4, rtol: 1e-4},
+		{name: "fp16", wp: WeightFloat16, ap: ActivationFloat16, atol: 2e-2, rtol: 2e-2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runVulkanParityCase(t, graphBytes, cpuOutputs, inputs, DeviceVulkan, tc)
+		})
+	}
+}
+
+func TestVulkanQDQParity(t *testing.T) {
+	requireVulkan(t)
+
+	convW := make([]int32, 3*2*3*3)
+	for i := range convW {
+		convW[i] = int32(((i * 17) % 41) - 20)
+	}
+	mmW := make([]int32, 12*4)
+	for i := range mmW {
+		mmW[i] = int32(((i * 13) % 31) - 15)
+	}
+
+	wire := &onnxpb.ModelProto{
+		IrVersion:    proto.Int64(8),
+		ProducerName: proto.String("onnx-vulkan-test"),
+		OpsetImport:  []*onnxpb.OperatorSetIdProto{{Domain: proto.String(""), Version: proto.Int64(13)}},
+		Graph: &onnxpb.GraphProto{
+			Name:   proto.String("vulkan_qdq_conv_relu_matmul"),
+			Input:  []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{1, 2, 4, 4})},
+			Output: []*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("y", []int64{1, 4})},
+			Initializer: []*onnxpb.TensorProto{
+				makeFloatInitializer("act_scale", nil, []float32{0.05}),
+				{Name: proto.String("act_zp"), DataType: proto.Int32(int32(onnxpb.TensorProto_UINT8)), RawData: []byte{128}},
+				{Name: proto.String("conv_w_q"), DataType: proto.Int32(int32(onnxpb.TensorProto_INT8)), Dims: []int64{3, 2, 3, 3}, Int32Data: convW},
+				makeFloatInitializer("conv_w_scale", []int64{3}, []float32{0.05, 0.08, 0.06}),
+				{Name: proto.String("conv_w_zp"), DataType: proto.Int32(int32(onnxpb.TensorProto_INT8)), Dims: []int64{3}, Int32Data: []int32{0, 1, -2}},
+				makeFloatInitializer("conv_b", []int64{3}, []float32{0.1, -0.2, 0.05}),
+				makeInt64Initializer("reshape_shape", []int64{2}, []int64{1, 12}),
+				{Name: proto.String("mm_w_q"), DataType: proto.Int32(int32(onnxpb.TensorProto_INT8)), Dims: []int64{12, 4}, Int32Data: mmW},
+				makeFloatInitializer("mm_w_scale", nil, []float32{0.04}),
+				{Name: proto.String("mm_w_zp"), DataType: proto.Int32(int32(onnxpb.TensorProto_INT8)), Int32Data: []int32{0}},
+			},
+			Node: []*onnxpb.NodeProto{
+				{Name: proto.String("q_act"), OpType: proto.String("QuantizeLinear"), Input: []string{"x", "act_scale", "act_zp"}, Output: []string{"x_q"}},
+				{Name: proto.String("dq_act"), OpType: proto.String("DequantizeLinear"), Input: []string{"x_q", "act_scale", "act_zp"}, Output: []string{"x_dq"}},
+				{
+					Name:   proto.String("dq_conv_w"),
+					OpType: proto.String("DequantizeLinear"),
+					Input:  []string{"conv_w_q", "conv_w_scale", "conv_w_zp"},
+					Output: []string{"conv_w_f32"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(0)},
+					},
+				},
+				{Name: proto.String("conv"), OpType: proto.String("Conv"), Input: []string{"x_dq", "conv_w_f32", "conv_b"}, Output: []string{"conv_out"}},
+				{Name: proto.String("relu"), OpType: proto.String("Relu"), Input: []string{"conv_out"}, Output: []string{"relu_out"}},
+				{Name: proto.String("reshape"), OpType: proto.String("Reshape"), Input: []string{"relu_out", "reshape_shape"}, Output: []string{"flat"}},
+				{Name: proto.String("dq_mm_w"), OpType: proto.String("DequantizeLinear"), Input: []string{"mm_w_q", "mm_w_scale", "mm_w_zp"}, Output: []string{"mm_w_f32"}},
+				{Name: proto.String("matmul"), OpType: proto.String("MatMul"), Input: []string{"flat", "mm_w_f32"}, Output: []string{"y"}},
+			},
+		},
+	}
+
+	graphBytes, err := proto.Marshal(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	x, err := NewFloat32([]int64{1, 2, 4, 4}, deterministicFloats(2*4*4, 9501))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := map[string]*Tensor{"x": x}
+
+	cpuModel := loadedModel(t, graphBytes, Options{Limits: largeModelLimits()})
+	cpuOutputs, err := modelSession(t, cpuModel).Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []vulkanPrecisionCase{
+		{name: "fp32", wp: WeightFloat32, ap: ActivationFloat32, atol: 1e-4, rtol: 1e-4},
+		{name: "fp16", wp: WeightFloat16, ap: ActivationFloat16, atol: 2e-2, rtol: 2e-2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runVulkanParityCase(t, graphBytes, cpuOutputs, inputs, DeviceVulkan, tc)
+		})
+	}
+}
+
+func TestVulkanDynamicQuantParity(t *testing.T) {
+	requireVulkan(t)
+
+	const (
+		batch = 1
+		seq   = 4
+		kDim  = 8
+		nDim  = 6
+	)
+
+	wQ := make([]byte, kDim*nDim)
+	wK := make([]byte, kDim*nDim)
+	wV := make([]byte, kDim*nDim)
+	for i := range kDim * nDim {
+		wQ[i] = byte(int8((i*7)%19 - 9))
+		wK[i] = byte(int8((i*11)%23 - 11))
+		wV[i] = byte(uint8(100 + (i*13)%50))
+	}
+
+	zpKPerCol := []byte{0xfe, 0, 3, 0xff, 2, 1} // int8: -2, 0, 3, -1, 2, 1
+	biasQ := []float32{0.1, -0.2, 0.3, -0.4, 0.5, -0.6}
+	biasK := []float32{-0.15, 0.25, -0.35, 0.45, -0.55, 0.65}
+	biasV := []float32{0.05, 0.1, -0.05, -0.1, 0.2, -0.2}
+
+	wire := buildDynamicQuantGraphModel(
+		11,
+		[]*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("x", []int64{batch, seq, kDim})},
+		[]*onnxpb.ValueInfoProto{makeFixedFloatValueInfo("out", []int64{batch, seq, nDim})},
+		[]*onnxpb.TensorProto{
+			{Name: proto.String("w_q"), DataType: proto.Int32(int32(onnxpb.TensorProto_INT8)), Dims: []int64{kDim, nDim}, RawData: wQ},
+			{Name: proto.String("zp_q"), DataType: proto.Int32(int32(onnxpb.TensorProto_INT8)), RawData: []byte{1}},
+			makeFloatInitializer("s_q", nil, []float32{0.025}),
+			makeFloatInitializer("b_q", []int64{nDim}, biasQ),
+
+			{Name: proto.String("w_k"), DataType: proto.Int32(int32(onnxpb.TensorProto_INT8)), Dims: []int64{kDim, nDim}, RawData: wK},
+			{Name: proto.String("zp_k"), DataType: proto.Int32(int32(onnxpb.TensorProto_INT8)), Dims: []int64{nDim}, RawData: zpKPerCol},
+			makeFloatInitializer("s_k", nil, []float32{0.03}),
+			makeFloatInitializer("b_k", []int64{nDim}, biasK),
+
+			{Name: proto.String("w_v"), DataType: proto.Int32(int32(onnxpb.TensorProto_UINT8)), Dims: []int64{kDim, nDim}, RawData: wV},
+			{Name: proto.String("zp_v"), DataType: proto.Int32(int32(onnxpb.TensorProto_UINT8)), RawData: []byte{120}},
+			makeFloatInitializer("s_v", nil, []float32{0.02}),
+			makeFloatInitializer("b_v", []int64{nDim}, biasV),
+		},
+		[]*onnxpb.NodeProto{
+			{Name: proto.String("dql"), OpType: proto.String("DynamicQuantizeLinear"), Input: []string{"x"}, Output: []string{"x_q", "x_s", "x_zp"}},
+
+			{Name: proto.String("mm_q"), OpType: proto.String("MatMulInteger"), Input: []string{"x_q", "w_q", "x_zp", "zp_q"}, Output: []string{"q_i32"}},
+			{Name: proto.String("cast_q"), OpType: proto.String("Cast"), Input: []string{"q_i32"}, Output: []string{"q_f32"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)}}},
+			{Name: proto.String("mul_sq"), OpType: proto.String("Mul"), Input: []string{"x_s", "s_q"}, Output: []string{"sc_q"}},
+			{Name: proto.String("mul_q"), OpType: proto.String("Mul"), Input: []string{"q_f32", "sc_q"}, Output: []string{"q_scaled"}},
+			{Name: proto.String("add_q"), OpType: proto.String("Add"), Input: []string{"q_scaled", "b_q"}, Output: []string{"q_out"}},
+
+			{Name: proto.String("mm_k"), OpType: proto.String("MatMulInteger"), Input: []string{"x_q", "w_k", "x_zp", "zp_k"}, Output: []string{"k_i32"}},
+			{Name: proto.String("cast_k"), OpType: proto.String("Cast"), Input: []string{"k_i32"}, Output: []string{"k_f32"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)}}},
+			{Name: proto.String("mul_sk"), OpType: proto.String("Mul"), Input: []string{"x_s", "s_k"}, Output: []string{"sc_k"}},
+			{Name: proto.String("mul_k"), OpType: proto.String("Mul"), Input: []string{"k_f32", "sc_k"}, Output: []string{"k_scaled"}},
+			{Name: proto.String("add_k"), OpType: proto.String("Add"), Input: []string{"k_scaled", "b_k"}, Output: []string{"k_out"}},
+
+			{Name: proto.String("mm_v"), OpType: proto.String("MatMulInteger"), Input: []string{"x_q", "w_v", "x_zp", "zp_v"}, Output: []string{"v_i32"}},
+			{Name: proto.String("cast_v"), OpType: proto.String("Cast"), Input: []string{"v_i32"}, Output: []string{"v_f32"}, Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(1)}}},
+			{Name: proto.String("mul_sv"), OpType: proto.String("Mul"), Input: []string{"x_s", "s_v"}, Output: []string{"sc_v"}},
+			{Name: proto.String("mul_v"), OpType: proto.String("Mul"), Input: []string{"v_f32", "sc_v"}, Output: []string{"v_scaled"}},
+			{Name: proto.String("add_v"), OpType: proto.String("Add"), Input: []string{"v_scaled", "b_v"}, Output: []string{"v_out"}},
+
+			{Name: proto.String("add_qk"), OpType: proto.String("Add"), Input: []string{"q_out", "k_out"}, Output: []string{"qk"}},
+			{Name: proto.String("add_qkv"), OpType: proto.String("Add"), Input: []string{"qk", "v_out"}, Output: []string{"out"}},
+		},
+	)
+
+	graphBytes, err := proto.Marshal(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Use an asymmetric range so neither zp nor src[idx]/scale lands on an
+	// exact .5 quantization tie (a symmetric range [-M, M] puts zp at 127.5).
+	xVals := make([]float32, batch*seq*kDim)
+	for i := range xVals {
+		xVals[i] = float32((i*7)%19-8) * 0.13
+	}
+	x, err := NewFloat32([]int64{batch, seq, kDim}, xVals)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := map[string]*Tensor{"x": x}
+
+	cpuModel := loadedModel(t, graphBytes, Options{Limits: largeModelLimits()})
+	cpuOutputs, err := modelSession(t, cpuModel).Run(context.Background(), inputs, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	cases := []vulkanPrecisionCase{
 		{name: "fp32", wp: WeightFloat32, ap: ActivationFloat32, atol: 1e-4, rtol: 1e-4},
 		{name: "fp16", wp: WeightFloat16, ap: ActivationFloat16, atol: 2e-2, rtol: 2e-2},
