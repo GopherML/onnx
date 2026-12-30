@@ -346,6 +346,10 @@ func (p *metalPlan) uploadConstants(
 		p.classifyStepInputs(step, constants, usedGeneral, usedTransposed, needsFloat32, reducedEligible)
 	}
 
+	if p.options.WeightPrecision != WeightFloat32 || p.options.ActivationPrecision == ActivationFloat16 {
+		markDETRLayerNormWeightsFloat32(steps, constants, needsFloat32)
+	}
+
 	if p.options.ActivationPrecision == ActivationFloat16 {
 		constFP16Eligible := computeConstFP16Eligible(constants, usedGeneral, needsFloat32)
 		p.activationNeedsFloat32, p.stepNeedsFloat32 = p.computeActivationFloat32NeedsWithOutputs(values, steps, constants, outputNames, constFP16Eligible)
@@ -1642,6 +1646,49 @@ func isDETRDecodeTailOp(step operators.Step) (ok bool) {
 	}
 }
 
+func isDETRProposalHeadOp(step operators.Step) (ok bool) {
+	switch step.Operator {
+	case "Relu", "Silu", "Tanh", "LeakyRelu",
+		"ReduceMax", "ReduceMin", "ReduceMean":
+		return true
+	default:
+		return isDETRCoordOp(step)
+	}
+}
+
+func hasDETRMarker(steps []operators.Step) (ok bool) {
+	for _, step := range steps {
+		if isDETRMarkerOp(step.Operator) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func markDETRLayerNormWeightsFloat32(
+	steps []operators.Step,
+	constants []*graph.Constant,
+	needsFloat32 []bool,
+) {
+	if !hasDETRMarker(steps) || len(needsFloat32) == 0 {
+		return
+	}
+
+	for _, step := range steps {
+		if step.Operator != "LayerNormalization" {
+			continue
+		}
+
+		for slot := 1; slot < len(step.Inputs) && slot <= 2; slot++ {
+			inIdx := step.Inputs[slot]
+			if inIdx >= 0 && inIdx < len(needsFloat32) && isConstantAt(constants, inIdx) {
+				needsFloat32[inIdx] = true
+			}
+		}
+	}
+}
+
 func isDETRDecoderOp(step operators.Step) (ok bool) {
 	switch step.Operator {
 	case "MatMul", "Gemm",
@@ -1835,10 +1882,108 @@ func (p *metalPlan) walkDETRChainFloat32(
 	}
 }
 
+// walkDETRProposalHeadFloat32 walks backward from pre-TopK proposal score and
+// GatherElements initial-box roots through the bounded two-stage encoder
+// proposal projection (enc_output + enc_output_norm), score head, and bbox MLP,
+// stopping right after the first projection linear layer upstream of
+// LayerNormalization so heavy backbone ViT blocks and Conv layers stay FP16.
+func (p *metalPlan) walkDETRProposalHeadFloat32(
+	producer []int,
+	steps []operators.Step,
+	constants []*graph.Constant,
+	roots []int,
+	maxDepth int,
+	markStepFloat32 func(step operators.Step),
+) {
+	if len(roots) == 0 || len(producer) == 0 {
+		return
+	}
+
+	type queueItem struct {
+		valIdx      int
+		depth       int
+		crossedNorm bool
+	}
+
+	visited := make([]bool, len(producer))
+	queue := make([]queueItem, 0, len(roots))
+	for _, r := range roots {
+		if r >= 0 && r < len(producer) && !visited[r] {
+			visited[r] = true
+			queue = append(queue, queueItem{valIdx: r, depth: 0})
+		}
+	}
+
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+
+		stepPos := producer[cur.valIdx]
+		if stepPos < 0 {
+			continue
+		}
+
+		step := steps[stepPos]
+		if step.Operator == "Transpose" && p.fusedTransposeStep != nil {
+			if _, fused := p.fusedTransposeStep[step.Index]; fused {
+				continue
+			}
+		}
+
+		if p.isSmallLinearHeadStep(step, constants) {
+			markStepFloat32(step)
+			if cur.crossedNorm || cur.depth >= maxDepth {
+				continue
+			}
+
+			for _, inIdx := range detrDataInputSlots(step) {
+				if inIdx >= 0 && inIdx < len(producer) && !isConstantAt(constants, inIdx) && !visited[inIdx] {
+					visited[inIdx] = true
+					queue = append(queue, queueItem{valIdx: inIdx, depth: cur.depth + 1, crossedNorm: cur.crossedNorm})
+				}
+			}
+
+			continue
+		}
+
+		if step.Operator == "LayerNormalization" {
+			markStepFloat32(step)
+			if cur.depth >= maxDepth || len(step.Inputs) == 0 {
+				continue
+			}
+
+			inIdx := step.Inputs[0]
+			if inIdx >= 0 && inIdx < len(producer) && !isConstantAt(constants, inIdx) && !visited[inIdx] {
+				visited[inIdx] = true
+				queue = append(queue, queueItem{valIdx: inIdx, depth: cur.depth + 1, crossedNorm: true})
+			}
+
+			continue
+		}
+
+		if !isDETRProposalHeadOp(step) {
+			continue
+		}
+
+		markStepFloat32(step)
+		if cur.depth >= maxDepth {
+			continue
+		}
+
+		for _, inIdx := range detrDataInputSlots(step) {
+			if inIdx >= 0 && inIdx < len(producer) && !isConstantAt(constants, inIdx) && !visited[inIdx] {
+				visited[inIdx] = true
+				queue = append(queue, queueItem{valIdx: inIdx, depth: cur.depth + 1, crossedNorm: cur.crossedNorm})
+			}
+		}
+	}
+}
+
 // markDETRPrecisionBridges keeps fine-grained detection coordinate transforms,
-// GridSample grid chains, TopK score heads, inverse-sigmoid Log inputs,
-// post-TopK query decoder subgraphs, and small terminal decode heads in FP32
-// while leaving the heavy backbone and encoder trunk projections in fast FP16.
+// GridSample grid chains, pre-TopK two-stage encoder proposal heads,
+// inverse-sigmoid Log inputs, post-TopK query decoder subgraphs, and small
+// terminal decode heads in FP32 while leaving the heavy backbone and encoder
+// trunk projections in fast FP16.
 func (p *metalPlan) markDETRPrecisionBridges(
 	values []operators.Value,
 	steps []operators.Step,
@@ -1851,12 +1996,13 @@ func (p *metalPlan) markDETRPrecisionBridges(
 	}
 
 	var (
-		hasMarker     bool
-		hasGridSample bool
-		gridRoots     []int
-		topKRoots     []int
-		topKOutRoots  []int
-		logRoots      []int
+		hasMarker       bool
+		hasGridSample   bool
+		gridRoots       []int
+		topKRoots       []int
+		topKOutRoots    []int
+		gatherDataRoots []int
+		logRoots        []int
 	)
 
 	for _, step := range steps {
@@ -1880,6 +2026,10 @@ func (p *metalPlan) markDETRPrecisionBridges(
 				if outIdx >= 0 && outIdx < len(values) {
 					topKOutRoots = append(topKOutRoots, outIdx)
 				}
+			}
+		case "GatherElements":
+			if len(step.Inputs) >= 1 && step.Inputs[0] >= 0 {
+				gatherDataRoots = append(gatherDataRoots, step.Inputs[0])
 			}
 		case "Log":
 			if len(step.Inputs) >= 1 && step.Inputs[0] >= 0 {
@@ -1906,7 +2056,11 @@ func (p *metalPlan) markDETRPrecisionBridges(
 	}
 
 	p.walkDETRChainFloat32(producer, steps, constants, gridRoots, 20, isDETRCoordOp, true, markStepFloat32)
-	p.walkDETRChainFloat32(producer, steps, constants, topKRoots, 8, isDETRDecodeTailOp, true, markStepFloat32)
+	p.walkDETRProposalHeadFloat32(producer, steps, constants, topKRoots, 16, markStepFloat32)
+	if len(topKRoots) > 0 && len(gatherDataRoots) > 0 {
+		p.walkDETRProposalHeadFloat32(producer, steps, constants, gatherDataRoots, 16, markStepFloat32)
+	}
+
 	p.walkDETRChainFloat32(producer, steps, constants, logRoots, 8, isDETRCoordOp, false, markStepFloat32)
 
 	if hasGridSample && len(topKOutRoots) > 0 {
@@ -1934,6 +2088,7 @@ func (p *metalPlan) markDETRWeightNeedsFloat32(
 	outputNames map[string]int,
 	needsFloat32 []bool,
 ) {
+	markDETRLayerNormWeightsFloat32(steps, constants, needsFloat32)
 	p.markDETRPrecisionBridges(values, steps, constants, outputNames, func(step operators.Step) {
 		for _, inIdx := range step.Inputs {
 			if inIdx >= 0 && inIdx < len(needsFloat32) {

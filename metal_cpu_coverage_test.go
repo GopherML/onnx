@@ -510,16 +510,16 @@ func TestMetalEvaluationPureGoHelpersAndFallbacks(t *testing.T) {
 		t.Fatal("expected ReduceMean-18 missing axes tensor false")
 	}
 
-	// resolveSingleAxisSlicePlan identity & single-axis non-identity.
+	// resolveMultiAxisSlicePlan identity & single-axis non-identity.
 	eval.storage.values[5] = mustTensorI64(t, []int64{1}, []int64{0})
 	eval.storage.values[4] = mustTensorI64(t, []int64{1}, []int64{2})
-	if outSh, _, _, _, isID, ok := resolveSingleAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{1, 5, 4}}, []int64{2, 2}); !ok || !isID || !slices.Equal(outSh, []int64{2, 2}) {
-		t.Fatalf("resolveSingleAxisSlicePlan identity = (%v, %v, %v)", outSh, isID, ok)
+	if outSh, active, isZero, ok := resolveMultiAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{1, 5, 4}}, []int64{2, 2}); !ok || isZero || len(active) != 0 || !slices.Equal(outSh, []int64{2, 2}) {
+		t.Fatalf("resolveMultiAxisSlicePlan identity = (%v, %v, %v, %v)", outSh, active, isZero, ok)
 	}
 
 	eval.storage.values[4] = mustTensorI64(t, []int64{1}, []int64{1})
-	if outSh, ax, st, sp, isID, ok := resolveSingleAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{1, 5, 4}}, []int64{2, 2}); !ok || isID || ax != 0 || st != 0 || sp != 1 || !slices.Equal(outSh, []int64{1, 2}) {
-		t.Fatalf("resolveSingleAxisSlicePlan = (%v, %d, %d, %d, %v, %v)", outSh, ax, st, sp, isID, ok)
+	if outSh, active, isZero, ok := resolveMultiAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{1, 5, 4}}, []int64{2, 2}); !ok || isZero || len(active) != 1 || active[0].axis != 0 || active[0].start != 0 || active[0].step != 1 || !slices.Equal(outSh, []int64{1, 2}) {
+		t.Fatalf("resolveMultiAxisSlicePlan = (%v, %v, %v, %v)", outSh, active, isZero, ok)
 	}
 }
 
@@ -765,13 +765,13 @@ func TestMetalEvaluationTryValidationAndPureBranches(t *testing.T) {
 		}
 	}
 
-	// Extra resolveSingleAxisSlicePlan error branches.
+	// Extra resolveMultiAxisSlicePlan error branches.
 	eval.storage.values[12] = mustTensorI64(t, []int64{1}, []int64{0})
-	if _, _, _, _, _, ok := resolveSingleAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{0, 13, 14, 12, 13}}, []int64{2, 2}); ok {
+	if _, _, _, ok := resolveMultiAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{0, 13, 14, 12, 13}}, []int64{2, 2}); ok {
 		t.Fatal("expected step==0 Slice false")
 	}
 
-	if _, _, _, _, _, ok := resolveSingleAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{0, 13, 14, 4}}, []int64{2, 2}); !ok {
+	if _, _, _, ok := resolveMultiAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{0, 13, 14, 4}}, []int64{2, 2}); !ok {
 		t.Fatal("expected valid axes=0 Slice true")
 	}
 }
@@ -1086,8 +1086,8 @@ func TestMetalPlanAndEvaluationExtraPureGoPaths(t *testing.T) {
 		t.Fatal("expected ReduceMean-18 single axis true")
 	}
 
-	if _, _, _, _, _, ok := resolveSingleAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{0, 3, 3, 3, 3}}, []int64{2, 3}); ok {
-		t.Fatal("expected Slice empty outShape false")
+	if outSh, _, isZero, ok := resolveMultiAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{0, 3, 3, 3, 3}}, []int64{2, 3}); !ok || !isZero || !slices.Equal(outSh, []int64{2, 0}) {
+		t.Fatalf("expected Slice empty outShape zero-element plan, got (%v, %v, %v)", outSh, isZero, ok)
 	}
 }
 
@@ -1302,38 +1302,42 @@ func TestMetalGauntlet5PureGoCoverage(t *testing.T) {
 		}
 	}
 
-	// 4. canUseMetalSliceAxis & resolveSingleAxisSlicePlan.
+	// 4. canUseMetalSliceAxis & resolveMultiAxisSlicePlan.
 	if !canUseMetalSliceAxis(6, 0, 1) || canUseMetalSliceAxis(7, 0, 1) ||
 		canUseMetalSliceAxis(3, math.MaxInt32+1, 1) || canUseMetalSliceAxis(3, 0, math.MinInt32-1) {
 		t.Fatal("canUseMetalSliceAxis mismatch")
 	}
 
 	// outer > 1, step != 1, negative starts/ends/axes.
-	if sOut, ax, st, sp, isID, sOK := resolveSingleAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{0, 14, 15, 16, 17}}, []int64{2, 3, 4}); !sOK || isID || ax != 1 || st != 0 || sp != 2 || !slices.Equal(sOut, []int64{2, 1, 4}) {
-		t.Fatalf("resolveSingleAxisSlicePlan(outer>1, step=2) = (%v, %d, %d, %d, %v, %v)", sOut, ax, st, sp, isID, sOK)
+	if sOut, active, isZero, sOK := resolveMultiAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{0, 14, 15, 16, 17}}, []int64{2, 3, 4}); !sOK || isZero || len(active) != 1 || active[0].axis != 1 || active[0].start != 0 || active[0].step != 2 || !slices.Equal(sOut, []int64{2, 1, 4}) {
+		t.Fatalf("resolveMultiAxisSlicePlan(outer>1, step=2) = (%v, %v, %v, %v)", sOut, active, isZero, sOK)
 	}
 
 	// Rank > 6 with outer > 1 rejected; rank > 6 with outer == 1 accepted.
 	eval.storage.values[14] = mustTensorI64(t, []int64{1}, []int64{0})
 	eval.storage.values[15] = mustTensorI64(t, []int64{1}, []int64{1})
 	eval.storage.values[16] = mustTensorI64(t, []int64{1}, []int64{1})
-	if _, _, _, _, _, sOK := resolveSingleAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{0, 14, 15, 16}}, []int64{2, 2, 2, 2, 2, 2, 2}); sOK {
+	if _, _, _, sOK := resolveMultiAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{0, 14, 15, 16}}, []int64{2, 2, 2, 2, 2, 2, 2}); sOK {
 		t.Fatal("expected rank>6 outer>1 Slice false")
 	}
 
-	if sOut, ax, _, _, _, sOK := resolveSingleAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{0, 14, 15, 16}}, []int64{1, 2, 2, 2, 2, 2, 2}); !sOK || ax != 1 || !slices.Equal(sOut, []int64{1, 1, 2, 2, 2, 2, 2}) {
-		t.Fatalf("expected rank>6 outer==1 Slice true, got (%v, %d, %v)", sOut, ax, sOK)
+	if sOut, active, _, sOK := resolveMultiAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{0, 14, 15, 16}}, []int64{1, 2, 2, 2, 2, 2, 2}); !sOK || len(active) != 1 || active[0].axis != 1 || !slices.Equal(sOut, []int64{1, 1, 2, 2, 2, 2, 2}) {
+		t.Fatalf("expected rank>6 outer==1 Slice true, got (%v, %v, %v)", sOut, active, sOK)
 	}
 
-	// Multi-axis slice rejected.
-	if _, _, _, _, _, sOK := resolveSingleAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{0, 18, 19}}, []int64{2, 3, 4}); sOK {
-		t.Fatal("expected multi-axis Slice false")
+	// Multi-axis slice accepted on rank <= 6, rejected on rank > 6.
+	if sOut, active, isZero, sOK := resolveMultiAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{0, 18, 19}}, []int64{2, 3, 4}); !sOK || isZero || len(active) != 2 || !slices.Equal(sOut, []int64{1, 2, 4}) {
+		t.Fatalf("expected multi-axis Slice accepted, got (%v, %v, %v, %v)", sOut, active, isZero, sOK)
 	}
 
-	// Zero-length slice rejected.
+	if _, _, _, sOK := resolveMultiAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{0, 18, 19}}, []int64{2, 3, 4, 1, 1, 1, 1}); sOK {
+		t.Fatal("expected rank>6 multi-axis Slice false")
+	}
+
+	// Zero-length slice accepted as zero-element plan.
 	eval.storage.values[15] = mustTensorI64(t, []int64{1}, []int64{0})
-	if _, _, _, _, _, sOK := resolveSingleAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{0, 14, 15, 16}}, []int64{2, 3, 4}); sOK {
-		t.Fatal("expected zero-length Slice false")
+	if sOut, active, isZero, sOK := resolveMultiAxisSlicePlan(eval, operators.Step{Operator: "Slice", Inputs: []int{0, 14, 15, 16}}, []int64{2, 3, 4}); !sOK || !isZero || len(active) != 0 || !slices.Equal(sOut, []int64{2, 0, 4}) {
+		t.Fatalf("expected zero-length Slice zero-element plan, got (%v, %v, %v, %v)", sOut, active, isZero, sOK)
 	}
 
 	// 5. tryStep pre-device fallbacks, ErrLimit, and nil-device errors for Abs/Exp/Erf, ReduceSum, Pow, Slice.
@@ -1350,7 +1354,7 @@ func TestMetalGauntlet5PureGoCoverage(t *testing.T) {
 		{Operator: "Pow", Inputs: []int{0, 12}, Outputs: []int{20}},
 		{Operator: "Pow", Inputs: []int{0, 13}, Outputs: []int{20}},
 		{Operator: "Slice", Inputs: []int{0, 14}, Outputs: []int{20}},
-		{Operator: "Slice", Inputs: []int{0, 18, 19}, Outputs: []int{20}},
+		{Operator: "Slice", Inputs: []int{0, 14, 15, 14, 14}, Outputs: []int{20}},
 	}
 
 	for _, step := range fallbackSteps {
@@ -3011,10 +3015,9 @@ func TestMetalAttentionMaskAndConstantOfShapeCPU(t *testing.T) {
 		}
 		m.values[2] = nil
 
-		// tryCast out-of-range int64 and Cast->Bool cpuOnly/empty/rank7.
+		// tryCast out-of-range int64 and Cast->Bool cpuOnly/rank7.
 		for _, step := range []operators.Step{
 			{Operator: "Cast", CastTo: Float32, Inputs: []int{1}, Outputs: []int{9}},
-			{Operator: "Cast", CastTo: Bool, Inputs: []int{3}, Outputs: []int{9}},
 			{Operator: "Cast", CastTo: Bool, Inputs: []int{5}, Outputs: []int{9}},
 			{Operator: "Cast", CastTo: Bool, Inputs: []int{2}, Outputs: []int{8}},
 			{Operator: "Unsqueeze", SchemaVersion: 13, Axes: []int64{0}, AxesSet: true, Inputs: []int{0}, Outputs: []int{8}},
@@ -5063,5 +5066,146 @@ func TestMetalCompareLogicalCastReduceHelpers(t *testing.T) {
 	}
 	if h, err := m2.tryStep(ev2, operators.Step{Operator: "ReduceSum", Axes: []int64{-1}, KeepDims: true, Inputs: []int{4}, Outputs: []int{4}}); !h || !errors.Is(err, boom) {
 		t.Fatalf("expected alloc error for ReduceSum, got (%v, %v)", h, err)
+	}
+}
+
+func TestZeroElemAndMultiAxisSlicePureGoCoverage(t *testing.T) {
+	if isZeroElementShape([]int64{1, 2, 3}) || isZeroElementShape([]int64{1, -1, 0}) || !isZeroElementShape([]int64{1, 0, 4}) {
+		t.Fatal("isZeroElementShape mismatch")
+	}
+
+	if !isSupportedEmptyHostDType(Float32) || !isSupportedEmptyHostDType(Int64) ||
+		!isSupportedEmptyHostDType(Bool) || !isSupportedEmptyHostDType(Int32) ||
+		isSupportedEmptyHostDType(Uint8) {
+		t.Fatal("isSupportedEmptyHostDType mismatch")
+	}
+
+	limits, err := (Limits{}).normalized()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const nVals = 24
+	planVals := make([]operators.Value, nVals)
+	for i := range planVals {
+		planVals[i] = operators.Value{Name: fmt.Sprintf("v%d", i)}
+	}
+	// Slot 20 expects Int64 to test shape/type mismatch errors.
+	planVals[20] = operators.Value{Name: "v20", Info: graph.ValueInfo{DataType: Int64}}
+
+	ev := &evaluation{
+		ctx:     context.Background(),
+		plan:    &executionPlan{values: planVals, limits: limits},
+		storage: runStorage{values: make([]*tensor.Tensor, nVals)},
+	}
+	m := &metalEvaluation{
+		plan:            &metalPlan{},
+		values:          make([]*gpu.Tensor, nVals),
+		roots:           make([]*gpu.Tensor, nVals),
+		shapes:          make([][]int64, nVals),
+		int32AsFloat32:  make([]bool, nVals),
+		int32AsInt32:    make([]bool, nVals),
+		int64AsFloat32:  make([]bool, nVals),
+		int64AsInt32:    make([]bool, nVals),
+		boolAsFloat32:   make([]bool, nVals),
+		boolAsInt32:     make([]bool, nVals),
+		dynQuantShifted: make([]bool, nVals),
+		refs:            map[*gpu.Tensor]int{},
+		scopeLeased:     map[*gpu.Tensor]bool{},
+		scopeOwnedViews: map[*gpu.Tensor]struct{}{},
+	}
+
+	// publishEmptyHostValue across all supported dtypes + error paths.
+	for _, tc := range []struct {
+		slot int
+		dt   DataType
+	}{
+		{0, Float32},
+		{1, Int64},
+		{2, Bool},
+		{3, Int32},
+	} {
+		if err := m.publishEmptyHostValue(ev, tc.slot, tc.dt, []int64{1, 0, 4}); err != nil {
+			t.Fatalf("publishEmptyHostValue(%v) = %v", tc.dt, err)
+		}
+		gotDT, gotSh := m.valueMeta(ev, tc.slot)
+		if gotDT != tc.dt || !slices.Equal(gotSh, []int64{1, 0, 4}) {
+			t.Fatalf("valueMeta(%d) = (%v, %v), want (%v, [1 0 4])", tc.slot, gotDT, gotSh, tc.dt)
+		}
+	}
+
+	if err := m.publishEmptyHostValue(ev, 20, Float32, []int64{1, 0, 4}); err == nil {
+		t.Fatal("expected publishEmptyHostValue dtype mismatch error")
+	}
+	if err := m.publishEmptyHostValue(ev, 4, Uint8, []int64{1, 0, 4}); err == nil {
+		t.Fatal("expected publishEmptyHostValue unsupported dtype error")
+	}
+
+	// publishInt64AsFloat32 success and mismatch error.
+	if err := m.publishInt64AsFloat32(ev, 5, &gpu.Tensor{}, nil, []int64{1, 2}); err != nil {
+		t.Fatalf("publishInt64AsFloat32 = %v", err)
+	}
+	if !m.int64AsFloat32[5] {
+		t.Fatal("expected int64AsFloat32[5] == true")
+	}
+	planVals[21] = operators.Value{Name: "v21", Info: graph.ValueInfo{DataType: Float32}}
+	if err := m.publishInt64AsFloat32(ev, 21, &gpu.Tensor{}, nil, []int64{1, 2}); err == nil {
+		t.Fatal("expected publishInt64AsFloat32 dtype mismatch error")
+	}
+
+	// Zero-element consumers: tryCast, tryTranspose, tryShapeView, tryExpand, tryConcat, trySlice.
+	ev.storage.values[6] = mustTensorI64(t, []int64{4}, []int64{1, 0, 2, 2})
+	ev.storage.values[7] = mustTensorI64(t, []int64{3}, []int64{1, 0, 4})
+	ev.storage.values[8] = mustTensorI64(t, []int64{1}, []int64{0})
+	ev.storage.values[9] = mustTensorI64(t, []int64{1}, []int64{0})
+	ev.storage.values[10] = mustTensorI64(t, []int64{1}, []int64{1})
+
+	// tryCast on zero-element Float32 -> Int64, Bool, Int32.
+	if h, err := m.tryStep(ev, operators.Step{Operator: "Cast", CastTo: Int64, Inputs: []int{0}, Outputs: []int{11}}); !h || err != nil {
+		t.Fatalf("tryCast(empty->Int64) = (%v, %v)", h, err)
+	}
+	if h, err := m.tryStep(ev, operators.Step{Operator: "Cast", CastTo: Bool, Inputs: []int{0}, Outputs: []int{12}}); !h || err != nil {
+		t.Fatalf("tryCast(empty->Bool) = (%v, %v)", h, err)
+	}
+	// tryTranspose on zero-element Float32.
+	if h, err := m.tryStep(ev, operators.Step{Operator: "Transpose", Permutation: []int64{0, 2, 1}, PermutationSet: true, Inputs: []int{0}, Outputs: []int{13}}); !h || err != nil {
+		t.Fatalf("tryTranspose(empty) = (%v, %v)", h, err)
+	}
+	// tryShapeView (Reshape) on zero-element Float32 and Int32.
+	if h, err := m.tryStep(ev, operators.Step{Operator: "Reshape", Inputs: []int{0, 6}, Outputs: []int{14}}); !h || err != nil {
+		t.Fatalf("tryShapeView(empty Reshape) = (%v, %v)", h, err)
+	}
+	if h, err := m.tryStep(ev, operators.Step{Operator: "Reshape", Inputs: []int{3, 6}, Outputs: []int{15}}); !h || err != nil {
+		t.Fatalf("tryShapeView(empty Int32 Reshape) = (%v, %v)", h, err)
+	}
+	// tryExpand on zero-element Float32.
+	if h, err := m.tryStep(ev, operators.Step{Operator: "Expand", Inputs: []int{0, 7}, Outputs: []int{16}}); !h || err != nil {
+		t.Fatalf("tryExpand(empty) = (%v, %v)", h, err)
+	}
+	// tryConcat of two zero-element tensors (both Float32 and Bool).
+	if h, err := m.tryStep(ev, operators.Step{Operator: "Concat", Axis: 1, Inputs: []int{0, 16}, Outputs: []int{17}}); !h || err != nil {
+		t.Fatalf("tryConcat(empty Float32) = (%v, %v)", h, err)
+	}
+	if h, err := m.tryStep(ev, operators.Step{Operator: "Concat", Axis: 1, Inputs: []int{2, 12}, Outputs: []int{18}}); !h || err != nil {
+		t.Fatalf("tryConcat(empty Bool) = (%v, %v)", h, err)
+	}
+	// trySlice producing zero-element output from a GPU-resident tensor WITHOUT flushing.
+	m.values[19] = &gpu.Tensor{}
+	m.shapes[19] = []int64{1, 300, 4}
+	if h, err := m.tryStep(ev, operators.Step{Operator: "Slice", Inputs: []int{19, 8, 9, 10}, Outputs: []int{22}}); !h || err != nil {
+		t.Fatalf("trySlice(gpu->empty) = (%v, %v)", h, err)
+	}
+	if dt, sh := m.valueMeta(ev, 22); dt != Float32 || !slices.Equal(sh, []int64{1, 0, 4}) {
+		t.Fatalf("trySlice(gpu->empty) meta = (%v, %v)", dt, sh)
+	}
+	if m.stats.ScopeSubmits != 0 || m.stats.HostFallbackOps != 0 {
+		t.Fatalf("expected 0 submits and 0 fallbacks for zero-element slice, got %+v", m.stats)
+	}
+
+	// Non-empty host-only Bool/Int64 Slice falls back cleanly when not on GPU.
+	ev.storage.values[23] = mustTensorI64(t, []int64{2, 3}, []int64{1, 2, 3, 4, 5, 6})
+	ev.storage.values[9] = mustTensorI64(t, []int64{1}, []int64{1})
+	if h, err := m.tryStep(ev, operators.Step{Operator: "Slice", Inputs: []int{23, 8, 9, 10}, Outputs: []int{22}}); h || err != nil {
+		t.Fatalf("trySlice(host Int64 non-empty) = (%v, %v), want (false, nil)", h, err)
 	}
 }
