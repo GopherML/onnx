@@ -419,3 +419,360 @@ func TestDETRShapeMemoConstOfShapeCastAndBoolWhereSingleScope(t *testing.T) {
 		}
 	}
 }
+
+func buildDETRProposalValidityMaskModel() *onnxpb.ModelProto {
+	f32 := int32(onnxpb.TensorProto_FLOAT)
+	i64 := int32(onnxpb.TensorProto_INT64)
+	intAttr := onnxpb.AttributeProto_INT
+	tensorAttr := onnxpb.AttributeProto_TENSOR
+
+	vi := func(name string, elem int32, dims ...int64) *onnxpb.ValueInfoProto {
+		shape := make([]*onnxpb.TensorShapeProto_Dimension, len(dims))
+		for i, d := range dims {
+			shape[i] = &onnxpb.TensorShapeProto_Dimension{
+				Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: d},
+			}
+		}
+		return &onnxpb.ValueInfoProto{
+			Name: proto.String(name),
+			Type: &onnxpb.TypeProto{
+				Value: &onnxpb.TypeProto_TensorType{
+					TensorType: &onnxpb.TypeProto_Tensor{
+						ElemType: proto.Int32(elem),
+						Shape:    &onnxpb.TensorShapeProto{Dim: shape},
+					},
+				},
+			},
+		}
+	}
+
+	initF32 := func(name string, dims []int64, vals []float32) *onnxpb.TensorProto {
+		return &onnxpb.TensorProto{Name: proto.String(name), DataType: proto.Int32(f32), Dims: dims, FloatData: vals}
+	}
+	initI64 := func(name string, dims []int64, vals []int64) *onnxpb.TensorProto {
+		return &onnxpb.TensorProto{Name: proto.String(name), DataType: proto.Int32(i64), Dims: dims, Int64Data: vals}
+	}
+
+	fillThree := &onnxpb.TensorProto{DataType: proto.Int32(f32), Dims: []int64{1}, FloatData: []float32{3.0}}
+
+	return &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+		Graph: &onnxpb.GraphProto{
+			Name: proto.String("two_stage_detr_proposal_validity_mask"),
+			Input: []*onnxpb.ValueInfoProto{
+				vi("boxes", f32, 1, 2500, 4),
+				vi("scores", f32, 1, 2500, 4),
+			},
+			Output: []*onnxpb.ValueInfoProto{
+				vi("topk_vals", f32, 1, 300, 4),
+				vi("topk_idx", i64, 1, 300, 4),
+			},
+			Initializer: []*onnxpb.TensorProto{
+				initI64("shape_1", []int64{1}, []int64{1}),
+				initF32("lo", nil, []float32{0.01}),
+				initF32("hi", nil, []float32{0.99}),
+				initF32("neg_inf", nil, []float32{-1e4}),
+				initI64("ax_neg1", []int64{1}, []int64{-1}),
+				initI64("k_300", []int64{1}, []int64{300}),
+			},
+			Node: []*onnxpb.NodeProto{
+				// ConstantOfShape(float32) -> Cast(float32->int64) produces threshold 3
+				{OpType: proto.String("ConstantOfShape"), Input: []string{"shape_1"}, Output: []string{"thresh_f32"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("value"), Type: &tensorAttr, T: fillThree}}},
+				{OpType: proto.String("Cast"), Input: []string{"thresh_f32"}, Output: []string{"thresh_i64"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: &intAttr, I: proto.Int64(int64(onnxpb.TensorProto_INT64))}}},
+				// boxes [1, 2500, 4] -> Greater(> 0.01) & Less(< 0.99) -> And
+				{OpType: proto.String("Greater"), Input: []string{"boxes", "lo"}, Output: []string{"gt_lo"}},
+				{OpType: proto.String("Less"), Input: []string{"boxes", "hi"}, Output: []string{"lt_hi"}},
+				{OpType: proto.String("And"), Input: []string{"gt_lo", "lt_hi"}, Output: []string{"in_bounds"}},
+				// Cast(bool->int64) -> ReduceSum(axis=-1, keepdims=1) -> Greater(> 3) -> Not -> Not
+				{OpType: proto.String("Cast"), Input: []string{"in_bounds"}, Output: []string{"in_bounds_i64"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: &intAttr, I: proto.Int64(int64(onnxpb.TensorProto_INT64))}}},
+				{OpType: proto.String("ReduceSum"), Input: []string{"in_bounds_i64", "ax_neg1"}, Output: []string{"valid_cnt"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("keepdims"), Type: &intAttr, I: proto.Int64(1)}}},
+				{OpType: proto.String("Greater"), Input: []string{"valid_cnt", "thresh_i64"}, Output: []string{"valid_gt3"}},
+				{OpType: proto.String("Not"), Input: []string{"valid_gt3"}, Output: []string{"invalid_mask"}},
+				{OpType: proto.String("Not"), Input: []string{"invalid_mask"}, Output: []string{"valid_mask"}},
+				// Where(mask, scores, -1e4) -> TopK(axis=1, k=300)
+				{OpType: proto.String("Where"), Input: []string{"valid_mask", "scores", "neg_inf"}, Output: []string{"masked_scores"}},
+				{OpType: proto.String("TopK"), Input: []string{"masked_scores", "k_300"}, Output: []string{"topk_vals", "topk_idx"},
+					Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("axis"), Type: &intAttr, I: proto.Int64(1)},
+						{Name: proto.String("largest"), Type: &intAttr, I: proto.Int64(1)},
+						{Name: proto.String("sorted"), Type: &intAttr, I: proto.Int64(1)},
+					}},
+			},
+		},
+	}
+}
+
+func makeDETRProposalValidityInputs(t *testing.T) (boxes, scores *Tensor) {
+	t.Helper()
+	boxData := make([]float32, 1*2500*4)
+	scoreData := make([]float32, 1*2500*4)
+	for i := 0; i < 2500; i++ {
+		for c := 0; c < 4; c++ {
+			idx := i*4 + c
+			// Make ~65% of proposals have all 4 coords strictly in (0.01, 0.99).
+			switch {
+			case i%7 == 0 && c == 0:
+				boxData[idx] = 0.005
+			case i%11 == 0 && c == 2:
+				boxData[idx] = 0.995
+			default:
+				boxData[idx] = 0.05 + 0.90*float32((i*31+c*17)%997)/997.0
+			}
+			// Unique deterministic scores so TopK ordering has zero ties.
+			scoreData[idx] = float32(((i*131+c*19)%2500)-1250)*0.01 + float32(i)*1e-5 + float32(c)*1e-4
+		}
+	}
+	var err error
+	if boxes, err = NewFloat32([]int64{1, 2500, 4}, boxData); err != nil {
+		t.Fatalf("new boxes: %v", err)
+	}
+	if scores, err = NewFloat32([]int64{1, 2500, 4}, scoreData); err != nil {
+		t.Fatalf("new scores: %v", err)
+	}
+	return boxes, scores
+}
+
+func verifyDETRProposalValidityMaskSingleScope(t *testing.T, device Device) {
+	t.Helper()
+	raw, err := proto.Marshal(buildDETRProposalValidityMaskModel())
+	if err != nil {
+		t.Fatalf("marshal model: %v", err)
+	}
+	boxes, scores := makeDETRProposalValidityInputs(t)
+	inputs := map[string]*Tensor{"boxes": boxes, "scores": scores}
+
+	ctx := context.Background()
+	cpuModel, err := LoadBytes(ctx, raw, Options{Execution: ExecutionOptions{Device: DeviceCPU}})
+	if err != nil {
+		t.Fatalf("load CPU: %v", err)
+	}
+	defer func() { _ = cpuModel.Close() }()
+	cpuSess, err := cpuModel.NewSession()
+	if err != nil {
+		t.Fatalf("CPU session: %v", err)
+	}
+	defer func() { _ = cpuSess.Close() }()
+	cpuOuts, err := cpuSess.Run(ctx, inputs, RunOptions{})
+	if err != nil {
+		t.Fatalf("CPU run: %v", err)
+	}
+	wantVals, err := cpuOuts[0].Tensor.Float32Values()
+	if err != nil {
+		t.Fatalf("CPU topk_vals: %v", err)
+	}
+	wantIdx, err := cpuOuts[1].Tensor.Int64Values()
+	if err != nil {
+		t.Fatalf("CPU topk_idx: %v", err)
+	}
+
+	gpuModel, err := LoadBytes(ctx, raw, Options{Execution: ExecutionOptions{Device: device}})
+	if errors.Is(err, ErrUnavailable) {
+		t.Skipf("device %v unavailable: %v", device, err)
+	}
+	if err != nil {
+		t.Fatalf("load GPU (%v): %v", device, err)
+	}
+	defer func() { _ = gpuModel.Close() }()
+	gpuSess, err := gpuModel.NewSession()
+	if err != nil {
+		t.Fatalf("GPU session: %v", err)
+	}
+	defer func() { _ = gpuSess.Close() }()
+
+	// Run 1 (shape memo record) + Run 2 (warm single-scope steady state).
+	if _, err := gpuSess.Run(ctx, inputs, RunOptions{}); err != nil {
+		t.Fatalf("GPU run 1: %v", err)
+	}
+	gpuOuts, err := gpuSess.Run(ctx, inputs, RunOptions{})
+	if err != nil {
+		t.Fatalf("GPU run 2: %v", err)
+	}
+	stats, err := gpuSess.GPUStats()
+	if err != nil || !stats.Active {
+		t.Fatalf("GPUStats = (%+v, %v), want Active=true", stats, err)
+	}
+	if stats.ScopeSubmits != 1 || stats.HostFallbackOps != 0 {
+		t.Fatalf("device=%v stats=%+v, want ScopeSubmits=1 HostFallbackOps=0", device, stats)
+	}
+
+	gotVals, err := gpuOuts[0].Tensor.Float32Values()
+	if err != nil {
+		t.Fatalf("GPU topk_vals: %v", err)
+	}
+	gotIdx, err := gpuOuts[1].Tensor.Int64Values()
+	if err != nil {
+		t.Fatalf("GPU topk_idx: %v", err)
+	}
+	var maxAbsErr float64
+	nanCount := 0
+	for i := range wantVals {
+		if math.IsNaN(float64(gotVals[i])) || math.IsInf(float64(gotVals[i]), 0) {
+			nanCount++
+			continue
+		}
+		if d := math.Abs(float64(gotVals[i] - wantVals[i])); d > maxAbsErr {
+			maxAbsErr = d
+		}
+	}
+	if nanCount != 0 {
+		t.Fatalf("device=%v got %d NaN/Inf values", device, nanCount)
+	}
+	if maxAbsErr > 1e-5 {
+		t.Fatalf("device=%v maxAbsErr=%g exceeds 1e-5", device, maxAbsErr)
+	}
+	for i := range wantIdx {
+		if gotIdx[i] != wantIdx[i] {
+			t.Fatalf("device=%v topk_idx[%d]=%d want %d", device, i, gotIdx[i], wantIdx[i])
+		}
+	}
+	t.Logf("device=%v ScopeSubmits=%d HostFallbackOps=%d DeviceOps=%d NaN=%d maxAbsErr=%g",
+		device, stats.ScopeSubmits, stats.HostFallbackOps, stats.DeviceOps, nanCount, maxAbsErr)
+}
+
+func TestDETRProposalValidityMaskSingleScopeMetal(t *testing.T) {
+	verifyDETRProposalValidityMaskSingleScope(t, DeviceMetal)
+}
+
+func TestGPUCompareLogicalCastReduceOutputsMetal(t *testing.T) {
+	f32 := int32(onnxpb.TensorProto_FLOAT)
+	i64 := int32(onnxpb.TensorProto_INT64)
+	i32 := int32(onnxpb.TensorProto_INT32)
+	bl := int32(onnxpb.TensorProto_BOOL)
+	intAttr := onnxpb.AttributeProto_INT
+
+	vi := func(name string, elem int32, dims ...int64) *onnxpb.ValueInfoProto {
+		shape := make([]*onnxpb.TensorShapeProto_Dimension, len(dims))
+		for i, d := range dims {
+			shape[i] = &onnxpb.TensorShapeProto_Dimension{
+				Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: d},
+			}
+		}
+		return &onnxpb.ValueInfoProto{
+			Name: proto.String(name),
+			Type: &onnxpb.TypeProto{
+				Value: &onnxpb.TypeProto_TensorType{
+					TensorType: &onnxpb.TypeProto_Tensor{
+						ElemType: proto.Int32(elem),
+						Shape:    &onnxpb.TensorShapeProto{Dim: shape},
+					},
+				},
+			},
+		}
+	}
+
+	model := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+		Graph: &onnxpb.GraphProto{
+			Name:  proto.String("gpu_compare_logical_cast_outputs"),
+			Input: []*onnxpb.ValueInfoProto{vi("x", f32, 2, 4)},
+			Output: []*onnxpb.ValueInfoProto{
+				vi("out_bool", bl, 2, 4),
+				vi("out_i64", i64, 2, 4),
+				vi("out_i32", i32, 2, 4),
+				vi("out_f32", f32, 2, 4),
+			},
+			Initializer: []*onnxpb.TensorProto{
+				{Name: proto.String("c_lo"), DataType: proto.Int32(f32), FloatData: []float32{0.0}},
+				{Name: proto.String("c_hi"), DataType: proto.Int32(f32), FloatData: []float32{2.0}},
+				{Name: proto.String("c_two"), DataType: proto.Int32(i64), Int64Data: []int64{2}},
+			},
+			Node: []*onnxpb.NodeProto{
+				{OpType: proto.String("GreaterOrEqual"), Input: []string{"x", "c_lo"}, Output: []string{"ge"}},
+				{OpType: proto.String("LessOrEqual"), Input: []string{"x", "c_hi"}, Output: []string{"le"}},
+				{OpType: proto.String("Or"), Input: []string{"ge", "le"}, Output: []string{"or_b"}},
+				{OpType: proto.String("Equal"), Input: []string{"ge", "or_b"}, Output: []string{"out_bool"}},
+				{OpType: proto.String("Cast"), Input: []string{"x"}, Output: []string{"out_i64"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: &intAttr, I: proto.Int64(int64(onnxpb.TensorProto_INT64))}}},
+				{OpType: proto.String("Cast"), Input: []string{"x"}, Output: []string{"out_i32"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: &intAttr, I: proto.Int64(int64(onnxpb.TensorProto_INT32))}}},
+				{OpType: proto.String("Equal"), Input: []string{"out_i64", "c_two"}, Output: []string{"eq_i64"}},
+				{OpType: proto.String("Cast"), Input: []string{"eq_i64"}, Output: []string{"eq_f32"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: &intAttr, I: proto.Int64(int64(onnxpb.TensorProto_FLOAT))}}},
+				{OpType: proto.String("Cast"), Input: []string{"out_i64"}, Output: []string{"i64_f32"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: &intAttr, I: proto.Int64(int64(onnxpb.TensorProto_FLOAT))}}},
+				{OpType: proto.String("Add"), Input: []string{"eq_f32", "i64_f32"}, Output: []string{"out_f32"}},
+			},
+		},
+	}
+
+	raw, err := proto.Marshal(model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x, err := NewFloat32([]int64{2, 4}, []float32{-1.0, 0.0, 1.0, 2.0, 2.0, 3.0, -0.5, 1.5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	cpuModel, err := LoadBytes(ctx, raw, Options{Execution: ExecutionOptions{Device: DeviceCPU}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cpuModel.Close() }()
+	cpuSess, err := cpuModel.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cpuSess.Close() }()
+	cpuOuts, err := cpuSess.Run(ctx, map[string]*Tensor{"x": x}, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gpuModel, err := LoadBytes(ctx, raw, Options{Execution: ExecutionOptions{Device: DeviceMetal}})
+	if errors.Is(err, ErrUnavailable) {
+		t.Skipf("metal unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = gpuModel.Close() }()
+	gpuSess, err := gpuModel.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = gpuSess.Close() }()
+	gpuOuts, err := gpuSess.Run(ctx, map[string]*Tensor{"x": x}, RunOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats, err := gpuSess.GPUStats()
+	if err != nil || !stats.Active || stats.ScopeSubmits != 1 || stats.HostFallbackOps != 0 {
+		t.Fatalf("stats = (%+v, %v), want ScopeSubmits=1 HostFallbackOps=0", stats, err)
+	}
+
+	wantBool, _ := cpuOuts[0].Tensor.BoolValues()
+	gotBool, _ := gpuOuts[0].Tensor.BoolValues()
+	for i := range wantBool {
+		if gotBool[i] != wantBool[i] {
+			t.Errorf("out_bool[%d]=%v want %v", i, gotBool[i], wantBool[i])
+		}
+	}
+	wantI64, _ := cpuOuts[1].Tensor.Int64Values()
+	gotI64, _ := gpuOuts[1].Tensor.Int64Values()
+	for i := range wantI64 {
+		if gotI64[i] != wantI64[i] {
+			t.Errorf("out_i64[%d]=%d want %d", i, gotI64[i], wantI64[i])
+		}
+	}
+	wantI32, _ := cpuOuts[2].Tensor.Int32Values()
+	gotI32, _ := gpuOuts[2].Tensor.Int32Values()
+	for i := range wantI32 {
+		if gotI32[i] != wantI32[i] {
+			t.Errorf("out_i32[%d]=%d want %d", i, gotI32[i], wantI32[i])
+		}
+	}
+	wantF32, _ := cpuOuts[3].Tensor.Float32Values()
+	gotF32, _ := gpuOuts[3].Tensor.Float32Values()
+	for i := range wantF32 {
+		if math.Abs(float64(gotF32[i]-wantF32[i])) > 1e-5 {
+			t.Errorf("out_f32[%d]=%g want %g", i, gotF32[i], wantF32[i])
+		}
+	}
+}

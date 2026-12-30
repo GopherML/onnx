@@ -120,7 +120,7 @@ func (m *metalEvaluation) finishInt32IndexDownload(e *evaluation, valueIndex int
 }
 
 func (m *metalEvaluation) setInt64AsInt32Flags(outIdx int) {
-	m.int32AsFloat32[outIdx], m.int64AsFloat32[outIdx], m.int64AsInt32[outIdx], m.boolAsFloat32[outIdx], m.dynQuantShifted[outIdx] = false, false, true, false, false
+	m.int32AsFloat32[outIdx], m.int32AsInt32[outIdx], m.int64AsFloat32[outIdx], m.int64AsInt32[outIdx], m.boolAsFloat32[outIdx], m.boolAsInt32[outIdx], m.dynQuantShifted[outIdx] = false, false, false, true, false, false, false
 }
 
 func (m *metalEvaluation) publishInt64AsInt32(e *evaluation, outIdx int, dst, root *gpu.Tensor, shape []int64) (err error) {
@@ -215,7 +215,7 @@ func (m *metalEvaluation) tryGridSample(e *evaluation, step operators.Step) (han
 
 func (m *metalEvaluation) ensureIntAsInt32(e *evaluation, valueIndex int) (out *gpu.Tensor, ok bool, err error) {
 	if m.values[valueIndex] != nil {
-		return m.values[valueIndex], m.int64AsInt32[valueIndex] || m.values[valueIndex].DType() == gpu.Int32, nil
+		return m.values[valueIndex], m.int64AsInt32[valueIndex] || m.int32AsInt32[valueIndex], nil
 	}
 
 	var (
@@ -266,7 +266,9 @@ func (m *metalEvaluation) ensureIntAsInt32(e *evaluation, valueIndex int) (out *
 	m.roots[valueIndex] = root
 	m.shapes[valueIndex] = shape
 	if isInt64 {
-		m.int64AsInt32[valueIndex] = true
+		m.setInt64AsInt32Flags(valueIndex)
+	} else {
+		m.setInt32AsInt32Flags(valueIndex)
 	}
 	m.stats.HostUploads++
 	return out, true, nil

@@ -705,3 +705,8 @@ func TestVulkanDynamicQuantParity(t *testing.T) {
 		})
 	}
 }
+
+func TestVulkanDETRProposalValidityMaskSingleScope(t *testing.T) {
+	requireVulkan(t)
+	verifyDETRProposalValidityMaskSingleScope(t, DeviceVulkan)
+}
