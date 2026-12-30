@@ -46,13 +46,13 @@ func TestDirectoryResolverRangesAndLifetime(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	defer first.Close()
+	defer closeForTest(t, first)
 	second, err := resolver.Resolve(ctx, "weights.bin", 13, 6)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	defer second.Close()
+	defer closeForTest(t, second)
 	if err = resolver.Close(); err != nil {
 		t.Fatal(err)
 	}

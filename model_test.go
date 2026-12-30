@@ -16,6 +16,13 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func closeForTest(t *testing.T, resource io.Closer) {
+	t.Helper()
+	if err := resource.Close(); err != nil {
+		t.Errorf("close %T: %v", resource, err)
+	}
+}
+
 func modelFixture(t *testing.T, name string) (data []byte) {
 	t.Helper()
 	var err error
@@ -80,7 +87,7 @@ func TestLoadEntrypoints(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			defer model.Close()
+			defer closeForTest(t, model)
 			metadata := model.Metadata()
 			if metadata.Name != "profile_identity" || metadata.Producer != "itsmontoya/onnx RT-01" || metadata.IRVersion != 8 || metadata.Opset != 13 || metadata.Inputs[0].Name != "x" || metadata.Outputs[0].Name != "y" {
 				t.Fatalf("metadata: %+v", metadata)
@@ -151,7 +158,8 @@ func TestLoadValidationAndCauses(t *testing.T) {
 		t.Fatalf("file cause: %v, %v", model, err)
 	}
 
-	if model, err := LoadFile(nil, missing, Options{}); model != nil || !errors.Is(err, ErrInvalidArgument) || errors.Is(err, os.ErrNotExist) {
+	var nilContext context.Context
+	if model, err := LoadFile(nilContext, missing, Options{}); model != nil || !errors.Is(err, ErrInvalidArgument) || errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("file pre-I/O validation: %v, %v", model, err)
 	}
 

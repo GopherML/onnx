@@ -423,7 +423,8 @@ func TestSessionStateAndOperatorFailureRecovery(t *testing.T) {
 
 	model := loadedModel(t, modelFixture(t, "profile/identity"), Options{})
 	session := modelSession(t, model)
-	if outputs, err := session.Run(nil, nil, RunOptions{}); outputs != nil || err != ErrInvalidArgument {
+	var nilContext context.Context
+	if outputs, err := session.Run(nilContext, nil, RunOptions{}); outputs != nil || err != ErrInvalidArgument {
 		t.Fatalf("nil run context: %v, %v", outputs, err)
 	}
 

@@ -1380,11 +1380,7 @@ func (o *graphOptimizer) withinFoldBudget(bytes, workspace int64) (ok bool) {
 	}
 
 	available := o.plan.limits.MaxLoadBytes - o.plan.loadBytes
-	if bytes > available {
-		return false
-	}
-
-	return true
+	return bytes <= available
 }
 
 func (o *graphOptimizer) matchesStaticOutput(outIdx int, dataType DataType, shape []int64) (ok bool) {
@@ -1524,7 +1520,7 @@ func (o *graphOptimizer) scalarFloat32(valueIdx int) (val float32, ok bool) {
 	}
 
 	shape := constant.Borrow().Shape()
-	if len(shape) != 0 && !(len(shape) == 1 && shape[0] == 1) {
+	if len(shape) > 1 || (len(shape) == 1 && shape[0] != 1) {
 		return 0, false
 	}
 

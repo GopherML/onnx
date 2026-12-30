@@ -131,10 +131,6 @@ func fixtureInputs(graph string, batch int) (inputs map[string]*onnx.Tensor, err
 
 	inputs = map[string]*onnx.Tensor{"features": value}
 	if graph == "branch" {
-		if graph == "cnn" {
-			count = batch * 16
-		}
-
 		if value, err = onnx.NewFloat32(shape, residual[:batch*2]); err != nil {
 			return nil, fmt.Errorf("create residual: %w", err)
 		}

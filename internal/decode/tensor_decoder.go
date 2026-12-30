@@ -607,11 +607,12 @@ func (d *TensorDecoder) Materialize(ctx context.Context, shape []int64, floats [
 	}
 
 	wire := onnxpb.TensorProto{Dims: shape, FloatData: floats, Int64Data: integers}
-	if dataType == tensor.Float32 {
+	switch dataType {
+	case tensor.Float32:
 		wire.DataType = proto.Int32(int32(onnxpb.TensorProto_FLOAT))
-	} else if dataType == tensor.Int64 {
+	case tensor.Int64:
 		wire.DataType = proto.Int32(int32(onnxpb.TensorProto_INT64))
-	} else {
+	default:
 		return nil, fmt.Errorf("%w: Constant materialization type", ErrUnsupported)
 	}
 

@@ -448,7 +448,7 @@ func TestDestinationStorageMNISTBoundAndLifetimeMap(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	defer model.Close()
+	defer closeForTest(t, model)
 	session := modelSession(t, model)
 	inputs := map[string]*Tensor{"Input3": floatTensor(t, []int64{1, 1, 28, 28}, make([]float32, 784))}
 	if _, err = session.Run(context.Background(), inputs, RunOptions{}); err != nil {

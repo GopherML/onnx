@@ -860,7 +860,7 @@ func (m *metalEvaluation) tryPad(e *evaluation, step operators.Step) (handled bo
 		return false, nil
 	}
 
-	mode := gpu.PadModeConstant
+	var mode gpu.PadMode
 	padModeName := step.PadMode
 	if padModeName == "" {
 		padModeName = "constant"
@@ -6073,10 +6073,6 @@ func (m *metalEvaluation) ensureDType(val *gpu.Tensor, target gpu.DType) (out, t
 	}
 
 	return dst, tmpRoot, nil
-}
-
-func (m *metalEvaluation) acquireBuffer(shape []int64) (out, root *gpu.Tensor, err error) {
-	return m.acquireBufferForDType(gpu.Float32, shape)
 }
 
 func (m *metalEvaluation) acquireBufferForDType(dtype gpu.DType, shape []int64) (out, root *gpu.Tensor, err error) {

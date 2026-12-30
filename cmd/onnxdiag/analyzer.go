@@ -206,10 +206,6 @@ func (a *Analyzer) inspectEnvelope(wire *onnxpb.ModelProto, report *Report) {
 		report.UnsupportedModelFeatures = append(report.UnsupportedModelFeatures,
 			fmt.Sprintf("training_information: %d entry(s)", len(wire.TrainingInfo)))
 	}
-
-	if wire.Graph != nil {
-		// Top-level and subgraph envelope features are collected in collectGraphEnvelope.
-	}
 }
 
 const maxSubgraphDepth = 64

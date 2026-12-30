@@ -130,7 +130,8 @@ func parseEinsumSubscript(s string, isOutput bool) (sub EinsumSubscript, err err
 		}
 
 		ch := s[i]
-		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+		isLetter := ('a' <= ch && ch <= 'z') || ('A' <= ch && ch <= 'Z')
+		if !isLetter {
 			return sub, fmt.Errorf("invalid label character %q in %q", ch, s)
 		}
 
