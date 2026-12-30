@@ -2255,7 +2255,7 @@ func isGuaranteedCPUOnlyConsumerSlot(
 	case "Identity":
 		return false
 	case "Cast":
-		return step.CastTo != Float32 && step.CastTo != Bool
+		return step.CastTo != Float32 && step.CastTo != Bool && step.CastTo != Int64 && step.CastTo != Int32
 	case "QuantizeLinear":
 		if fusedQDQSkip != nil && slot == 0 {
 			if _, fused := fusedQDQSkip[step.Index]; fused {
@@ -2290,12 +2290,27 @@ func isGuaranteedCPUOnlyConsumerSlot(
 		}
 
 		return values[step.Inputs[slot]].Info.DataType != Float32
-	case "Gather", "Slice", "ReduceSum":
+	case "Gather", "Slice":
 		if slot != 0 {
 			return true
 		}
 
 		return values[step.Inputs[0]].Info.DataType != Float32
+	case "ReduceSum":
+		if slot != 0 {
+			return true
+		}
+
+		dt := values[step.Inputs[0]].Info.DataType
+		return dt != Float32 && dt != Int64 && dt != Int32 && dt != Bool
+	case "Greater", "GreaterOrEqual", "Less", "LessOrEqual":
+		dt := values[step.Inputs[slot]].Info.DataType
+		return dt != Float32 && dt != Int64 && dt != Int32
+	case "Equal":
+		dt := values[step.Inputs[slot]].Info.DataType
+		return dt != Float32 && dt != Int64 && dt != Int32 && dt != Bool
+	case "And", "Or", "Not":
+		return values[step.Inputs[slot]].Info.DataType != Bool
 	case "Add", "Sub", "Mul", "Div",
 		"MatMul", "Gemm",
 		"Relu", "Sigmoid", "Tanh", "Gelu", "Silu", "Sqrt", "Abs", "Exp", "Erf", "Clip", "LeakyRelu",

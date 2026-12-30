@@ -453,7 +453,7 @@ func TestMetalEvaluationPureGoHelpersAndFallbacks(t *testing.T) {
 		{Operator: "Clip", Inputs: []int{1, 5, 3}, Outputs: []int{4}},
 		{Operator: "LeakyRelu", Alpha: float32(math.NaN()), Inputs: []int{1}, Outputs: []int{4}},
 		{Operator: "LeakyRelu", Inputs: []int{0}, Outputs: []int{4}},
-		{Operator: "Cast", CastTo: Int64, Inputs: []int{1}, Outputs: []int{4}},
+		{Operator: "Cast", CastTo: Uint8, Inputs: []int{1}, Outputs: []int{4}},
 		{Operator: "Cast", CastTo: Float32, Inputs: []int{3}, Outputs: []int{4}},
 		{Operator: "Cast", CastTo: Bool, Inputs: []int{0}, Outputs: []int{4}},
 		{Operator: "Where", Inputs: []int{0, 1}, Outputs: []int{4}},
@@ -2854,8 +2854,8 @@ func TestMetalAttentionMaskAndConstantOfShapeCPU(t *testing.T) {
 			t.Fatal("Cast->Bool must not be guaranteed CPU-only")
 		}
 
-		if !isGuaranteedCPUOnlyConsumerSlot(operators.Step{Operator: "Cast", CastTo: Int64, Inputs: []int{0}}, 0, vals, nil, nil) {
-			t.Fatal("Cast->Int64 should be guaranteed CPU-only")
+		if !isGuaranteedCPUOnlyConsumerSlot(operators.Step{Operator: "Cast", CastTo: Uint8, Inputs: []int{0}}, 0, vals, nil, nil) {
+			t.Fatal("Cast->Uint8 should be guaranteed CPU-only")
 		}
 
 		for _, op := range []string{"Reshape", "Squeeze", "Unsqueeze"} {
@@ -4727,5 +4727,341 @@ func TestShapeMemoBoolLogicReduceSumAndConstOfShapeCast(t *testing.T) {
 	m2.stepPosition = 10
 	if handled, sErr := m2.tryStep(ev2, cosStep); !handled || sErr != nil {
 		t.Fatalf("expected memo hit tryStep to skip ConstantOfShape, got (%v, %v)", handled, sErr)
+	}
+}
+
+func TestMetalCompareLogicalCastReduceHelpers(t *testing.T) {
+	if got := int32SliceToBool([]int32{0, 1, -2, 0}); len(got) != 4 || got[0] || !got[1] || !got[2] || got[3] {
+		t.Fatalf("int32SliceToBool = %v", got)
+	}
+	if got := boolSliceAsInt32([]bool{false, true, false, true}); len(got) != 4 || got[0] != 0 || got[1] != 1 || got[2] != 0 || got[3] != 1 {
+		t.Fatalf("boolSliceAsInt32 = %v", got)
+	}
+	if metalCompareFloatDType(gpu.Float16, gpu.Float16, gpu.Float16) != gpu.Float16 ||
+		metalCompareFloatDType(gpu.Float32, gpu.Float16, gpu.Float16) != gpu.Float32 ||
+		metalCompareFloatDType(gpu.Float16, gpu.Float32, gpu.Float16) != gpu.Float32 ||
+		metalCompareFloatDType(gpu.Float16, gpu.Float16, gpu.Float32) != gpu.Float32 {
+		t.Fatal("unexpected metalCompareFloatDType")
+	}
+
+	// planCompareOp coverage
+	cmpStep := operators.Step{Operator: "Greater", Inputs: []int{0, 1}, Outputs: []int{2}}
+	if outS, gpuS, isI32, ok := planCompareOp(cmpStep, Float32, []int64{1, 4}, Float32, nil); !ok || isI32 || len(outS) != 2 || len(gpuS) != 2 {
+		t.Fatalf("planCompareOp f32 scalar broadcast = (%v, %v, %v, %v)", outS, gpuS, isI32, ok)
+	}
+	if outS, gpuS, isI32, ok := planCompareOp(cmpStep, Int64, nil, Int64, nil); !ok || !isI32 || len(outS) != 0 || len(gpuS) != 1 || gpuS[0] != 1 {
+		t.Fatalf("planCompareOp i64 scalar = (%v, %v, %v, %v)", outS, gpuS, isI32, ok)
+	}
+	if _, _, _, ok := planCompareOp(cmpStep, Bool, []int64{2}, Bool, []int64{2}); ok {
+		t.Fatal("Greater on Bool should be rejected")
+	}
+	eqStep := operators.Step{Operator: "Equal", Inputs: []int{0, 1}, Outputs: []int{2}}
+	if _, _, isI32, ok := planCompareOp(eqStep, Bool, []int64{2}, Bool, []int64{2}); !ok || !isI32 {
+		t.Fatal("Equal on Bool should succeed in int32 mode")
+	}
+	if _, _, _, ok := planCompareOp(cmpStep, Uint8, []int64{2}, Uint8, []int64{2}); ok {
+		t.Fatal("Compare on Uint8 should be rejected")
+	}
+	if _, _, _, ok := planCompareOp(cmpStep, Float32, []int64{2}, Int64, []int64{2}); ok {
+		t.Fatal("Compare with mismatched types should be rejected")
+	}
+	if _, _, _, ok := planCompareOp(cmpStep, Float32, []int64{0, 2}, Float32, []int64{0, 2}); ok {
+		t.Fatal("Compare with zero dim should be rejected")
+	}
+	if _, _, _, ok := planCompareOp(cmpStep, Float32, []int64{2, 3}, Float32, []int64{4, 5}); ok {
+		t.Fatal("Compare with non-broadcastable shapes should be rejected")
+	}
+
+	// planLogicalBinaryOp & planLogicalNotOp coverage
+	andStep := operators.Step{Operator: "And", Inputs: []int{0, 1}, Outputs: []int{2}}
+	if outS, gpuS, ok := planLogicalBinaryOp(andStep, Bool, []int64{1, 4}, Bool, []int64{2, 1}); !ok || len(outS) != 2 || gpuS[0] != 2 || gpuS[1] != 4 {
+		t.Fatalf("planLogicalBinaryOp = (%v, %v, %v)", outS, gpuS, ok)
+	}
+	if _, _, ok := planLogicalBinaryOp(andStep, Float32, []int64{2}, Bool, []int64{2}); ok {
+		t.Fatal("And on non-Bool should be rejected")
+	}
+	if _, _, ok := planLogicalBinaryOp(andStep, Bool, []int64{0}, Bool, []int64{0}); ok {
+		t.Fatal("And on empty dim should be rejected")
+	}
+	if _, _, ok := planLogicalBinaryOp(andStep, Bool, []int64{2}, Bool, []int64{3}); ok {
+		t.Fatal("And on incompatible broadcast should be rejected")
+	}
+	notStep := operators.Step{Operator: "Not", Inputs: []int{0}, Outputs: []int{1}}
+	if gpuS, ok := planLogicalNotOp(notStep, Bool, nil); !ok || len(gpuS) != 1 || gpuS[0] != 1 {
+		t.Fatalf("planLogicalNotOp scalar = (%v, %v)", gpuS, ok)
+	}
+	if _, ok := planLogicalNotOp(notStep, Int64, []int64{2}); ok {
+		t.Fatal("Not on Int64 should be rejected")
+	}
+	if _, ok := planLogicalNotOp(notStep, Bool, []int64{0}); ok {
+		t.Fatal("Not on empty dim should be rejected")
+	}
+
+	// planGPUCastMode coverage
+	if mode, gpuS, ok := planGPUCastMode(Bool, Int64, []int64{2, 3}, true); !ok || mode != gpuCastAliasInt32 || len(gpuS) != 2 {
+		t.Fatalf("planGPUCastMode Bool->Int64 = (%v, %v, %v)", mode, gpuS, ok)
+	}
+	if mode, _, ok := planGPUCastMode(Bool, Float32, []int64{2, 3}, true); !ok || mode != gpuCastInt32ToFloat {
+		t.Fatalf("planGPUCastMode Bool->Float32 = (%v, %v)", mode, ok)
+	}
+	if mode, _, ok := planGPUCastMode(Float32, Int64, nil, false); !ok || mode != gpuCastFloatToInt32 {
+		t.Fatalf("planGPUCastMode Float32->Int64 scalar = (%v, %v)", mode, ok)
+	}
+	if _, _, ok := planGPUCastMode(Float32, Int64, []int64{0, 2}, false); ok {
+		t.Fatal("planGPUCastMode with zero dim should fail")
+	}
+	if _, _, ok := planGPUCastMode(Float32, Float32, []int64{2}, false); ok {
+		t.Fatal("planGPUCastMode Float32->Float32 should return false")
+	}
+
+	// planReduceSumInt32 coverage
+	lim := Limits{MaxRank: 8, MaxDimension: 1024, MaxTensorBytes: 1 << 20, MaxLiveBytes: 1 << 20, MaxWorkspaceBytes: 1 << 20}
+	ev := &evaluation{
+		ctx: context.Background(),
+		plan: &executionPlan{
+			limits: lim,
+			values: []operators.Value{
+				{Name: "in", Info: graph.ValueInfo{DataType: Int64}},
+				{Name: "out", Info: graph.ValueInfo{DataType: Int64}},
+				{Name: "b", Info: graph.ValueInfo{DataType: Bool}},
+				{Name: "i32", Info: graph.ValueInfo{DataType: Int32}},
+			},
+		},
+		storage: runStorage{values: make([]*tensor.Tensor, 4), budget: &runBudget{limits: lim}},
+	}
+	rsStep := operators.Step{Operator: "ReduceSum", Inputs: []int{0}, Outputs: []int{1}, Axes: []int64{-1}, KeepDims: true}
+	if outS, steps, ok := planReduceSumInt32(ev, rsStep, Int64, []int64{1, 4, 4}, true); !ok || len(steps) != 1 || outS[2] != 1 {
+		t.Fatalf("planReduceSumInt32 = (%v, %v, %v)", outS, steps, ok)
+	}
+	if _, _, ok := planReduceSumInt32(ev, operators.Step{Operator: "ReduceMax", Inputs: []int{0}, Outputs: []int{1}}, Int64, []int64{2}, true); ok {
+		t.Fatal("planReduceSumInt32 should reject ReduceMax")
+	}
+
+	// State/flag/download/alias/memo-skip helpers on CPU
+	m := newMetalEvaluation(context.Background(), &metalPlan{
+		shapeMemo: shapeMemoPlan{active: true, stepMemoized: []bool{true, false}},
+	}, nil, 4)
+	m.stepPosition = 0
+	m.shapeMemoRecording = true
+	if !m.skipForShapeMemo() {
+		t.Fatal("expected skipForShapeMemo=true")
+	}
+	if h, err := m.tryCompare(ev, cmpStep); h || err != nil {
+		t.Fatalf("tryCompare during shapeMemoRecording = (%v, %v)", h, err)
+	}
+	if h, err := m.tryLogical(ev, andStep); h || err != nil {
+		t.Fatalf("tryLogical during shapeMemoRecording = (%v, %v)", h, err)
+	}
+	if h, err := m.tryCast(ev, operators.Step{Operator: "Cast", CastTo: Int64, Inputs: []int{0}, Outputs: []int{1}}); h || err != nil {
+		t.Fatalf("tryCast during shapeMemoRecording = (%v, %v)", h, err)
+	}
+	if h, err := m.tryReduceSum(ev, rsStep); h || err != nil {
+		t.Fatalf("tryReduceSum during shapeMemoRecording = (%v, %v)", h, err)
+	}
+	if h, err := m.tryWhere(ev, operators.Step{Operator: "Where", Inputs: []int{2, 0, 1}, Outputs: []int{3}}); h || err != nil {
+		t.Fatalf("tryWhere during shapeMemoRecording = (%v, %v)", h, err)
+	}
+
+	m.shapeMemoRecording = false
+	dummy := &gpu.Tensor{}
+	if err := m.publishInt32Logical(ev, 2, Bool, dummy, nil, []int64{2}); err != nil {
+		t.Fatalf("publishInt32Logical Bool: %v", err)
+	}
+	if m.logicalDTypeOf(2) != Bool || !m.isGPUInt32Value(2) {
+		t.Fatal("expected logical Bool + GPU Int32")
+	}
+	if dt, sh := m.valueMeta(ev, 2); dt != Bool || len(sh) != 1 || sh[0] != 2 {
+		t.Fatalf("valueMeta(2) = (%v, %v)", dt, sh)
+	}
+	if err := m.publishLogicalAlias(ev, 1, 2, dummy, Int64, []int64{2}); err != nil {
+		t.Fatalf("publishLogicalAlias Bool->Int64: %v", err)
+	}
+	if !m.int64AsInt32[1] || m.logicalDTypeOf(1) != Int64 {
+		t.Fatal("expected alias Bool(int32)->Int64(int32)")
+	}
+	if err := m.publishInt32Logical(ev, 3, Int32, dummy, nil, []int64{2}); err != nil {
+		t.Fatalf("publishInt32Logical Int32: %v", err)
+	}
+	if !m.int32AsInt32[3] || m.logicalDTypeOf(3) != Int32 {
+		t.Fatal("expected Int32 backed by GPU Int32")
+	}
+	if err := m.publishInt32Logical(ev, 0, Int64, dummy, nil, []int64{2}); err != nil {
+		t.Fatalf("publishInt32Logical Int64: %v", err)
+	}
+	if err := m.finishBoolInt32Download(ev, 2, []int64{2}, []int32{0, 1}); err != nil {
+		t.Fatalf("finishBoolInt32Download: %v", err)
+	}
+	if ev.storage.ext[2].bools == nil || ev.storage.ext[2].bools.values[0] || !ev.storage.ext[2].bools.values[1] {
+		t.Fatal("unexpected finishBoolInt32Download result")
+	}
+	if err := m.finishInt32DirectDownload(ev, 3, []int64{2}, []int32{7, -3}); err != nil {
+		t.Fatalf("finishInt32DirectDownload: %v", err)
+	}
+	if ev.storage.ext[3].int32s == nil || ev.storage.ext[3].int32s.values[0] != 7 || ev.storage.ext[3].int32s.values[1] != -3 {
+		t.Fatal("unexpected finishInt32DirectDownload result")
+	}
+	m.retireValue(2)
+	m.retireValue(3)
+	if m.boolAsInt32[2] || m.int32AsInt32[3] {
+		t.Fatal("retireValue did not clear boolAsInt32/int32AsInt32")
+	}
+
+	// isGuaranteedCPUOnlyConsumerSlot coverage for new ops
+	vals := []operators.Value{
+		{Info: graph.ValueInfo{DataType: Float32}},
+		{Info: graph.ValueInfo{DataType: Int64}},
+		{Info: graph.ValueInfo{DataType: Bool}},
+		{Info: graph.ValueInfo{DataType: Uint8}},
+	}
+	if isGuaranteedCPUOnlyConsumerSlot(operators.Step{Operator: "Cast", CastTo: Int64, Inputs: []int{0}}, 0, vals, nil, nil) {
+		t.Fatal("Cast->Int64 should not be guaranteed CPU-only")
+	}
+	if isGuaranteedCPUOnlyConsumerSlot(operators.Step{Operator: "ReduceSum", Inputs: []int{1}}, 0, vals, nil, nil) {
+		t.Fatal("ReduceSum on Int64 should not be guaranteed CPU-only")
+	}
+	if isGuaranteedCPUOnlyConsumerSlot(operators.Step{Operator: "Greater", Inputs: []int{0, 0}}, 0, vals, nil, nil) {
+		t.Fatal("Greater on Float32 should not be guaranteed CPU-only")
+	}
+	if !isGuaranteedCPUOnlyConsumerSlot(operators.Step{Operator: "Greater", Inputs: []int{3, 3}}, 0, vals, nil, nil) {
+		t.Fatal("Greater on Uint8 should be guaranteed CPU-only")
+	}
+	if isGuaranteedCPUOnlyConsumerSlot(operators.Step{Operator: "Equal", Inputs: []int{2, 2}}, 0, vals, nil, nil) {
+		t.Fatal("Equal on Bool should not be guaranteed CPU-only")
+	}
+	if isGuaranteedCPUOnlyConsumerSlot(operators.Step{Operator: "And", Inputs: []int{2, 2}}, 0, vals, nil, nil) {
+		t.Fatal("And on Bool should not be guaranteed CPU-only")
+	}
+
+	// Mocked GPU execution path coverage via metalTestOps for tryCompare, tryLogical,
+	// tryCastGPUInt32, tryReduceSumInt32, ensureBoolAsInt32, and tryWhere(boolAsInt32).
+	lim2 := Limits{MaxRank: 8, MaxDimension: 1024, MaxTensorBytes: 1 << 20, MaxLiveBytes: 1 << 20, MaxWorkspaceBytes: 1 << 20}
+	ev2 := &evaluation{
+		ctx: context.Background(),
+		plan: &executionPlan{
+			limits: lim2,
+			values: []operators.Value{
+				{Name: "f0", Info: graph.ValueInfo{DataType: Float32}},
+				{Name: "f1", Info: graph.ValueInfo{DataType: Float32}},
+				{Name: "b0", Info: graph.ValueInfo{DataType: Bool}},
+				{Name: "b1", Info: graph.ValueInfo{DataType: Bool}},
+				{Name: "i64", Info: graph.ValueInfo{DataType: Int64}},
+				{Name: "i32", Info: graph.ValueInfo{DataType: Int32}},
+				{Name: "f_out", Info: graph.ValueInfo{DataType: Float32}},
+			},
+		},
+		storage: runStorage{values: make([]*tensor.Tensor, 7), budget: &runBudget{limits: lim2}},
+	}
+	ev2.storage.values[0] = mustTensorF32(t, []int64{1, 4}, []float32{0.1, 0.5, 0.9, 1.2})
+	ev2.storage.values[1] = mustTensorF32(t, []int64{1}, []float32{0.5})
+	btHost, _ := newBoolTensor([]int64{1, 4}, []bool{true, false, true, false})
+	ev2.storage.setExt(3, extValue{bools: btHost})
+
+	var encodedOps []string
+	m2 := newMetalEvaluation(context.Background(), &metalPlan{}, nil, 7)
+	m2.testOps = &metalTestOps{
+		acquireBuffer: func(dtype gpu.DType, shape []int64) (*gpu.Tensor, *gpu.Tensor, error) {
+			return &gpu.Tensor{}, nil, nil
+		},
+		uploadInt32: func(shape []int64, values []int32) (*gpu.Tensor, *gpu.Tensor, error) {
+			return &gpu.Tensor{}, nil, nil
+		},
+		ensureDevice: func(valueIndex int) (*gpu.Tensor, error) {
+			return &gpu.Tensor{}, nil
+		},
+		ensureScope: func() error { return nil },
+		ensureDType: func(val *gpu.Tensor, target gpu.DType) (*gpu.Tensor, *gpu.Tensor, error) {
+			return val, nil, nil
+		},
+		where: func(cond, x, y, dst *gpu.Tensor) error {
+			encodedOps = append(encodedOps, "Where")
+			return nil
+		},
+		encodeInt32Op: func(op string, inputs []*gpu.Tensor, dst *gpu.Tensor, axis int) error {
+			encodedOps = append(encodedOps, op)
+			return nil
+		},
+	}
+
+	// Compare Float32 -> boolAsInt32
+	if h, err := m2.tryStep(ev2, operators.Step{Operator: "Greater", Inputs: []int{0, 1}, Outputs: []int{2}}); !h || err != nil || !m2.boolAsInt32[2] {
+		t.Fatalf("tryCompare(Greater f32) = (%v, %v) boolAsInt32=%v", h, err, m2.boolAsInt32[2])
+	}
+	// Logical And (GPU boolAsInt32 + host Bool uploaded via ensureBoolAsInt32)
+	if h, err := m2.tryStep(ev2, operators.Step{Operator: "And", Inputs: []int{2, 3}, Outputs: []int{2}}); !h || err != nil || !m2.boolAsInt32[2] {
+		t.Fatalf("tryLogical(And) = (%v, %v)", h, err)
+	}
+	// Logical Or & Not
+	if h, err := m2.tryStep(ev2, operators.Step{Operator: "Or", Inputs: []int{2, 3}, Outputs: []int{2}}); !h || err != nil {
+		t.Fatalf("tryLogical(Or) = (%v, %v)", h, err)
+	}
+	if h, err := m2.tryStep(ev2, operators.Step{Operator: "Not", Inputs: []int{2}, Outputs: []int{2}}); !h || err != nil {
+		t.Fatalf("tryLogical(Not) = (%v, %v)", h, err)
+	}
+	// Compare Bool Equal
+	if h, err := m2.tryStep(ev2, operators.Step{Operator: "Equal", Inputs: []int{2, 3}, Outputs: []int{2}}); !h || err != nil {
+		t.Fatalf("tryCompare(Equal bool) = (%v, %v)", h, err)
+	}
+	// Cast Bool(boolAsInt32) -> Int64 (zero-cost alias)
+	if h, err := m2.tryStep(ev2, operators.Step{Operator: "Cast", CastTo: Int64, Inputs: []int{2}, Outputs: []int{4}}); !h || err != nil || !m2.int64AsInt32[4] {
+		t.Fatalf("tryCast(Bool->Int64) = (%v, %v)", h, err)
+	}
+	// Compare Int64(int64AsInt32)
+	if h, err := m2.tryStep(ev2, operators.Step{Operator: "LessOrEqual", Inputs: []int{4, 4}, Outputs: []int{2}}); !h || err != nil {
+		t.Fatalf("tryCompare(LessOrEqual i64) = (%v, %v)", h, err)
+	}
+	// ReduceSum on int64AsInt32 (axis=-1, keepdims=true) and noop empty axes (Copy)
+	if h, err := m2.tryStep(ev2, operators.Step{Operator: "ReduceSum", Axes: []int64{-1}, KeepDims: true, Inputs: []int{4}, Outputs: []int{4}}); !h || err != nil {
+		t.Fatalf("tryReduceSum(int64AsInt32) = (%v, %v)", h, err)
+	}
+	if h, err := m2.tryStep(ev2, operators.Step{Operator: "ReduceSum", NoopWithEmptyAxes: true, Inputs: []int{4}, Outputs: []int{4}}); !h || err != nil {
+		t.Fatalf("tryReduceSum(noop Copy) = (%v, %v)", h, err)
+	}
+	// Cast int64AsInt32 -> Float32 & Float32 -> Int32
+	if h, err := m2.tryStep(ev2, operators.Step{Operator: "Cast", CastTo: Float32, Inputs: []int{4}, Outputs: []int{6}}); !h || err != nil {
+		t.Fatalf("tryCast(int64AsInt32->Float32) = (%v, %v)", h, err)
+	}
+	if h, err := m2.tryStep(ev2, operators.Step{Operator: "Cast", CastTo: Int32, Inputs: []int{0}, Outputs: []int{5}}); !h || err != nil || !m2.int32AsInt32[5] {
+		t.Fatalf("tryCast(Float32->Int32) = (%v, %v)", h, err)
+	}
+	// Where with boolAsInt32 condition directly
+	if h, err := m2.tryStep(ev2, operators.Step{Operator: "Where", Inputs: []int{2, 0, 1}, Outputs: []int{6}}); !h || err != nil {
+		t.Fatalf("tryWhere(boolAsInt32) = (%v, %v)", h, err)
+	}
+	if len(encodedOps) < 10 {
+		t.Fatalf("expected >= 10 encoded ops, got %v", encodedOps)
+	}
+
+	// Error path coverage via metalTestOps
+	boom := errors.New("boom")
+	m2.testOps.encodeInt32Op = func(op string, inputs []*gpu.Tensor, dst *gpu.Tensor, axis int) error { return boom }
+	if h, err := m2.tryStep(ev2, operators.Step{Operator: "Greater", Inputs: []int{0, 1}, Outputs: []int{2}}); !h || !errors.Is(err, boom) {
+		t.Fatalf("expected encode error for Greater, got (%v, %v)", h, err)
+	}
+	if h, err := m2.tryStep(ev2, operators.Step{Operator: "Not", Inputs: []int{2}, Outputs: []int{2}}); !h || !errors.Is(err, boom) {
+		t.Fatalf("expected encode error for Not, got (%v, %v)", h, err)
+	}
+	if h, err := m2.tryStep(ev2, operators.Step{Operator: "Cast", CastTo: Int32, Inputs: []int{0}, Outputs: []int{5}}); !h || !errors.Is(err, boom) {
+		t.Fatalf("expected encode error for Cast, got (%v, %v)", h, err)
+	}
+	if h, err := m2.tryStep(ev2, operators.Step{Operator: "ReduceSum", Axes: []int64{-1}, KeepDims: true, Inputs: []int{4}, Outputs: []int{4}}); !h || !errors.Is(err, boom) {
+		t.Fatalf("expected encode error for ReduceSum, got (%v, %v)", h, err)
+	}
+	m2.testOps.ensureScope = func() error { return boom }
+	if h, err := m2.tryStep(ev2, operators.Step{Operator: "ReduceSum", Axes: []int64{-1}, KeepDims: true, Inputs: []int{4}, Outputs: []int{4}}); !h || !errors.Is(err, boom) {
+		t.Fatalf("expected scope error for ReduceSum, got (%v, %v)", h, err)
+	}
+	if h, err := m2.tryStep(ev2, operators.Step{Operator: "Not", Inputs: []int{2}, Outputs: []int{2}}); !h || !errors.Is(err, boom) {
+		t.Fatalf("expected scope error for Not, got (%v, %v)", h, err)
+	}
+	m2.testOps.acquireBuffer = func(dtype gpu.DType, shape []int64) (*gpu.Tensor, *gpu.Tensor, error) { return nil, nil, boom }
+	m2.testOps.ensureScope = func() error { return nil }
+	if h, err := m2.tryStep(ev2, operators.Step{Operator: "Greater", Inputs: []int{0, 1}, Outputs: []int{2}}); !h || !errors.Is(err, boom) {
+		t.Fatalf("expected alloc error for Greater, got (%v, %v)", h, err)
+	}
+	if h, err := m2.tryStep(ev2, operators.Step{Operator: "Cast", CastTo: Int32, Inputs: []int{0}, Outputs: []int{5}}); !h || !errors.Is(err, boom) {
+		t.Fatalf("expected alloc error for Cast, got (%v, %v)", h, err)
+	}
+	if h, err := m2.tryStep(ev2, operators.Step{Operator: "ReduceSum", Axes: []int64{-1}, KeepDims: true, Inputs: []int{4}, Outputs: []int{4}}); !h || !errors.Is(err, boom) {
+		t.Fatalf("expected alloc error for ReduceSum, got (%v, %v)", h, err)
 	}
 }

@@ -28,18 +28,22 @@ func (m *metalEvaluation) reset(ctx context.Context, plan *metalPlan, cache *met
 		clear(m.roots)
 		clear(m.shapes)
 		clear(m.int32AsFloat32)
+		clear(m.int32AsInt32)
 		clear(m.int64AsFloat32)
 		clear(m.int64AsInt32)
 		clear(m.boolAsFloat32)
+		clear(m.boolAsInt32)
 		clear(m.dynQuantShifted)
 	} else {
 		m.values = make([]*gpu.Tensor, valueCount)
 		m.roots = make([]*gpu.Tensor, valueCount)
 		m.shapes = make([][]int64, valueCount)
 		m.int32AsFloat32 = make([]bool, valueCount)
+		m.int32AsInt32 = make([]bool, valueCount)
 		m.int64AsFloat32 = make([]bool, valueCount)
 		m.int64AsInt32 = make([]bool, valueCount)
 		m.boolAsFloat32 = make([]bool, valueCount)
+		m.boolAsInt32 = make([]bool, valueCount)
 		m.dynQuantShifted = make([]bool, valueCount)
 	}
 	if m.refs == nil {
@@ -92,9 +96,11 @@ type metalEvaluation struct {
 	roots              []*gpu.Tensor
 	shapes             [][]int64
 	int32AsFloat32     []bool
+	int32AsInt32       []bool
 	int64AsFloat32     []bool
 	int64AsInt32       []bool
 	boolAsFloat32      []bool
+	boolAsInt32        []bool
 	dynQuantShifted    []bool
 	refs               map[*gpu.Tensor]int
 	scopeLeased        map[*gpu.Tensor]bool
@@ -124,11 +130,13 @@ type metalEvaluation struct {
 type metalTestOps struct {
 	acquireBuffer   func(dtype gpu.DType, shape []int64) (*gpu.Tensor, *gpu.Tensor, error)
 	uploadBuffer    func(dtype gpu.DType, shape []int64, values []float32) (*gpu.Tensor, *gpu.Tensor, error)
+	uploadInt32     func(shape []int64, values []int32) (*gpu.Tensor, *gpu.Tensor, error)
 	ensureDevice    func(valueIndex int) (*gpu.Tensor, error)
 	ensureScope     func() error
 	ensureDType     func(val *gpu.Tensor, target gpu.DType) (*gpu.Tensor, *gpu.Tensor, error)
 	fill            func(dst *gpu.Tensor, value float32) error
 	where           func(cond, x, y, dst *gpu.Tensor) error
+	encodeInt32Op   func(op string, inputs []*gpu.Tensor, dst *gpu.Tensor, axis int) error
 	downloadFloat32 func(src *gpu.Tensor, shape []int64, opName string) (*tensor.Tensor, error)
 }
 
@@ -440,6 +448,10 @@ func (m *metalEvaluation) tryStep(e *evaluation, step operators.Step) (handled b
 		return m.trySlice(e, step)
 	case "Where":
 		return m.tryWhere(e, step)
+	case "Greater", "GreaterOrEqual", "Less", "LessOrEqual", "Equal":
+		return m.tryCompare(e, step)
+	case "And", "Or", "Not":
+		return m.tryLogical(e, step)
 	case "ConstantOfShape":
 		return m.tryConstantOfShape(e, step)
 	case "If":
@@ -1398,8 +1410,16 @@ func (m *metalEvaluation) tryLeakyRelu(e *evaluation, step operators.Step) (hand
 }
 
 func (m *metalEvaluation) tryCast(e *evaluation, step operators.Step) (handled bool, err error) {
+	if m.skipForShapeMemo() {
+		return false, nil
+	}
+
 	if step.CastTo == Bool {
 		return m.tryCastToBool(e, step)
+	}
+
+	if handled, err = m.tryCastGPUInt32(e, step); handled || err != nil {
+		return handled, err
 	}
 
 	if step.CastTo != Float32 {
@@ -1474,7 +1494,7 @@ func (m *metalEvaluation) tryCast(e *evaluation, step operators.Step) (handled b
 func (m *metalEvaluation) tryCastToBool(e *evaluation, step operators.Step) (handled bool, err error) {
 	inIdx := step.Inputs[0]
 	outIdx := step.Outputs[0]
-	if m.boolAsFloat32[inIdx] && m.values[inIdx] != nil {
+	if (m.boolAsFloat32[inIdx] || m.boolAsInt32[inIdx]) && m.values[inIdx] != nil {
 		return true, m.publishLogicalAlias(e, outIdx, inIdx, m.values[inIdx], Bool, m.shapes[inIdx])
 	}
 
@@ -2749,7 +2769,7 @@ func (m *metalEvaluation) tryShapeView(e *evaluation, step operators.Step) (hand
 			return false, nil
 		}
 	} else if isBool {
-		if !m.boolAsFloat32[inIdx] || m.values[inIdx] == nil {
+		if (!m.boolAsFloat32[inIdx] && !m.boolAsInt32[inIdx]) || m.values[inIdx] == nil {
 			return false, nil
 		}
 
@@ -4379,6 +4399,10 @@ func (m *metalEvaluation) tryExpand(e *evaluation, step operators.Step) (handled
 }
 
 func (m *metalEvaluation) tryWhere(e *evaluation, step operators.Step) (handled bool, err error) {
+	if m.skipForShapeMemo() {
+		return false, nil
+	}
+
 	if len(step.Inputs) < 3 || step.Inputs[0] < 0 || step.Inputs[1] < 0 || step.Inputs[2] < 0 || len(step.Outputs) == 0 || step.Outputs[0] < 0 {
 		return false, nil
 	}
@@ -4430,12 +4454,17 @@ func (m *metalEvaluation) tryWhere(e *evaluation, step operators.Step) (handled 
 		dstRoot     *gpu.Tensor
 	)
 
-	if cond, condOk, err = m.ensureBoolAsFloat32(e, condIdx); err != nil {
-		return true, err
-	}
+	condIsInt32 := m.values[condIdx] != nil && m.boolAsInt32[condIdx]
+	if condIsInt32 {
+		cond = m.values[condIdx]
+	} else {
+		if cond, condOk, err = m.ensureBoolAsFloat32(e, condIdx); err != nil {
+			return true, err
+		}
 
-	if !condOk {
-		return false, nil
+		if !condOk {
+			return false, nil
+		}
 	}
 
 	if x, err = m.ensureOpDevice(e, xIdx); err != nil {
@@ -4448,11 +4477,13 @@ func (m *metalEvaluation) tryWhere(e *evaluation, step operators.Step) (handled 
 
 	target := metalWhereTargetDType(m.stepActivationDType(step.Index), cond.DType(), x.DType(), y.DType())
 
-	if cond, condTmpRoot, err = m.ensureOpDType(cond, target); err != nil {
-		return true, err
-	}
+	if !condIsInt32 {
+		if cond, condTmpRoot, err = m.ensureOpDType(cond, target); err != nil {
+			return true, err
+		}
 
-	defer m.releaseBuffer(condTmpRoot)
+		defer m.releaseBuffer(condTmpRoot)
+	}
 	if x, xTmpRoot, err = m.ensureOpDType(x, target); err != nil {
 		return true, err
 	}
@@ -5007,11 +5038,18 @@ func resolveContiguousReduceMeanAxes(e *evaluation, step operators.Step, rank in
 }
 
 func (m *metalEvaluation) tryReduceSum(e *evaluation, step operators.Step) (handled bool, err error) {
+	if m.skipForShapeMemo() {
+		return false, nil
+	}
+
 	if len(step.Inputs) == 0 || step.Inputs[0] < 0 || len(step.Outputs) == 0 || step.Outputs[0] < 0 {
 		return false, nil
 	}
 
 	inIdx := step.Inputs[0]
+	if m.isGPUInt32Value(inIdx) {
+		return m.tryReduceSumInt32(e, step)
+	}
 	inShape, ok := m.float32InputShape(e, inIdx)
 	if !ok {
 		return false, nil
@@ -6037,9 +6075,11 @@ func (m *metalEvaluation) retireValue(index int) {
 	m.values[index] = nil
 	m.roots[index] = nil
 	m.int32AsFloat32[index] = false
+	m.int32AsInt32[index] = false
 	m.int64AsFloat32[index] = false
 	m.int64AsInt32[index] = false
 	m.boolAsFloat32[index] = false
+	m.boolAsInt32[index] = false
 	m.dynQuantShifted[index] = false
 	if m.deferredTransposes != nil {
 		delete(m.deferredTransposes, index)
@@ -6110,7 +6150,7 @@ func boolSliceAsFloat32(values []bool) (out []float32) {
 }
 
 func (m *metalEvaluation) logicalDTypeOf(valueIndex int) DataType {
-	if m.int32AsFloat32[valueIndex] {
+	if m.int32AsFloat32[valueIndex] || m.int32AsInt32[valueIndex] {
 		return Int32
 	}
 
@@ -6118,7 +6158,7 @@ func (m *metalEvaluation) logicalDTypeOf(valueIndex int) DataType {
 		return Int64
 	}
 
-	if m.boolAsFloat32[valueIndex] {
+	if m.boolAsFloat32[valueIndex] || m.boolAsInt32[valueIndex] {
 		return Bool
 	}
 
@@ -6134,12 +6174,15 @@ func (m *metalEvaluation) publishLogicalAlias(e *evaluation, outIdx, inIdx int, 
 		return operationError("run", err, e.plan.values[outIdx].Name)
 	}
 
+	isSrcInt32 := m.int32AsInt32[inIdx] || m.int64AsInt32[inIdx] || m.boolAsInt32[inIdx]
 	m.values[outIdx] = tensorVal
 	m.shapes[outIdx] = shape
-	m.int32AsFloat32[outIdx] = logicalType == Int32
-	m.int64AsInt32[outIdx] = logicalType == Int64 && m.int64AsInt32[inIdx]
-	m.int64AsFloat32[outIdx] = logicalType == Int64 && !m.int64AsInt32[inIdx]
-	m.boolAsFloat32[outIdx] = logicalType == Bool
+	m.int32AsInt32[outIdx] = logicalType == Int32 && isSrcInt32
+	m.int32AsFloat32[outIdx] = logicalType == Int32 && !isSrcInt32
+	m.int64AsInt32[outIdx] = logicalType == Int64 && isSrcInt32
+	m.int64AsFloat32[outIdx] = logicalType == Int64 && !isSrcInt32
+	m.boolAsInt32[outIdx] = logicalType == Bool && m.boolAsInt32[inIdx]
+	m.boolAsFloat32[outIdx] = logicalType == Bool && !m.boolAsInt32[inIdx]
 	m.dynQuantShifted[outIdx] = logicalType == Uint8
 	e.storage.values[outIdx] = nil
 	m.bindAlias(outIdx, inIdx)
@@ -6391,7 +6434,7 @@ func (m *metalEvaluation) prepareOutputsForDownload(e *evaluation, indices []int
 		}
 
 		resident := m.values[valueIndex]
-		if resident == nil || resident.DType() == gpu.Float32 || resident.DType().IsQuantized() {
+		if resident == nil || resident.DType() == gpu.Float32 || resident.DType() == gpu.Int32 || resident.DType().IsQuantized() {
 			continue
 		}
 
@@ -6468,22 +6511,28 @@ func (m *metalEvaluation) materialize(e *evaluation, valueIndex int) (out *tenso
 		return nil, nil
 	}
 
-	if m.int64AsInt32[valueIndex] {
+	if m.int64AsInt32[valueIndex] || m.boolAsInt32[valueIndex] || m.int32AsInt32[valueIndex] {
 		if err = m.flush(); err != nil {
 			return nil, err
 		}
 
 		resident = m.values[valueIndex]
-		elements, _, err := tensor.ValidateShape(m.shapes[valueIndex], Int32)
+		elements, _, err := tensor.ValidateShape(m.shapes[valueIndex], Float32)
 		if err != nil {
-			return nil, fmt.Errorf("validate Metal int32 index shape: %w", err)
+			return nil, fmt.Errorf("validate Metal int32 tensor shape: %w", err)
 		}
 
 		i32Vals := make([]int32, elements)
 		if err = resident.DownloadInt32Into(i32Vals); err != nil {
-			return nil, fmt.Errorf("download Metal int32 index tensor: %w", err)
+			return nil, fmt.Errorf("download Metal int32 tensor: %w", err)
 		}
 
+		if m.boolAsInt32[valueIndex] {
+			return nil, m.finishBoolInt32Download(e, valueIndex, m.shapes[valueIndex], i32Vals)
+		}
+		if m.int32AsInt32[valueIndex] {
+			return nil, m.finishInt32DirectDownload(e, valueIndex, m.shapes[valueIndex], i32Vals)
+		}
 		return m.finishInt32IndexDownload(e, valueIndex, m.shapes[valueIndex], i32Vals)
 	}
 
@@ -6675,7 +6724,7 @@ func (m *metalEvaluation) flush() (err error) {
 
 func (m *metalEvaluation) valueMeta(e *evaluation, valueIndex int) (dataType DataType, shape []int64) {
 	if m.values[valueIndex] != nil {
-		if m.int32AsFloat32[valueIndex] {
+		if m.int32AsFloat32[valueIndex] || m.int32AsInt32[valueIndex] {
 			return Int32, m.shapes[valueIndex]
 		}
 
@@ -6683,7 +6732,7 @@ func (m *metalEvaluation) valueMeta(e *evaluation, valueIndex int) (dataType Dat
 			return Int64, m.shapes[valueIndex]
 		}
 
-		if m.boolAsFloat32[valueIndex] {
+		if m.boolAsFloat32[valueIndex] || m.boolAsInt32[valueIndex] {
 			return Bool, m.shapes[valueIndex]
 		}
 
@@ -6802,9 +6851,11 @@ func (m *metalEvaluation) tryIf(e *evaluation, step operators.Step) (handled boo
 	subMetal.roots = make([]*gpu.Tensor, len(branchPlan.values))
 	subMetal.shapes = make([][]int64, len(branchPlan.values))
 	subMetal.int32AsFloat32 = make([]bool, len(branchPlan.values))
+	subMetal.int32AsInt32 = make([]bool, len(branchPlan.values))
 	subMetal.int64AsFloat32 = make([]bool, len(branchPlan.values))
 	subMetal.int64AsInt32 = make([]bool, len(branchPlan.values))
 	subMetal.boolAsFloat32 = make([]bool, len(branchPlan.values))
+	subMetal.boolAsInt32 = make([]bool, len(branchPlan.values))
 	subMetal.dynQuantShifted = make([]bool, len(branchPlan.values))
 	subMetal.refs = m.refs
 	subMetal.scopeLeased = m.scopeLeased
@@ -6875,9 +6926,11 @@ func (m *metalEvaluation) tryIf(e *evaluation, step operators.Step) (handled boo
 
 			subMetal.shapes[capture.SubgraphIndex] = slices.Clone(m.shapes[capture.ParentIndex])
 			subMetal.int32AsFloat32[capture.SubgraphIndex] = m.int32AsFloat32[capture.ParentIndex]
+			subMetal.int32AsInt32[capture.SubgraphIndex] = m.int32AsInt32[capture.ParentIndex]
 			subMetal.int64AsFloat32[capture.SubgraphIndex] = m.int64AsFloat32[capture.ParentIndex]
 			subMetal.int64AsInt32[capture.SubgraphIndex] = m.int64AsInt32[capture.ParentIndex]
 			subMetal.boolAsFloat32[capture.SubgraphIndex] = m.boolAsFloat32[capture.ParentIndex]
+			subMetal.boolAsInt32[capture.SubgraphIndex] = m.boolAsInt32[capture.ParentIndex]
 			subMetal.dynQuantShifted[capture.SubgraphIndex] = m.dynQuantShifted[capture.ParentIndex]
 		}
 
@@ -6940,13 +6993,13 @@ func (m *metalEvaluation) tryIf(e *evaluation, step operators.Step) (handled boo
 				m.refs[outRoot]++
 			}
 
-			if subMetal.int32AsFloat32[subOutIdx] || subMetal.int64AsFloat32[subOutIdx] || subMetal.int64AsInt32[subOutIdx] || subMetal.boolAsFloat32[subOutIdx] || subMetal.dynQuantShifted[subOutIdx] {
+			if subMetal.int32AsFloat32[subOutIdx] || subMetal.int32AsInt32[subOutIdx] || subMetal.int64AsFloat32[subOutIdx] || subMetal.int64AsInt32[subOutIdx] || subMetal.boolAsFloat32[subOutIdx] || subMetal.boolAsInt32[subOutIdx] || subMetal.dynQuantShifted[subOutIdx] {
 				expectedType := Uint8
-				if subMetal.int32AsFloat32[subOutIdx] {
+				if subMetal.int32AsFloat32[subOutIdx] || subMetal.int32AsInt32[subOutIdx] {
 					expectedType = Int32
 				} else if subMetal.int64AsFloat32[subOutIdx] || subMetal.int64AsInt32[subOutIdx] {
 					expectedType = Int64
-				} else if subMetal.boolAsFloat32[subOutIdx] {
+				} else if subMetal.boolAsFloat32[subOutIdx] || subMetal.boolAsInt32[subOutIdx] {
 					expectedType = Bool
 				}
 
@@ -6959,9 +7012,11 @@ func (m *metalEvaluation) tryIf(e *evaluation, step operators.Step) (handled boo
 				m.roots[parentOutIdx] = outRoot
 				m.shapes[parentOutIdx] = outShape
 				m.int32AsFloat32[parentOutIdx] = subMetal.int32AsFloat32[subOutIdx]
+				m.int32AsInt32[parentOutIdx] = subMetal.int32AsInt32[subOutIdx]
 				m.int64AsFloat32[parentOutIdx] = subMetal.int64AsFloat32[subOutIdx]
 				m.int64AsInt32[parentOutIdx] = subMetal.int64AsInt32[subOutIdx]
 				m.boolAsFloat32[parentOutIdx] = subMetal.boolAsFloat32[subOutIdx]
+				m.boolAsInt32[parentOutIdx] = subMetal.boolAsInt32[subOutIdx]
 				m.dynQuantShifted[parentOutIdx] = subMetal.dynQuantShifted[subOutIdx]
 				e.storage.values[parentOutIdx] = nil
 				continue

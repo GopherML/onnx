@@ -4637,10 +4637,10 @@ func TestMetalONNX16HybridInterop(t *testing.T) {
 			}
 
 			stats, statsErr := gpuSess.GPUStats()
-			// DeviceOps: mm_in, h_shift, expand_bias, cast_f32, pad_reflect, pad_crop, add_cast, add_bias, mm_out, act = 10.
-			// HostFallbackOps: cast_i64 = 1 (cast_f32, pad_reflect, pad_crop lowered to GPU; h_shape reads GPU metadata).
-			// ScopeSubmits: mm_in..expand_bias (1) -> host fallback (cast_i64) -> cast_f32..act (2).
-			if statsErr != nil || stats.DeviceOps != 10 || stats.HostFallbackOps != 1 || stats.ScopeSubmits != 2 {
+			// DeviceOps: mm_in, h_shift, expand_bias, cast_i64, cast_f32, pad_reflect, pad_crop, add_cast, add_bias, mm_out, act = 11.
+			// HostFallbackOps: 0 (cast_i64 now lowered in-scope to GPU Int32 via neuralnetwork v0.41.0; h_shape reads GPU metadata).
+			// ScopeSubmits: 1 (single uninterrupted GPU scope).
+			if statsErr != nil || stats.DeviceOps != 11 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
 				t.Fatalf("unexpected Metal ONNX-16 hybrid stats (%s): %+v err=%v", prec.name, stats, statsErr)
 			}
 		})
