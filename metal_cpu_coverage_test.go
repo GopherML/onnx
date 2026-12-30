@@ -4570,3 +4570,162 @@ func TestMetalCPUOnlyBorrowedAndInt32Paths(t *testing.T) {
 		t.Fatalf("tryGather(idxGPUInt32 empty cache) = (%v, %v)", handled, gErr)
 	}
 }
+
+func TestShapeMemoBoolLogicReduceSumAndConstOfShapeCast(t *testing.T) {
+	// Verify all required comparison, boolean logic, and reduction ops are
+	// classified as pure shape-memo ops and shape-preserving value ops.
+	boolAndCmpOps := []string{"Equal", "Greater", "GreaterOrEqual", "Less", "LessOrEqual", "And", "Or", "Not"}
+	for _, op := range boolAndCmpOps {
+		if !isPureShapeMemoOp(op) {
+			t.Errorf("isPureShapeMemoOp(%q) = false, want true", op)
+		}
+		if !isShapePreservingValueOp(operators.Step{Operator: op, Inputs: []int{0, 1}}, []bool{true, true}) {
+			t.Errorf("isShapePreservingValueOp(%q) = false, want true", op)
+		}
+	}
+	if !isPureShapeMemoOp("ReduceSum") {
+		t.Error("isPureShapeMemoOp(ReduceSum) = false, want true")
+	}
+	if !isShapePreservingValueOp(operators.Step{Operator: "ReduceSum", Inputs: []int{0}}, []bool{true}) {
+		t.Error("isShapePreservingValueOp(ReduceSum) = false, want true")
+	}
+
+	// Build a pure shape-derived chain:
+	//   Shape(x) -> Gather -> Equal -> Greater -> GreaterOrEqual -> Less -> LessOrEqual
+	//   -> And -> Or -> Not -> ConstantOfShape(f32) -> Cast(f32->i64)
+	//   -> Where(i64) -> ReduceSum(i64) -> Unsqueeze(i64)
+	// Every step including ConstantOfShape(float32) must be memoized.
+	values := []operators.Value{
+		{Name: "x", Input: true, Info: graph.ValueInfo{DataType: Float32}}, // 0
+		{Name: "idx", Info: graph.ValueInfo{DataType: Int64}},              // 1
+		{Name: "ref", Info: graph.ValueInfo{DataType: Int64}},              // 2
+		{Name: "shape_1", Info: graph.ValueInfo{DataType: Int64}},          // 3
+		{Name: "ax0", Info: graph.ValueInfo{DataType: Int64}},              // 4
+		{Name: "x_shape", Info: graph.ValueInfo{DataType: Int64}},          // 5
+		{Name: "dim", Info: graph.ValueInfo{DataType: Int64}},              // 6
+		{Name: "eq", Info: graph.ValueInfo{DataType: Bool}},                // 7
+		{Name: "gt", Info: graph.ValueInfo{DataType: Bool}},                // 8
+		{Name: "ge", Info: graph.ValueInfo{DataType: Bool}},                // 9
+		{Name: "lt", Info: graph.ValueInfo{DataType: Bool}},                // 10
+		{Name: "le", Info: graph.ValueInfo{DataType: Bool}},                // 11
+		{Name: "and_b", Info: graph.ValueInfo{DataType: Bool}},             // 12
+		{Name: "or_b", Info: graph.ValueInfo{DataType: Bool}},              // 13
+		{Name: "not_b", Info: graph.ValueInfo{DataType: Bool}},             // 14
+		{Name: "cos_f32", Info: graph.ValueInfo{DataType: Float32}},        // 15
+		{Name: "cos_i64", Info: graph.ValueInfo{DataType: Int64}},          // 16
+		{Name: "where_i64", Info: graph.ValueInfo{DataType: Int64}},        // 17
+		{Name: "rsum_i64", Info: graph.ValueInfo{DataType: Int64}},         // 18
+		{Name: "unsq_i64", Info: graph.ValueInfo{DataType: Int64}},         // 19
+		{Name: "val_cmp", Info: graph.ValueInfo{DataType: Bool}},           // 20
+		{Name: "val_and", Info: graph.ValueInfo{DataType: Bool}},           // 21
+		{Name: "val_or", Info: graph.ValueInfo{DataType: Bool}},            // 22
+		{Name: "val_not", Info: graph.ValueInfo{DataType: Bool}},           // 23
+		{Name: "val_shape", Info: graph.ValueInfo{DataType: Int64}},        // 24
+	}
+	steps := []operators.Step{
+		{Index: 0, Operator: "Shape", Inputs: []int{0}, Outputs: []int{5}},
+		{Index: 1, Operator: "Gather", Inputs: []int{5, 1}, Outputs: []int{6}},
+		{Index: 2, Operator: "Equal", Inputs: []int{6, 2}, Outputs: []int{7}},
+		{Index: 3, Operator: "Greater", Inputs: []int{6, 2}, Outputs: []int{8}},
+		{Index: 4, Operator: "GreaterOrEqual", Inputs: []int{6, 2}, Outputs: []int{9}},
+		{Index: 5, Operator: "Less", Inputs: []int{6, 2}, Outputs: []int{10}},
+		{Index: 6, Operator: "LessOrEqual", Inputs: []int{6, 2}, Outputs: []int{11}},
+		{Index: 7, Operator: "And", Inputs: []int{7, 9}, Outputs: []int{12}},
+		{Index: 8, Operator: "Or", Inputs: []int{12, 11}, Outputs: []int{13}},
+		{Index: 9, Operator: "Not", Inputs: []int{13}, Outputs: []int{14}},
+		{Index: 10, Operator: "ConstantOfShape", FillType: Float32, FillFloat32: 1.0, Inputs: []int{3}, Outputs: []int{15}},
+		{Index: 11, Operator: "Cast", CastTo: Int64, Inputs: []int{15}, Outputs: []int{16}},
+		{Index: 12, Operator: "Where", Inputs: []int{14, 6, 16}, Outputs: []int{17}},
+		{Index: 13, Operator: "ReduceSum", Inputs: []int{17}, Outputs: []int{18}},
+		{Index: 14, Operator: "Unsqueeze", Inputs: []int{18, 4}, Outputs: []int{19}},
+		// Value-dependent bool logic ops must NOT poison downstream Shape(val_not).
+		{Index: 15, Operator: "Equal", Inputs: []int{0, 0}, Outputs: []int{20}},
+		{Index: 16, Operator: "And", Inputs: []int{20, 20}, Outputs: []int{21}},
+		{Index: 17, Operator: "Or", Inputs: []int{21, 20}, Outputs: []int{22}},
+		{Index: 18, Operator: "Not", Inputs: []int{22}, Outputs: []int{23}},
+		{Index: 19, Operator: "Shape", Inputs: []int{23}, Outputs: []int{24}},
+	}
+
+	plan := computeShapeMemoPlan(values, steps, map[string]int{"unsq_i64": 19, "val_shape": 24}, nil)
+	if !plan.active {
+		t.Fatal("expected shapeMemoPlan to be active")
+	}
+	for pos := 0; pos <= 14; pos++ {
+		if !plan.isStepMemoized(pos) {
+			t.Errorf("step %d (%s) expected memoized, got false", pos, steps[pos].Operator)
+		}
+	}
+	for pos := 15; pos <= 18; pos++ {
+		if plan.isStepMemoized(pos) {
+			t.Errorf("value-dependent step %d (%s) should NOT be memoized", pos, steps[pos].Operator)
+		}
+	}
+	if !plan.isStepMemoized(19) {
+		t.Error("Shape(val_not) after value-dependent Equal/And/Or/Not must still be memoized")
+	}
+
+	// Verify tryConstantOfShape skips GPU emission during shapeMemoRecording
+	// for a memoized step even when allConsumersCPUOnly is nil.
+	cosStep := operators.Step{Index: 10, Operator: "ConstantOfShape", FillType: Float32, FillFloat32: 1.0, Inputs: []int{3}, Outputs: []int{15}}
+	ev := &evaluation{
+		plan:    &executionPlan{values: values},
+		storage: runStorage{values: make([]*tensor.Tensor, len(values))},
+	}
+	ev.storage.values[3] = mustTensorI64(t, []int64{1}, []int64{2})
+	m := &metalEvaluation{
+		plan:               &metalPlan{shapeMemo: plan},
+		values:             make([]*gpu.Tensor, len(values)),
+		shapes:             make([][]int64, len(values)),
+		roots:              make([]*gpu.Tensor, len(values)),
+		shapeMemoRecording: true,
+		stepPosition:       10,
+	}
+	handled, err := m.tryConstantOfShape(ev, cosStep)
+	if handled || err != nil {
+		t.Fatalf("tryConstantOfShape while recording memoized step = (%v, %v), want (false, nil)", handled, err)
+	}
+	if m.scope != nil {
+		t.Fatal("expected nil scope (no GPU emission) for memoized ConstantOfShape during recording")
+	}
+
+	// Verify cache miss -> record -> commit -> cache hit lifecycle skips memoized step.
+	var cache shapeMemoCache
+	ev.storage.values[0] = mustTensorF32(t, []int64{1, 2, 4, 4}, make([]float32, 32))
+	m.shapeMemoCache = &cache
+	m.shapeMemoRecording = false
+	m.beginShapeMemo(ev)
+	if !m.shapeMemoRecording || m.shapeMemoHit {
+		t.Fatalf("expected recording on cache miss, got recording=%v hit=%v", m.shapeMemoRecording, m.shapeMemoHit)
+	}
+	ev.storage.values[19] = mustTensorI64(t, []int64{1}, []int64{4})
+	ev.storage.values[24] = mustTensorI64(t, []int64{4}, []int64{1, 2, 4, 4})
+	m.stepPosition = 14
+	m.captureShapeMemoBoundaries(ev, steps[14])
+	m.stepPosition = 19
+	m.captureShapeMemoBoundaries(ev, steps[19])
+	m.commitShapeMemo()
+
+	ev2 := &evaluation{
+		plan: &executionPlan{values: values},
+		storage: runStorage{
+			values: make([]*tensor.Tensor, len(values)),
+			budget: &runBudget{limits: Limits{MaxTensorBytes: 1 << 20, MaxLiveBytes: 1 << 20, MaxWorkspaceBytes: 1 << 20}},
+		},
+	}
+	ev2.storage.values[0] = mustTensorF32(t, []int64{1, 2, 4, 4}, make([]float32, 32))
+	m2 := &metalEvaluation{
+		plan:           &metalPlan{shapeMemo: plan},
+		values:         make([]*gpu.Tensor, len(values)),
+		shapes:         make([][]int64, len(values)),
+		roots:          make([]*gpu.Tensor, len(values)),
+		shapeMemoCache: &cache,
+	}
+	m2.beginShapeMemo(ev2)
+	if !m2.shapeMemoHit || m2.shapeMemoRecording {
+		t.Fatalf("expected cache hit on second run, got hit=%v recording=%v", m2.shapeMemoHit, m2.shapeMemoRecording)
+	}
+	m2.stepPosition = 10
+	if handled, sErr := m2.tryStep(ev2, cosStep); !handled || sErr != nil {
+		t.Fatalf("expected memo hit tryStep to skip ConstantOfShape, got (%v, %v)", handled, sErr)
+	}
+}

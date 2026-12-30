@@ -2659,6 +2659,10 @@ func (m *metalEvaluation) tryShapeView(e *evaluation, step operators.Step) (hand
 		return false, nil
 	}
 
+	if (isInt64 || isBool) && m.shapeMemoRecording && m.plan.shapeMemo.isStepMemoized(m.stepPosition) {
+		return false, nil
+	}
+
 	if isBool && m.values[inIdx] == nil {
 		return false, nil
 	}
@@ -4484,6 +4488,10 @@ func (m *metalEvaluation) tryConstantOfShape(e *evaluation, step operators.Step)
 	shapeIdx := step.Inputs[0]
 	outIdx := step.Outputs[0]
 	if m.plan.allConsumersCPUOnly != nil && m.plan.allConsumersCPUOnly[outIdx] {
+		return false, nil
+	}
+
+	if m.shapeMemoRecording && m.plan.shapeMemo.isStepMemoized(m.stepPosition) {
 		return false, nil
 	}
 

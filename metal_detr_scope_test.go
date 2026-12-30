@@ -247,3 +247,175 @@ func TestDETRDynamicGridSingleScopeParity(t *testing.T) {
 		})
 	}
 }
+
+func TestDETRShapeMemoConstOfShapeCastAndBoolWhereSingleScope(t *testing.T) {
+	f32 := int32(onnxpb.TensorProto_FLOAT)
+	i64 := int32(onnxpb.TensorProto_INT64)
+	intAttr := onnxpb.AttributeProto_INT
+
+	viDynamic := func(name string, elem int32, dims ...int64) *onnxpb.ValueInfoProto {
+		shape := make([]*onnxpb.TensorShapeProto_Dimension, len(dims))
+		for i, d := range dims {
+			if d < 0 {
+				shape[i] = &onnxpb.TensorShapeProto_Dimension{
+					Value: &onnxpb.TensorShapeProto_Dimension_DimParam{DimParam: "dyn"},
+				}
+			} else {
+				shape[i] = &onnxpb.TensorShapeProto_Dimension{
+					Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: d},
+				}
+			}
+		}
+		return &onnxpb.ValueInfoProto{
+			Name: proto.String(name),
+			Type: &onnxpb.TypeProto{
+				Value: &onnxpb.TypeProto_TensorType{
+					TensorType: &onnxpb.TypeProto_Tensor{
+						ElemType: proto.Int32(elem),
+						Shape:    &onnxpb.TensorShapeProto{Dim: shape},
+					},
+				},
+			},
+		}
+	}
+
+	initF32 := func(name string, dims []int64, vals []float32) *onnxpb.TensorProto {
+		return &onnxpb.TensorProto{Name: proto.String(name), DataType: proto.Int32(f32), Dims: dims, FloatData: vals}
+	}
+	initI64 := func(name string, dims []int64, vals []int64) *onnxpb.TensorProto {
+		return &onnxpb.TensorProto{Name: proto.String(name), DataType: proto.Int32(i64), Dims: dims, Int64Data: vals}
+	}
+
+	fillVal := &onnxpb.TensorProto{DataType: proto.Int32(f32), Dims: []int64{1}, FloatData: []float32{2.0}}
+	tensorAttr := onnxpb.AttributeProto_TENSOR
+
+	model := &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+		Graph: &onnxpb.GraphProto{
+			Name:   proto.String("shape_memo_const_of_shape_cast_bool_where"),
+			Input:  []*onnxpb.ValueInfoProto{viDynamic("x", f32, 1, 2, -1, -1)},
+			Output: []*onnxpb.ValueInfoProto{viDynamic("out", f32, 1, 2, -1, -1)},
+			Initializer: []*onnxpb.TensorProto{
+				initF32("conv_w", []int64{2, 2, 1, 1}, []float32{0.5, -0.25, 0.75, 1.0}),
+				initF32("conv_b", []int64{2}, []float32{0.1, -0.1}),
+				initI64("idx_h", []int64{1}, []int64{2}),
+				initI64("ref_dim", []int64{1}, []int64{4}),
+				initI64("ax0", []int64{1}, []int64{0}),
+			},
+			Node: []*onnxpb.NodeProto{
+				{OpType: proto.String("Conv"), Input: []string{"x", "conv_w", "conv_b"}, Output: []string{"feat"}},
+				// Dynamic pure shape-derived chain:
+				// Shape(feat) -> Gather -> ConstantOfShape(f32) -> Cast(f32->i64)
+				// + Equal -> Not -> And -> Or -> Where(i64) -> ReduceSum(i64) -> Unsqueeze
+				{OpType: proto.String("Shape"), Input: []string{"feat"}, Output: []string{"feat_shape"}},
+				{OpType: proto.String("Gather"), Input: []string{"feat_shape", "idx_h"}, Output: []string{"h_i64"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("axis"), Type: &intAttr, I: proto.Int64(0)}}},
+				{OpType: proto.String("ConstantOfShape"), Input: []string{"idx_h"}, Output: []string{"cos_f32"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("value"), Type: &tensorAttr, T: fillVal}}},
+				{OpType: proto.String("Cast"), Input: []string{"cos_f32"}, Output: []string{"cos_i64"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: &intAttr, I: proto.Int64(int64(onnxpb.TensorProto_INT64))}}},
+				{OpType: proto.String("Equal"), Input: []string{"h_i64", "ref_dim"}, Output: []string{"eq_b"}},
+				{OpType: proto.String("Not"), Input: []string{"eq_b"}, Output: []string{"not_b"}},
+				{OpType: proto.String("And"), Input: []string{"eq_b", "eq_b"}, Output: []string{"and_b"}},
+				{OpType: proto.String("Or"), Input: []string{"and_b", "not_b"}, Output: []string{"or_b"}},
+				{OpType: proto.String("Where"), Input: []string{"or_b", "h_i64", "cos_i64"}, Output: []string{"sel_i64"}},
+				{OpType: proto.String("ReduceSum"), Input: []string{"sel_i64"}, Output: []string{"sum_i64"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("keepdims"), Type: &intAttr, I: proto.Int64(1)}}},
+				{OpType: proto.String("Unsqueeze"), Input: []string{"sum_i64", "ax0"}, Output: []string{"sum_u"}},
+				{OpType: proto.String("Cast"), Input: []string{"sum_u"}, Output: []string{"sum_f32"},
+					Attribute: []*onnxpb.AttributeProto{{Name: proto.String("to"), Type: &intAttr, I: proto.Int64(int64(onnxpb.TensorProto_FLOAT))}}},
+				{OpType: proto.String("Add"), Input: []string{"feat", "sum_f32"}, Output: []string{"out"}},
+			},
+		},
+	}
+
+	raw, err := proto.Marshal(model)
+	if err != nil {
+		t.Fatalf("marshal model: %v", err)
+	}
+
+	xData := make([]float32, 1*2*4*4)
+	for i := range xData {
+		xData[i] = float32(i%7-3) * 0.25
+	}
+	x, err := NewFloat32([]int64{1, 2, 4, 4}, xData)
+	if err != nil {
+		t.Fatalf("new input: %v", err)
+	}
+
+	ctx := context.Background()
+	cpuModel, err := LoadBytes(ctx, raw, Options{Execution: ExecutionOptions{Device: DeviceCPU}})
+	if err != nil {
+		t.Fatalf("load CPU: %v", err)
+	}
+	defer func() { _ = cpuModel.Close() }()
+	cpuSess, err := cpuModel.NewSession()
+	if err != nil {
+		t.Fatalf("CPU session: %v", err)
+	}
+	defer func() { _ = cpuSess.Close() }()
+	cpuOuts, err := cpuSess.Run(ctx, map[string]*Tensor{"x": x}, RunOptions{})
+	if err != nil {
+		t.Fatalf("CPU run: %v", err)
+	}
+	want, err := cpuOuts[0].Tensor.Float32Values()
+	if err != nil {
+		t.Fatalf("CPU values: %v", err)
+	}
+
+	gpuModel, err := LoadBytes(ctx, raw, Options{Execution: ExecutionOptions{Device: DeviceMetal}})
+	if errors.Is(err, ErrUnavailable) {
+		t.Skipf("metal unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatalf("load metal: %v", err)
+	}
+	defer func() { _ = gpuModel.Close() }()
+	gpuSess, err := gpuModel.NewSession()
+	if err != nil {
+		t.Fatalf("metal session: %v", err)
+	}
+	defer func() { _ = gpuSess.Close() }()
+
+	// Run 1 (cache miss / recording): must stay single-scope (no premature GPU flush).
+	outs1, err := gpuSess.Run(ctx, map[string]*Tensor{"x": x}, RunOptions{})
+	if err != nil {
+		t.Fatalf("metal run 1: %v", err)
+	}
+	stats1, err := gpuSess.GPUStats()
+	if err != nil || !stats1.Active || stats1.ScopeSubmits != 1 {
+		t.Fatalf("run 1 stats = (%+v, %v), want Active=true ScopeSubmits=1", stats1, err)
+	}
+	t.Logf("run 1 (miss): DeviceOps=%d HostFallbackOps=%d ScopeSubmits=%d HostDownloads=%d active=%v memoized=%d cached=%d",
+		stats1.DeviceOps, stats1.HostFallbackOps, stats1.ScopeSubmits, stats1.HostDownloads,
+		gpuModel.plan.metal.shapeMemo.active, gpuModel.plan.metal.shapeMemo.memoizedStepCnt,
+		len(gpuSess.shapeMemo.entries))
+
+	// Run 2 (cache hit): must be single-scope with zero host fallbacks.
+	outs2, err := gpuSess.Run(ctx, map[string]*Tensor{"x": x}, RunOptions{})
+	if err != nil {
+		t.Fatalf("metal run 2: %v", err)
+	}
+	stats2, err := gpuSess.GPUStats()
+	if err != nil || !stats2.Active || stats2.ScopeSubmits != 1 || stats2.HostFallbackOps != 0 {
+		t.Fatalf("run 2 stats = (%+v, %v), want Active=true ScopeSubmits=1 HostFallbackOps=0", stats2, err)
+	}
+	t.Logf("run 2 (hit):  DeviceOps=%d HostFallbackOps=%d ScopeSubmits=%d HostDownloads=%d",
+		stats2.DeviceOps, stats2.HostFallbackOps, stats2.ScopeSubmits, stats2.HostDownloads)
+
+	for runIdx, outs := range [][]NamedTensor{outs1, outs2} {
+		got, err := outs[0].Tensor.Float32Values()
+		if err != nil {
+			t.Fatalf("run %d values: %v", runIdx+1, err)
+		}
+		if len(got) != len(want) {
+			t.Fatalf("run %d len mismatch: got %d want %d", runIdx+1, len(got), len(want))
+		}
+		for i := range want {
+			if diff := math.Abs(float64(got[i] - want[i])); diff > 1e-4 {
+				t.Errorf("run %d idx %d: got %g want %g (diff %g)", runIdx+1, i, got[i], want[i], diff)
+			}
+		}
+	}
+}
