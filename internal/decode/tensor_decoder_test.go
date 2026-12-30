@@ -334,7 +334,8 @@ func TestTensorDecoderInvalidArguments(t *testing.T) {
 		}
 	}
 
-	if _, err = decoder.Decode(nil, wire); !errors.Is(err, ErrInvalidArgument) {
+	var nilContext context.Context
+	if _, err = decoder.Decode(nilContext, wire); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("nil decode context: %v", err)
 	}
 
@@ -1217,7 +1218,8 @@ func TestTensorDecoderMaterialize(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if out, err := decoder.Materialize(nil, nil, []float32{1}, nil, tensor.Float32); out != nil || !errors.Is(err, ErrInvalidArgument) {
+		var nilContext context.Context
+		if out, err := decoder.Materialize(nilContext, nil, []float32{1}, nil, tensor.Float32); out != nil || !errors.Is(err, ErrInvalidArgument) {
 			t.Fatalf("nil ctx = %v, %v", out, err)
 		}
 
@@ -1308,7 +1310,8 @@ func TestValidateShapeAndResolverErrors(t *testing.T) {
 		})
 	}
 
-	if dec, err := NewTensorDecoderWithResolver(nil, &onnxpb.TensorProto{}, 0, TensorLimits{}, nil); dec != nil || !errors.Is(err, ErrInvalidArgument) {
+	var nilContext context.Context
+	if dec, err := NewTensorDecoderWithResolver(nilContext, &onnxpb.TensorProto{}, 0, TensorLimits{}, nil); dec != nil || !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("NewTensorDecoderWithResolver(nil ctx) = %v, %v; want ErrInvalidArgument", dec, err)
 	}
 }

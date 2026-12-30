@@ -90,12 +90,12 @@ func TestDeviceGPUSyntheticParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load CPU: %v", err)
 	}
-	defer cpuModel.Close()
+	defer closeForTest(t, cpuModel)
 	cpuSess, err := cpuModel.NewSession()
 	if err != nil {
 		t.Fatalf("CPU session: %v", err)
 	}
-	defer cpuSess.Close()
+	defer closeForTest(t, cpuSess)
 	cpuOuts, err := cpuSess.Run(ctx, map[string]*Tensor{"x": x}, RunOptions{})
 	if err != nil {
 		t.Fatalf("CPU run: %v", err)
@@ -114,12 +114,12 @@ func TestDeviceGPUSyntheticParity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("load %s: %v", dev, err)
 			}
-			defer gpuModel.Close()
+			defer closeForTest(t, gpuModel)
 			gpuSess, err := gpuModel.NewSession()
 			if err != nil {
 				t.Fatalf("%s session: %v", dev, err)
 			}
-			defer gpuSess.Close()
+			defer closeForTest(t, gpuSess)
 			gpuOuts, err := gpuSess.Run(ctx, map[string]*Tensor{"x": x}, RunOptions{})
 			if err != nil {
 				t.Fatalf("%s run: %v", dev, err)

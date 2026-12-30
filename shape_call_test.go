@@ -1861,8 +1861,7 @@ func TestCast5x5MatrixAndSaturateAndCorpus(t *testing.T) {
 		}
 
 		sess := modelSession(t, loadedModel(t, data, Options{}))
-		inVals := []float32{0, -0.0, 1, -2.5, 0.0001, 65504, 65520, -65520, float32(math.Inf(1)), float32(math.Inf(-1)), float32(math.NaN()), 3.25}
-		inVals[1] = math.Float32frombits(0x80000000)
+		inVals := []float32{0, math.Float32frombits(0x80000000), 1, -2.5, 0.0001, 65504, 65520, -65520, float32(math.Inf(1)), float32(math.Inf(-1)), float32(math.NaN()), 3.25}
 		wantBits := make([]uint16, len(inVals))
 		for i, v := range inVals {
 			wantBits[i] = float32ToFloat16(v)

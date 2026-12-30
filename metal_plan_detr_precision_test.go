@@ -418,7 +418,7 @@ func readNpyFloat32FromZip(t *testing.T, zr *zip.ReadCloser, name string) []floa
 		if err != nil {
 			t.Fatalf("open %s: %v", name, err)
 		}
-		defer rc.Close()
+		defer closeForTest(t, rc)
 		raw, err := io.ReadAll(rc)
 		if err != nil {
 			t.Fatalf("read %s: %v", name, err)
@@ -457,7 +457,7 @@ func TestMetalPlanDETRBenchmarkParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open golden npz: %v", err)
 	}
-	defer zr.Close()
+	defer closeForTest(t, zr)
 
 	inData := readNpyFloat32FromZip(t, zr, "input_input.npy")
 	inTensor, err := NewFloat32([]int64{1, 3, 576, 576}, inData)

@@ -87,7 +87,7 @@ func TestExternalMLPEntrypointsAndOwnership(t *testing.T) {
 				t.Fatal(createErr)
 			}
 
-			defer resolver.Close()
+			defer closeForTest(t, resolver)
 			options := Options{ExternalData: resolver}
 			switch entrypoint {
 			case "bytes":
@@ -101,7 +101,7 @@ func TestExternalMLPEntrypointsAndOwnership(t *testing.T) {
 				t.Fatal(loadErr)
 			}
 
-			defer model.Close()
+			defer closeForTest(t, model)
 			if closeErr := resolver.Close(); closeErr != nil {
 				t.Fatal(closeErr)
 			}
@@ -169,7 +169,7 @@ func TestExternalConcurrentLoadsAndSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	defer resolver.Close()
+	defer closeForTest(t, resolver)
 	var workers sync.WaitGroup
 	for index := range 8 {
 		workers.Add(1)
@@ -181,14 +181,14 @@ func TestExternalConcurrentLoadsAndSessions(t *testing.T) {
 				return
 			}
 
-			defer model.Close()
+			defer closeForTest(t, model)
 			session, sessionErr := model.NewSession()
 			if sessionErr != nil {
 				t.Error(sessionErr)
 				return
 			}
 
-			defer session.Close()
+			defer closeForTest(t, session)
 			fixture := cases[position%2]
 			inputs, inputErr := fixture.readInputs()
 			if inputErr != nil {
@@ -282,7 +282,7 @@ func TestExternalStorageFailuresHaveContext(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	defer resolver.Close()
+	defer closeForTest(t, resolver)
 	for _, path := range []string{"weights.bin", "../escape", "/absolute", "https://example.com/weights"} {
 		wire.Graph.Initializer[0].ExternalData[0].Value = proto.String(path)
 		model, loadErr := LoadBytes(context.Background(), modelBytes(t, wire), Options{ExternalData: resolver})

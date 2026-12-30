@@ -7198,7 +7198,6 @@ func readCorpusTensorPB(t *testing.T, path string) (out *Tensor) {
 		t.Fatal(err)
 	}
 
-	out = &Tensor{}
 	if len(wire.RawData) > 0 {
 		count := len(wire.RawData) / 4
 		vals := make([]float32, count)

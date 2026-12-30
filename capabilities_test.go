@@ -226,7 +226,8 @@ func TestCompileEmbeddedProfile(t *testing.T) {
 		t.Fatalf("public compilation errors = %v", err)
 	}
 
-	if _, err = compileGraph(nil, source, operators.Limits{}); !errors.Is(err, ErrInvalidArgument) {
+	var nilContext context.Context
+	if _, err = compileGraph(nilContext, source, operators.Limits{}); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("public argument sentinel = %v", err)
 	}
 }

@@ -80,7 +80,7 @@ func assertQuantEpilogueParity(t *testing.T, modelProto *onnxpb.ModelProto, inpu
 		t.Fatalf("load fused model: %v", err)
 	}
 
-	defer fusedModel.Close()
+	defer closeForTest(t, fusedModel)
 
 	if len(fusedModel.plan.cpuQuantEpilogueRun) != wantFused {
 		t.Fatalf("cpuQuantEpilogueRun count = %d, want %d", len(fusedModel.plan.cpuQuantEpilogueRun), wantFused)
@@ -103,7 +103,7 @@ func assertQuantEpilogueParity(t *testing.T, modelProto *onnxpb.ModelProto, inpu
 		t.Fatalf("load unfused model: %v", err)
 	}
 
-	defer unfusedModel.Close()
+	defer closeForTest(t, unfusedModel)
 	unfusedModel.plan.cpuQuantEpilogueSkip = nil
 	unfusedModel.plan.cpuQuantEpilogueRun = nil
 
@@ -112,14 +112,14 @@ func assertQuantEpilogueParity(t *testing.T, modelProto *onnxpb.ModelProto, inpu
 		t.Fatalf("new fused session: %v", err)
 	}
 
-	defer fusedSess.Close()
+	defer closeForTest(t, fusedSess)
 
 	unfusedSess, err := unfusedModel.NewSession()
 	if err != nil {
 		t.Fatalf("new unfused session: %v", err)
 	}
 
-	defer unfusedSess.Close()
+	defer closeForTest(t, unfusedSess)
 
 	fusedOut, err := fusedSess.Run(ctx, inputs, RunOptions{})
 	if err != nil {

@@ -75,7 +75,7 @@ func TestEqualOperator(t *testing.T) {
 				{
 					name:      "float32_nan_and_signed_zero",
 					elemType:  1,
-					a:         floatTensor(t, []int64{4}, []float32{float32(math.NaN()), -0.0, 1.5, float32(math.Inf(1))}),
+					a:         floatTensor(t, []int64{4}, []float32{float32(math.NaN()), math.Float32frombits(0x80000000), 1.5, float32(math.Inf(1))}),
 					b:         floatTensor(t, []int64{4}, []float32{float32(math.NaN()), +0.0, 2.0, float32(math.Inf(1))}),
 					wantShape: []int64{4},
 					wantBools: []bool{false, true, false, true},

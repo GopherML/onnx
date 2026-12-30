@@ -412,7 +412,6 @@ func (p *executionPlan) prepareCPUWeights(ctx context.Context, constants []*grap
 			packedBytes := packedRows * outCols * 4
 			var values []float32
 			if values, err = rightConst.Float32Values(); err != nil {
-				err = nil
 				continue
 			}
 

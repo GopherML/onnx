@@ -535,7 +535,8 @@ func TestPlanSnapshotBytesWithoutNumericalCopies(t *testing.T) {
 			t.Fatalf("snapshot estimator allocated: %g, %v", allocations, err)
 		}
 
-		if _, err = plan.SnapshotBytes(nil); !errors.Is(err, graph.ErrInvalidArgument) {
+		var nilContext context.Context
+		if _, err = plan.SnapshotBytes(nilContext); !errors.Is(err, graph.ErrInvalidArgument) {
 			t.Fatalf("nil snapshot context: %v", err)
 		}
 

@@ -74,7 +74,8 @@ func planGatherElements(step operators.Step, dataType DataType, dataShape []int6
 }
 
 func planTileGPU(inType DataType, inShape []int64, repTensor *tensor.Tensor, isGPUInt32 bool) (outShape, repeats []int64, ok bool) {
-	if (inType != Float32 && !(inType == Int64 && isGPUInt32) && inType != Int32) || len(inShape) < 1 || len(inShape) > 6 || !validGPUShape(inShape) || repTensor == nil || repTensor.DataType() != Int64 || repTensor.Rank() != 1 {
+	supportedType := inType == Float32 || inType == Int32 || (inType == Int64 && isGPUInt32)
+	if !supportedType || len(inShape) < 1 || len(inShape) > 6 || !validGPUShape(inShape) || repTensor == nil || repTensor.DataType() != Int64 || repTensor.Rank() != 1 {
 		return nil, nil, false
 	}
 	repeats, err := repTensor.Int64Values()

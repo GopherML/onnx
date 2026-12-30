@@ -571,12 +571,11 @@ func TestSplitCallValidationAndEdges(t *testing.T) {
 	baseStep := operators.Step{Operator: "Split", SchemaVersion: 13, Axis: 1, Outputs: []int{1, 2}}
 
 	type testcase struct {
-		name      string
-		step      operators.Step
-		inputs    []*tensor.Tensor
-		extInputs []extValue
-		limits    Limits
-		wantErr   error
+		name    string
+		step    operators.Step
+		inputs  []*tensor.Tensor
+		limits  Limits
+		wantErr error
 	}
 
 	tests := []testcase{

@@ -17,7 +17,7 @@ func TestDirectorySourceErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	defer source.Close()
+	defer closeForTest(t, source)
 	cancel()
 	if count, readErr := source.Read(make([]byte, 10)); count != 0 || !errors.Is(readErr, context.Canceled) {
 		t.Fatalf("reader cancellation: %d, %v", count, readErr)
@@ -28,7 +28,12 @@ func TestDirectorySourceErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	defer truncated.Close()
+	defer func() {
+		// The closed-reader assertions below also close this file.
+		if closeErr := truncated.Close(); closeErr != nil && !errors.Is(closeErr, os.ErrClosed) {
+			t.Error(closeErr)
+		}
+	}()
 	if err = os.Truncate(filepath.Join(directory, "weights.bin"), 3); err != nil {
 		t.Fatal(err)
 	}
