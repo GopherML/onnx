@@ -82,6 +82,37 @@ func TestMetalPlanDETRPrecisionHelpers(t *testing.T) {
 		}
 	})
 
+	t.Run("isDETRDecoderOp", func(t *testing.T) {
+		decoderOps := []string{
+			"MatMul", "Gemm",
+			"Add", "Sub", "Mul", "Div", "Neg",
+			"LayerNormalization", "Softmax",
+			"Relu", "Gelu", "Silu", "Sigmoid", "Tanh", "LeakyRelu",
+			"Sin", "Cos", "Exp", "Log", "Pow", "Sqrt", "Abs", "Erf", "Clip",
+			"ReduceMax", "ReduceMin", "ReduceMean", "ReduceSum",
+			"Concat", "Split", "Slice", "Reshape", "Transpose",
+			"Unsqueeze", "Squeeze", "Identity", "Flatten",
+			"Gather", "GatherElements", "Expand", "Tile", "Where",
+			"GridSample", "TopK",
+		}
+		for _, op := range decoderOps {
+			if !isDETRDecoderOp(operators.Step{Operator: op}) {
+				t.Fatalf("expected isDETRDecoderOp(%q) == true", op)
+			}
+		}
+		if !isDETRDecoderOp(operators.Step{Operator: "Cast", CastTo: Float32}) {
+			t.Fatal("expected isDETRDecoderOp(Cast->Float32) == true")
+		}
+		if isDETRDecoderOp(operators.Step{Operator: "Cast", CastTo: Int64}) {
+			t.Fatal("expected isDETRDecoderOp(Cast->Int64) == false")
+		}
+		for _, op := range []string{"Conv", "ConvTranspose", "BatchNormalization", "Shape", "Size", "Constant"} {
+			if isDETRDecoderOp(operators.Step{Operator: op}) {
+				t.Fatalf("expected isDETRDecoderOp(%q) == false", op)
+			}
+		}
+	})
+
 	t.Run("isSmallLinearHeadStep", func(t *testing.T) {
 		smallW := graph.NewConstant("small_w", mustTensorF32(t, []int64{64, 16}, make([]float32, 64*16)))
 		largeW := graph.NewConstant("large_w", mustTensorF32(t, []int64{512, 513}, make([]float32, 512*513)))
@@ -343,6 +374,7 @@ func TestMetalPlanDETRNonDETRAndEdgeCases(t *testing.T) {
 
 		p.markDETRPrecisionBridges(nil, nil, nil, nil, mark)
 		p.walkDETRChainFloat32(nil, nil, nil, nil, 4, isDETRCoordOp, true, mark)
+		p.walkDETRForwardDecoderFloat32(0, nil, nil, mark)
 		if called != 0 {
 			t.Fatalf("expected zero marks on empty inputs, got %d", called)
 		}
@@ -536,15 +568,210 @@ func TestMetalPlanDETRBenchmarkParity(t *testing.T) {
 		}
 
 		if tc.ap == ActivationFloat16 {
-			if fp32Steps == 0 || fp32Steps > total/5 {
-				t.Fatalf("FP16 fp32Steps=%d out of %d, want selective precision bridge (<20%% of steps)", fp32Steps, total)
+			if fp32Steps == 0 || fp32Steps >= total/2 {
+				t.Fatalf("FP16 fp32Steps=%d out of %d, want selective precision bridge (<50%% of steps)", fp32Steps, total)
 			}
 			if fp32Weights == 0 {
-				t.Fatal("FP16 expected protected head/coord weights in FP32, got 0")
+				t.Fatal("FP16 expected protected decoder/head weights in FP32, got 0")
 			}
 		}
 
 		t.Logf("%s vs FP32: med=%v ScopeSubmits=%d fp32Steps=%d/%d fp32Weights=%d | pred_boxes max=%.6f mean=%.6f nan=%d | pred_logits max=%.6f mean=%.6f nan=%d",
 			tc.name, med, stats.ScopeSubmits, fp32Steps, total, fp32Weights, bMax, bMean, bNan, lMax, lMean, lNan)
+	}
+}
+
+func TestMetalPlanDETRPostTopKDecoderFP32(t *testing.T) {
+	// Synthetic two-stage DETR graph:
+	// Pre-TopK ViT backbone + encoder (must stay FP16):
+	//   step 0: Conv (backbone patch embed, w=v1) -> v2
+	//   step 1: LayerNormalization (encoder LN, scale=v3, bias=v4) -> v5
+	//   step 2: MatMul (encoder large proj, w=v6) -> v7
+	//   step 3: Gelu -> v8
+	//   step 4: Softmax -> v9 (encoder memory)
+	//   step 5: MatMul (encoder memory value_proj for GridSample X, w=v10) -> v11
+	//   step 6: Reshape -> v12 (GridSample X input; stays FP16)
+	// Proposal score head + TopK:
+	//   step 7: MatMul (small score head, w=v13) -> v14
+	//   step 8: ReduceMax -> v15
+	//   step 9: TopK (in=[v15, v16]) -> v17 (vals), v18 (indices)
+	// Post-TopK Transformer Decoder (all steps & weights retained in FP32):
+	//   step 10: Cast(Int64) on TopK indices v18 -> v19 (traversed, not marked FP32)
+	//   step 11: GatherElements (encoder memory v9, indices v19) -> v20
+	//   step 12: Mul (v20 * posScale v21) -> v22
+	//   step 13: Sin (v22) -> v23
+	//   step 14: Cos (v22) -> v24
+	//   step 15: Concat (v23, v24) -> v25
+	//   step 16: Add (v20, v25) -> v26
+	//   step 17: LayerNormalization (v26, decLNScale=v27, decLNBias=v28) -> v29
+	//   step 18: MatMul (self_attn QKV, large weight v30 > 512*512) -> v31
+	//   step 19: Transpose (fused into step 20, input=v32) -> v33 (skipped, not marked)
+	//   step 20: MatMul (self_attn out, v31 x v33, fused weight v32) -> v34
+	//   step 21: Transpose (fused dynamic K^T into step 22, input=v34) -> v54 (skipped, traversed)
+	//   step 22: MatMul (self_attn Q @ K^T, v34 x v54) -> v55
+	//   step 23: Softmax (v55) -> v35
+	//   step 24: GridSample (X=v12 from encoder value_proj, grid=v35) -> v36
+	//   step 25: MatMul (decoder MLP fc1, large weight v37 > 512*512) -> v38
+	//   step 26: Relu (v38) -> v39
+	//   step 27: MatMul (decoder MLP fc2, weight v40) -> v41
+	//   step 28: Add (v36, v41) -> v42
+	//   step 29: Gemm (pred_logits head, w=v43, b=v44) -> v45
+	//   step 30: Gemm (pred_boxes refine head, w=v46, b=v47) -> v48
+	//   step 31: Sigmoid (v48) -> v49
+	// Non-decoder ops consuming post-TopK tensor (must NOT be marked FP32):
+	//   step 32: Shape (v42) -> v50
+	//   step 33: Conv (v42, convW=v51) -> v52
+	largeWeight := func(name string) *graph.Constant {
+		return graph.NewConstant(name, mustTensorF32(t, []int64{512, 513}, make([]float32, 512*513)))
+	}
+	smallWeight := func(name string, rows, cols int64) *graph.Constant {
+		return graph.NewConstant(name, mustTensorF32(t, []int64{rows, cols}, make([]float32, rows*cols)))
+	}
+	vecConst := func(name string, n int64) *graph.Constant {
+		return graph.NewConstant(name, mustTensorF32(t, []int64{n}, make([]float32, n)))
+	}
+
+	const numValues = 56
+	values := make([]operators.Value, numValues)
+	constants := make([]*graph.Constant, numValues)
+	constants[1] = graph.NewConstant("patch_conv_w", mustTensorF32(t, []int64{16, 16, 1, 1}, make([]float32, 256)))
+	constants[3] = vecConst("enc_ln_scale", 64)
+	constants[4] = vecConst("enc_ln_bias", 64)
+	constants[6] = largeWeight("enc_proj_w")
+	constants[10] = largeWeight("enc_vproj_w")
+	constants[13] = smallWeight("score_w", 64, 16)
+	constants[21] = vecConst("pos_scale", 64)
+	constants[27] = vecConst("dec_ln_scale", 64)
+	constants[28] = vecConst("dec_ln_bias", 64)
+	constants[30] = largeWeight("dec_self_attn_w")
+	constants[32] = largeWeight("dec_self_attn_out_w")
+	constants[37] = largeWeight("dec_mlp_fc1_w")
+	constants[40] = smallWeight("dec_mlp_fc2_w", 64, 64)
+	constants[43] = smallWeight("logits_w", 64, 20)
+	constants[44] = vecConst("logits_b", 20)
+	constants[46] = smallWeight("boxes_w", 64, 4)
+	constants[47] = vecConst("boxes_b", 4)
+	constants[51] = graph.NewConstant("trailing_conv_w", mustTensorF32(t, []int64{8, 8, 1, 1}, make([]float32, 64)))
+
+	constFP16Eligible := make([]bool, numValues)
+	for i, c := range constants {
+		if c != nil {
+			constFP16Eligible[i] = true
+		}
+	}
+
+	steps := []operators.Step{
+		{Index: 0, Operator: "Conv", Inputs: []int{0, 1}, Outputs: []int{2}},
+		{Index: 1, Operator: "LayerNormalization", Inputs: []int{2, 3, 4}, Outputs: []int{5}},
+		{Index: 2, Operator: "MatMul", Inputs: []int{5, 6}, Outputs: []int{7}},
+		{Index: 3, Operator: "Gelu", Inputs: []int{7}, Outputs: []int{8}},
+		{Index: 4, Operator: "Softmax", Inputs: []int{8}, Outputs: []int{9}},
+		{Index: 5, Operator: "MatMul", Inputs: []int{9, 10}, Outputs: []int{11}},
+		{Index: 6, Operator: "Reshape", Inputs: []int{11, 53}, Outputs: []int{12}},
+		{Index: 7, Operator: "MatMul", Inputs: []int{9, 13}, Outputs: []int{14}},
+		{Index: 8, Operator: "ReduceMax", Inputs: []int{14}, Outputs: []int{15}},
+		{Index: 9, Operator: "TopK", Inputs: []int{15, 16}, Outputs: []int{17, 18}},
+		{Index: 10, Operator: "Cast", CastTo: Int64, Inputs: []int{18}, Outputs: []int{19}},
+		{Index: 11, Operator: "GatherElements", Inputs: []int{9, 19}, Outputs: []int{20}},
+		{Index: 12, Operator: "Mul", Inputs: []int{20, 21}, Outputs: []int{22}},
+		{Index: 13, Operator: "Sin", Inputs: []int{22}, Outputs: []int{23}},
+		{Index: 14, Operator: "Cos", Inputs: []int{22}, Outputs: []int{24}},
+		{Index: 15, Operator: "Concat", Inputs: []int{23, 24}, Outputs: []int{25}},
+		{Index: 16, Operator: "Add", Inputs: []int{20, 25}, Outputs: []int{26}},
+		{Index: 17, Operator: "LayerNormalization", Inputs: []int{26, 27, 28}, Outputs: []int{29}},
+		{Index: 18, Operator: "MatMul", Inputs: []int{29, 30}, Outputs: []int{31}},
+		{Index: 19, Operator: "Transpose", Inputs: []int{32}, Outputs: []int{33}},
+		{Index: 20, Operator: "MatMul", Inputs: []int{31, 33}, Outputs: []int{34}},
+		{Index: 21, Operator: "Transpose", Inputs: []int{34}, Outputs: []int{54}},
+		{Index: 22, Operator: "MatMul", Inputs: []int{34, 54}, Outputs: []int{55}},
+		{Index: 23, Operator: "Softmax", Inputs: []int{55}, Outputs: []int{35}},
+		{Index: 24, Operator: "GridSample", Inputs: []int{12, 35}, Outputs: []int{36}},
+		{Index: 25, Operator: "MatMul", Inputs: []int{36, 37}, Outputs: []int{38}},
+		{Index: 26, Operator: "Relu", Inputs: []int{38}, Outputs: []int{39}},
+		{Index: 27, Operator: "MatMul", Inputs: []int{39, 40}, Outputs: []int{41}},
+		{Index: 28, Operator: "Add", Inputs: []int{36, 41}, Outputs: []int{42}},
+		{Index: 29, Operator: "Gemm", Inputs: []int{42, 43, 44}, Outputs: []int{45}},
+		{Index: 30, Operator: "Gemm", Inputs: []int{42, 46, 47}, Outputs: []int{48}},
+		{Index: 31, Operator: "Sigmoid", Inputs: []int{48}, Outputs: []int{49}},
+		{Index: 32, Operator: "Shape", Inputs: []int{42}, Outputs: []int{50}},
+		{Index: 33, Operator: "Conv", Inputs: []int{42, 51}, Outputs: []int{52}},
+	}
+
+	p := &metalPlan{
+		options:         ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat16, ActivationPrecision: ActivationFloat16},
+		fusedMatMulStep: map[int]int{20: 19, 22: 21},
+		fusedTransposeStep: map[int]fusedTransposeInfo{
+			19: {matMulStepIndex: 20, inputIndex: 32, outputIndex: 33},
+			21: {matMulStepIndex: 22, inputIndex: 34, outputIndex: 54},
+		},
+	}
+	outputNames := map[string]int{"pred_logits": 45, "pred_boxes": 49}
+
+	needs, stepNeeds := p.computeActivationFloat32NeedsWithOutputs(values, steps, constants, outputNames, constFP16Eligible)
+
+	// Pre-TopK ViT backbone/encoder/value_proj + skipped fused Transposes + Cast(Int64) + Shape + Conv MUST stay FP16.
+	for _, fp16Step := range []int{0, 1, 2, 3, 4, 5, 6, 10, 19, 21, 32, 33} {
+		if stepNeeds[fp16Step] {
+			t.Fatalf("expected step %d (%s) to stay FP16, got stepNeeds[%d]=true", fp16Step, steps[fp16Step].Operator, fp16Step)
+		}
+	}
+
+	// Proposal head, TopK, and the entire post-TopK decoder MUST be retained in FP32.
+	for _, f32Step := range []int{7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31} {
+		if !stepNeeds[f32Step] {
+			t.Fatalf("expected post-TopK decoder/proposal step %d (%s) in FP32, got false", f32Step, steps[f32Step].Operator)
+		}
+	}
+
+	// All pre-TopK backbone/encoder/value_proj/Conv weights MUST stay FP16-eligible.
+	for _, wIdx := range []int{1, 3, 4, 6, 10, 51} {
+		if needs[wIdx] {
+			t.Fatalf("expected pre-TopK/Conv weight v%d to stay FP16-eligible, got needs[%d]=true", wIdx, wIdx)
+		}
+	}
+
+	// All post-TopK decoder weights (including large self_attn/MLP weights, LayerNorm, fused Transpose weight, output heads)
+	// and proposal score weight MUST be retained in FP32.
+	for _, wIdx := range []int{13, 21, 27, 28, 30, 32, 37, 40, 43, 44, 46, 47} {
+		if !needs[wIdx] {
+			t.Fatalf("expected post-TopK decoder weight v%d to require Float32, got false", wIdx)
+		}
+	}
+
+	// Verify W16A32 weight-protection path protects the exact same post-TopK decoder weights.
+	w16Needs := make([]bool, numValues)
+	p.markDETRWeightNeedsFloat32(values, steps, constants, outputNames, w16Needs)
+	for _, wIdx := range []int{1, 3, 4, 6, 10, 51} {
+		if w16Needs[wIdx] {
+			t.Fatalf("W16A32: expected pre-TopK/Conv weight v%d to stay FP16, got true", wIdx)
+		}
+	}
+	for _, wIdx := range []int{13, 21, 27, 28, 30, 32, 37, 40, 43, 44, 46, 47} {
+		if !w16Needs[wIdx] {
+			t.Fatalf("W16A32: expected post-TopK decoder weight v%d to require Float32, got false", wIdx)
+		}
+	}
+
+	// Non-DETR graph with TopK but NO GridSample must NOT trigger post-TopK forward decoder marking.
+	nonDETRSteps := []operators.Step{
+		{Index: 0, Operator: "TopK", Inputs: []int{0, 1}, Outputs: []int{2, 3}},
+		{Index: 1, Operator: "MatMul", Inputs: []int{2, 4}, Outputs: []int{5}},
+		{Index: 2, Operator: "LayerNormalization", Inputs: []int{5, 6, 7}, Outputs: []int{8}},
+	}
+	nonDETRVals := make([]operators.Value, 9)
+	nonDETRConsts := make([]*graph.Constant, 9)
+	nonDETRConsts[4] = largeWeight("moe_w")
+	nonDETRConsts[6] = vecConst("moe_ln_s", 64)
+	nonDETRConsts[7] = vecConst("moe_ln_b", 64)
+	nonDETREligible := make([]bool, 9)
+	nonDETREligible[4], nonDETREligible[6], nonDETREligible[7] = true, true, true
+
+	nonDETRNeeds, nonDETRStepNeeds := (&metalPlan{}).computeActivationFloat32NeedsWithOutputs(
+		nonDETRVals, nonDETRSteps, nonDETRConsts, map[string]int{"out": 8}, nonDETREligible)
+	if nonDETRStepNeeds[1] || nonDETRStepNeeds[2] {
+		t.Fatalf("expected non-DETR TopK-only downstream MatMul/LN to stay FP16, got stepNeeds=%v", nonDETRStepNeeds)
+	}
+	if nonDETRNeeds[4] || nonDETRNeeds[6] || nonDETRNeeds[7] {
+		t.Fatalf("expected non-DETR TopK-only downstream weights to stay FP16, got needs=%v", nonDETRNeeds)
 	}
 }

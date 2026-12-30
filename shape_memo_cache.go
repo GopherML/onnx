@@ -38,8 +38,9 @@ func isPureShapeMemoOp(op string) bool {
 		"Reshape", "Flatten", "Transpose", "Expand", "Tile",
 		"ConstantOfShape", "Range", "Trilu", "Where", "Cast",
 		"Equal", "Greater", "GreaterOrEqual", "Less", "LessOrEqual",
+		"And", "Or", "Not",
 		"Add", "Sub", "Mul", "Div", "Mod", "Floor", "Ceil",
-		"Min", "Max", "Neg", "Abs", "ReduceProd", "Split", "Identity":
+		"Min", "Max", "Neg", "Abs", "ReduceSum", "ReduceProd", "Split", "Identity":
 		return true
 	default:
 		return false
@@ -73,6 +74,7 @@ func isShapePreservingValueOp(step operators.Step, valDep []bool) bool {
 		"Einsum", "Gather", "GatherElements", "GridSample",
 		"ScatterND", "ScatterElements", "CumSum",
 		"Where", "Equal", "Greater", "GreaterOrEqual", "Less", "LessOrEqual",
+		"And", "Or", "Not",
 		"QuantizeLinear", "DequantizeLinear", "DynamicQuantizeLinear",
 		"MatMulInteger", "ConvInteger", "Identity", "Trilu":
 		return true

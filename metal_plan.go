@@ -1642,6 +1642,90 @@ func isDETRDecodeTailOp(step operators.Step) (ok bool) {
 	}
 }
 
+func isDETRDecoderOp(step operators.Step) (ok bool) {
+	switch step.Operator {
+	case "MatMul", "Gemm",
+		"Add", "Sub", "Mul", "Div", "Neg",
+		"LayerNormalization", "Softmax",
+		"Relu", "Gelu", "Silu", "Sigmoid", "Tanh", "LeakyRelu",
+		"Sin", "Cos", "Exp", "Log", "Pow", "Sqrt", "Abs", "Erf", "Clip",
+		"ReduceMax", "ReduceMin", "ReduceMean", "ReduceSum",
+		"Concat", "Split", "Slice", "Reshape", "Transpose",
+		"Unsqueeze", "Squeeze", "Identity", "Flatten",
+		"Gather", "GatherElements", "Expand", "Tile", "Where",
+		"GridSample", "TopK":
+		return true
+	case "Cast":
+		return step.CastTo == Float32
+	default:
+		return false
+	}
+}
+
+func (p *metalPlan) walkDETRForwardDecoderFloat32(
+	numValues int,
+	steps []operators.Step,
+	roots []int,
+	markStepFloat32 func(step operators.Step),
+) {
+	if len(roots) == 0 || numValues <= 0 || len(steps) == 0 {
+		return
+	}
+
+	consumers := make([][]int, numValues)
+	for stepPos, step := range steps {
+		for _, inIdx := range step.Inputs {
+			if inIdx >= 0 && inIdx < numValues {
+				consumers[inIdx] = append(consumers[inIdx], stepPos)
+			}
+		}
+	}
+
+	visitedVal := make([]bool, numValues)
+	visitedStep := make([]bool, len(steps))
+	queue := make([]int, 0, len(roots))
+	for _, r := range roots {
+		if r >= 0 && r < numValues && !visitedVal[r] {
+			visitedVal[r] = true
+			queue = append(queue, r)
+		}
+	}
+
+	for len(queue) > 0 {
+		valIdx := queue[0]
+		queue = queue[1:]
+
+		for _, stepPos := range consumers[valIdx] {
+			if visitedStep[stepPos] {
+				continue
+			}
+
+			step := steps[stepPos]
+			isFusedTranspose := false
+			if step.Operator == "Transpose" && p.fusedTransposeStep != nil {
+				_, isFusedTranspose = p.fusedTransposeStep[step.Index]
+			}
+
+			allowed := isDETRDecoderOp(step)
+			if !allowed && step.Operator != "Cast" {
+				continue
+			}
+
+			visitedStep[stepPos] = true
+			if allowed && !isFusedTranspose {
+				markStepFloat32(step)
+			}
+
+			for _, outIdx := range step.Outputs {
+				if outIdx >= 0 && outIdx < numValues && !visitedVal[outIdx] {
+					visitedVal[outIdx] = true
+					queue = append(queue, outIdx)
+				}
+			}
+		}
+	}
+}
+
 func (p *metalPlan) isSmallLinearHeadStep(step operators.Step, constants []*graph.Constant) (ok bool) {
 	if (step.Operator != "MatMul" && step.Operator != "Gemm") || len(step.Inputs) < 2 {
 		return false
@@ -1752,9 +1836,9 @@ func (p *metalPlan) walkDETRChainFloat32(
 }
 
 // markDETRPrecisionBridges keeps fine-grained detection coordinate transforms,
-// GridSample grid chains, TopK score heads, inverse-sigmoid Log inputs, and
-// small terminal decode heads in FP32 while leaving the heavy backbone and
-// encoder/decoder trunk projections in fast FP16.
+// GridSample grid chains, TopK score heads, inverse-sigmoid Log inputs,
+// post-TopK query decoder subgraphs, and small terminal decode heads in FP32
+// while leaving the heavy backbone and encoder trunk projections in fast FP16.
 func (p *metalPlan) markDETRPrecisionBridges(
 	values []operators.Value,
 	steps []operators.Step,
@@ -1767,10 +1851,12 @@ func (p *metalPlan) markDETRPrecisionBridges(
 	}
 
 	var (
-		hasMarker bool
-		gridRoots []int
-		topKRoots []int
-		logRoots  []int
+		hasMarker     bool
+		hasGridSample bool
+		gridRoots     []int
+		topKRoots     []int
+		topKOutRoots  []int
+		logRoots      []int
 	)
 
 	for _, step := range steps {
@@ -1781,12 +1867,19 @@ func (p *metalPlan) markDETRPrecisionBridges(
 		hasMarker = true
 		switch step.Operator {
 		case "GridSample":
+			hasGridSample = true
 			if len(step.Inputs) >= 2 && step.Inputs[1] >= 0 {
 				gridRoots = append(gridRoots, step.Inputs[1])
 			}
 		case "TopK":
 			if len(step.Inputs) >= 1 && step.Inputs[0] >= 0 {
 				topKRoots = append(topKRoots, step.Inputs[0])
+			}
+
+			for _, outIdx := range step.Outputs {
+				if outIdx >= 0 && outIdx < len(values) {
+					topKOutRoots = append(topKOutRoots, outIdx)
+				}
 			}
 		case "Log":
 			if len(step.Inputs) >= 1 && step.Inputs[0] >= 0 {
@@ -1815,6 +1908,10 @@ func (p *metalPlan) markDETRPrecisionBridges(
 	p.walkDETRChainFloat32(producer, steps, constants, gridRoots, 20, isDETRCoordOp, true, markStepFloat32)
 	p.walkDETRChainFloat32(producer, steps, constants, topKRoots, 8, isDETRDecodeTailOp, true, markStepFloat32)
 	p.walkDETRChainFloat32(producer, steps, constants, logRoots, 8, isDETRCoordOp, false, markStepFloat32)
+
+	if hasGridSample && len(topKOutRoots) > 0 {
+		p.walkDETRForwardDecoderFloat32(len(values), steps, topKOutRoots, markStepFloat32)
+	}
 
 	if len(outputNames) == 0 {
 		return
