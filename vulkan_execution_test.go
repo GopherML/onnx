@@ -677,11 +677,13 @@ func TestVulkanDynamicQuantParity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Use an asymmetric range so neither zp nor src[idx]/scale lands on an
-	// exact .5 quantization tie (a symmetric range [-M, M] puts zp at 127.5).
+	// Use an asymmetric range whose integer span (11 - (-8) = 19) is odd and
+	// coprime to 255 = 3*5*17 so neither zp nor src[idx]/scale can land on an
+	// exact .5 quantization tie (a span of 18 shares factor 3 with 255 and puts
+	// multiples of 3 on exact .5 ties that flip across hardware FMA/rcp rounding).
 	xVals := make([]float32, batch*seq*kDim)
 	for i := range xVals {
-		xVals[i] = float32((i*7)%19-8) * 0.13
+		xVals[i] = float32((i*7)%20-8) * 0.13
 	}
 	x, err := NewFloat32([]int64{batch, seq, kDim}, xVals)
 	if err != nil {
