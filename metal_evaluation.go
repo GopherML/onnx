@@ -66,6 +66,8 @@ func (m *metalEvaluation) reset(ctx context.Context, plan *metalPlan, cache *met
 	clear(m.fusedSDPAHeld)
 	clear(m.fusedQDQActive)
 	clear(m.fusedGatherDQOut)
+	clear(m.fusedLinearOut)
+	clear(m.fusedAddLNOut)
 	clear(m.deferredTransposes)
 	m.shapeMemoCache = nil
 	m.shapeMemoKey = ""
@@ -113,6 +115,8 @@ type metalEvaluation struct {
 	fusedSDPAHeld      map[int]*fusedSDPAHeld
 	fusedQDQActive     map[int]bool
 	fusedGatherDQOut   map[int]fusedGatherDQResult
+	fusedLinearOut     map[int]fusedLNResult
+	fusedAddLNOut      map[int]fusedLNResult
 	deferredTransposes map[int]deferredTranspose
 	shapeMemoCache     *shapeMemoCache
 	shapeMemoKey       string
@@ -365,6 +369,44 @@ func (m *metalEvaluation) tryStep(e *evaluation, step operators.Step) (handled b
 	if _, ok := m.plan.fusedGatherDQFinal[step.Index]; ok {
 		if res, ran := m.fusedGatherDQOut[step.Index]; ran {
 			delete(m.fusedGatherDQOut, step.Index)
+			return true, m.publishGPUValue(e, step.Outputs[0], res.tensor, res.root, res.shape)
+		}
+	}
+
+	// Phase B fused Linear (MatMul/Gemm + 1D row bias + optional GELU/ReLU) dispatch.
+	if info, ok := m.plan.fusedLinear[step.Index]; ok {
+		if handled, err = m.tryFusedLinearStart(e, step, info); handled || err != nil {
+			return handled, err
+		}
+	}
+
+	if startIdx, ok := m.plan.fusedLinearSkip[step.Index]; ok {
+		if _, ran := m.fusedLinearOut[startIdx]; ran {
+			return true, nil
+		}
+	}
+
+	if startIdx, ok := m.plan.fusedLinearFinal[step.Index]; ok {
+		if res, ran := m.fusedLinearOut[startIdx]; ran {
+			delete(m.fusedLinearOut, startIdx)
+			return true, m.publishGPUValue(e, step.Outputs[0], res.tensor, res.root, res.shape)
+		}
+	}
+
+	// Phase B fused Residual Add + LayerNormalization dispatch.
+	if info, ok := m.plan.fusedAddLN[step.Index]; ok {
+		if handled, err = m.tryFusedAddLayerNormStart(e, step, info); handled || err != nil {
+			return handled, err
+		}
+	}
+
+	if addIdx, ok := m.plan.fusedAddLNFinal[step.Index]; ok {
+		if res, ran := m.fusedAddLNOut[addIdx]; ran {
+			delete(m.fusedAddLNOut, addIdx)
+			if m.plan.fusedAddLN[addIdx].needResOut {
+				return true, m.publishGPUValueRecord(e, step.Outputs[0], res.tensor, res.root, res.shape)
+			}
+
 			return true, m.publishGPUValue(e, step.Outputs[0], res.tensor, res.root, res.shape)
 		}
 	}
@@ -2004,6 +2046,35 @@ func (m *metalEvaluation) tryGemm(e *evaluation, step operators.Step) (handled b
 
 	if err = m.ensureScope(); err != nil {
 		return true, err
+	}
+
+	// Fast-path: fuse Gemm (Alpha=1, Beta=1, !TransposeA, 1D row bias) into one MatMulBiasAct dispatch.
+	if !step.Gemm.TransposeA && !needAlpha && inPlaceRowBias && step.Gemm.Beta == 1 {
+		var (
+			bias        *gpu.Tensor
+			biasTmpRoot *gpu.Tensor
+		)
+
+		if bias, err = m.ensureDeviceInput(e, biasIdx); err != nil {
+			return true, err
+		}
+
+		if bias, biasTmpRoot, err = m.ensureDType(bias, target); err != nil {
+			return true, err
+		}
+
+		defer m.releaseBuffer(biasTmpRoot)
+		if step.Gemm.TransposeB || preTransposed {
+			err = m.scope.MatMulRightTransposeBiasAct(left, right, bias, dst, gpu.MatMulActivationNone)
+		} else {
+			err = m.scope.MatMulBiasAct(left, right, bias, dst, gpu.MatMulActivationNone)
+		}
+
+		if err != nil {
+			return true, fmt.Errorf("encode Metal Gemm fused bias: %w", err)
+		}
+
+		return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
 	}
 
 	switch {
@@ -6198,6 +6269,22 @@ func (m *metalEvaluation) promoteScopeViews() (err error) {
 			}
 
 			cur.fusedGatherDQOut[idx] = res
+		}
+
+		for idx, res := range cur.fusedLinearOut {
+			if res.tensor, err = m.promoteScopeView(res.tensor); err != nil {
+				return err
+			}
+
+			cur.fusedLinearOut[idx] = res
+		}
+
+		for idx, res := range cur.fusedAddLNOut {
+			if res.tensor, err = m.promoteScopeView(res.tensor); err != nil {
+				return err
+			}
+
+			cur.fusedAddLNOut[idx] = res
 		}
 
 		for idx, dt := range cur.deferredTransposes {

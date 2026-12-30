@@ -103,6 +103,25 @@ type fusedGatherDQResult struct {
 	shape  []int64
 }
 
+type fusedLinearInfo struct {
+	startStepIndex int
+	addStepIndex   int
+	actStepIndex   int
+	finalStepIndex int
+	biasIndex      int
+	activation     gpu.MatMulActivation
+}
+
+type fusedAddLNInfo struct {
+	addStepIndex int
+	lnStepIndex  int
+	weightIndex  int
+	biasIndex    int
+	lnAxis       int64
+	epsilon      float32
+	needResOut   bool
+}
+
 func (p *metalPlan) detectFusedQDQ(
 	ctx context.Context,
 	values []operators.Value,
@@ -378,7 +397,349 @@ func (p *metalPlan) detectPhaseBFusions(
 	}
 
 	p.detectFusedSDPA(values, steps, lifetimes, outputNames)
+	p.detectFusedLinear(values, steps, constants, lifetimes, outputNames)
+	p.detectFusedAddLayerNorm(values, steps, constants, lifetimes, outputNames)
 	return nil
+}
+
+func matchMatMulActivation(step operators.Step) (act gpu.MatMulActivation, ok bool) {
+	switch step.Operator {
+	case "Relu":
+		return gpu.MatMulActivationReLU, true
+	case "Gelu":
+		if step.Approximate == "tanh" {
+			return gpu.MatMulActivationGELUTanh, true
+		}
+
+		return gpu.MatMulActivationGELU, true
+	default:
+		return gpu.MatMulActivationNone, false
+	}
+}
+
+func (p *metalPlan) stepAlreadyClaimedByPhaseB(stepIdx int) bool {
+	if _, ok := p.fusedSDPA[stepIdx]; ok {
+		return true
+	}
+
+	if _, ok := p.fusedSDPASkip[stepIdx]; ok {
+		return true
+	}
+
+	if _, ok := p.fusedSDPAFinal[stepIdx]; ok {
+		return true
+	}
+
+	if _, ok := p.fusedLNChFirst[stepIdx]; ok {
+		return true
+	}
+
+	if _, ok := p.fusedLNChFirstSkip[stepIdx]; ok {
+		return true
+	}
+
+	if _, ok := p.fusedLNChFirstFinal[stepIdx]; ok {
+		return true
+	}
+
+	if _, ok := p.fusedQDQSkip[stepIdx]; ok {
+		return true
+	}
+
+	if _, ok := p.fusedQDQFinal[stepIdx]; ok {
+		return true
+	}
+
+	if _, ok := p.fusedGatherDQSkip[stepIdx]; ok {
+		return true
+	}
+
+	if _, ok := p.fusedGatherDQFinal[stepIdx]; ok {
+		return true
+	}
+
+	return p.dynQuantSteps[stepIdx]
+}
+
+type phaseBGraphIndex struct {
+	values         []operators.Value
+	constants      []*graph.Constant
+	lifetimes      *valueLifetimes
+	outputNames    map[string]int
+	stepPos        map[int]int
+	consumersByVal [][]operators.Step
+}
+
+func newPhaseBGraphIndex(
+	values []operators.Value,
+	steps []operators.Step,
+	constants []*graph.Constant,
+	lifetimes *valueLifetimes,
+	outputNames map[string]int,
+) phaseBGraphIndex {
+	stepPos := make(map[int]int, len(steps))
+	consumersByVal := make([][]operators.Step, len(values))
+	for pos, step := range steps {
+		stepPos[step.Index] = pos
+		seen := make(map[int]struct{}, len(step.Inputs))
+		for _, inIdx := range step.Inputs {
+			if inIdx >= 0 && inIdx < len(values) {
+				if _, dup := seen[inIdx]; !dup {
+					seen[inIdx] = struct{}{}
+					consumersByVal[inIdx] = append(consumersByVal[inIdx], step)
+				}
+			}
+		}
+	}
+	return phaseBGraphIndex{
+		values:         values,
+		constants:      constants,
+		lifetimes:      lifetimes,
+		outputNames:    outputNames,
+		stepPos:        stepPos,
+		consumersByVal: consumersByVal,
+	}
+}
+
+func (g phaseBGraphIndex) isInternal1(valIdx int) bool {
+	if valIdx < 0 || valIdx >= len(g.values) || valIdx >= len(g.lifetimes.consumers) {
+		return false
+	}
+	if _, isOut := g.outputNames[g.values[valIdx].Name]; isOut {
+		return false
+	}
+	return g.lifetimes.consumers[valIdx] == 1 && len(g.consumersByVal[valIdx]) == 1 &&
+		g.lifetimes.owners[valIdx] == valIdx && !g.lifetimes.pinned[valIdx]
+}
+
+func (g phaseBGraphIndex) isAvailableBefore(valIdx, targetStepIdx int) bool {
+	if valIdx < 0 || valIdx >= len(g.values) {
+		return false
+	}
+	if g.constants[valIdx] != nil || g.values[valIdx].Input || g.values[valIdx].Producer < 0 {
+		return true
+	}
+	prodPos, okProd := g.stepPos[g.values[valIdx].Producer]
+	tgtPos, okTgt := g.stepPos[targetStepIdx]
+	return okProd && okTgt && prodPos < tgtPos
+}
+
+func (p *metalPlan) detectFusedLinear(
+	values []operators.Value,
+	steps []operators.Step,
+	constants []*graph.Constant,
+	lifetimes *valueLifetimes,
+	outputNames map[string]int,
+) {
+	if lifetimes == nil {
+		return
+	}
+
+	g := newPhaseBGraphIndex(values, steps, constants, lifetimes, outputNames)
+	samePrecision := func(a, b int) bool {
+		return p.stepNeedsFloat32[a] == p.stepNeedsFloat32[b]
+	}
+
+	for _, startStep := range steps {
+		if p.stepAlreadyClaimedByPhaseB(startStep.Index) {
+			continue
+		}
+
+		switch startStep.Operator {
+		case "MatMul":
+			if len(startStep.Inputs) != 2 || startStep.Inputs[0] < 0 || startStep.Inputs[1] < 0 ||
+				len(startStep.Outputs) != 1 || startStep.Outputs[0] < 0 {
+				continue
+			}
+
+			// Skip statically batched MatMul (right rank > 2).
+			rightIdx := startStep.Inputs[1]
+			if c := constants[rightIdx]; c != nil && c.Rank() != 2 {
+				continue
+			}
+			if values[rightIdx].Info.ShapeKnown && len(values[rightIdx].Info.Dimensions) != 2 {
+				continue
+			}
+
+			mmOut := startStep.Outputs[0]
+			if !g.isInternal1(mmOut) {
+				continue
+			}
+
+			c1 := g.consumersByVal[mmOut][0]
+			if p.stepAlreadyClaimedByPhaseB(c1.Index) || !samePrecision(startStep.Index, c1.Index) {
+				continue
+			}
+
+			if c1.Operator == "Add" && len(c1.Inputs) == 2 && len(c1.Outputs) == 1 && c1.Outputs[0] >= 0 {
+				biasIdx := c1.Inputs[0]
+				if biasIdx == mmOut {
+					biasIdx = c1.Inputs[1]
+				}
+				if biasIdx < 0 || biasIdx == mmOut || !g.isAvailableBefore(biasIdx, startStep.Index) {
+					continue
+				}
+
+				is1D := (constants[biasIdx] != nil && constants[biasIdx].Rank() == 1) ||
+					(values[biasIdx].Info.ShapeKnown && len(values[biasIdx].Info.Dimensions) == 1)
+				if !is1D {
+					continue
+				}
+
+				addOut := c1.Outputs[0]
+				if g.isInternal1(addOut) {
+					c2 := g.consumersByVal[addOut][0]
+					if act, ok := matchMatMulActivation(c2); ok &&
+						len(c2.Inputs) == 1 && c2.Inputs[0] == addOut &&
+						len(c2.Outputs) == 1 && c2.Outputs[0] >= 0 &&
+						!p.stepAlreadyClaimedByPhaseB(c2.Index) &&
+						samePrecision(startStep.Index, c2.Index) {
+						p.fusedLinear[startStep.Index] = fusedLinearInfo{
+							startStepIndex: startStep.Index,
+							addStepIndex:   c1.Index,
+							actStepIndex:   c2.Index,
+							finalStepIndex: c2.Index,
+							biasIndex:      biasIdx,
+							activation:     act,
+						}
+						p.fusedLinearSkip[c1.Index] = startStep.Index
+						p.fusedLinearFinal[c2.Index] = startStep.Index
+						continue
+					}
+				}
+
+				p.fusedLinear[startStep.Index] = fusedLinearInfo{
+					startStepIndex: startStep.Index,
+					addStepIndex:   c1.Index,
+					actStepIndex:   -1,
+					finalStepIndex: c1.Index,
+					biasIndex:      biasIdx,
+					activation:     gpu.MatMulActivationNone,
+				}
+				p.fusedLinearFinal[c1.Index] = startStep.Index
+			} else if act, ok := matchMatMulActivation(c1); ok &&
+				len(c1.Inputs) == 1 && c1.Inputs[0] == mmOut &&
+				len(c1.Outputs) == 1 && c1.Outputs[0] >= 0 {
+				p.fusedLinear[startStep.Index] = fusedLinearInfo{
+					startStepIndex: startStep.Index,
+					addStepIndex:   -1,
+					actStepIndex:   c1.Index,
+					finalStepIndex: c1.Index,
+					biasIndex:      -1,
+					activation:     act,
+				}
+				p.fusedLinearFinal[c1.Index] = startStep.Index
+			}
+
+		case "Gemm":
+			if len(startStep.Inputs) < 2 || startStep.Inputs[0] < 0 || startStep.Inputs[1] < 0 ||
+				len(startStep.Outputs) != 1 || startStep.Outputs[0] < 0 ||
+				startStep.Gemm.TransposeA || startStep.Gemm.Alpha != 1 {
+				continue
+			}
+
+			hasBias := len(startStep.Inputs) > 2 && startStep.Inputs[2] >= 0
+			if hasBias && startStep.Gemm.Beta != 1 && startStep.Gemm.Beta != 0 {
+				continue
+			}
+
+			gemmOut := startStep.Outputs[0]
+			if !g.isInternal1(gemmOut) {
+				continue
+			}
+
+			c1 := g.consumersByVal[gemmOut][0]
+			if act, ok := matchMatMulActivation(c1); ok &&
+				len(c1.Inputs) == 1 && c1.Inputs[0] == gemmOut &&
+				len(c1.Outputs) == 1 && c1.Outputs[0] >= 0 &&
+				!p.stepAlreadyClaimedByPhaseB(c1.Index) &&
+				samePrecision(startStep.Index, c1.Index) {
+				biasIdx := -1
+				if hasBias && startStep.Gemm.Beta == 1 {
+					biasIdx = startStep.Inputs[2]
+				}
+				p.fusedLinear[startStep.Index] = fusedLinearInfo{
+					startStepIndex: startStep.Index,
+					addStepIndex:   -1,
+					actStepIndex:   c1.Index,
+					finalStepIndex: c1.Index,
+					biasIndex:      biasIdx,
+					activation:     act,
+				}
+				p.fusedLinearFinal[c1.Index] = startStep.Index
+			}
+		}
+	}
+}
+
+func (p *metalPlan) detectFusedAddLayerNorm(
+	values []operators.Value,
+	steps []operators.Step,
+	constants []*graph.Constant,
+	lifetimes *valueLifetimes,
+	outputNames map[string]int,
+) {
+	if lifetimes == nil {
+		return
+	}
+
+	g := newPhaseBGraphIndex(values, steps, constants, lifetimes, outputNames)
+
+	for _, addStep := range steps {
+		if addStep.Operator != "Add" || len(addStep.Inputs) != 2 || len(addStep.Outputs) != 1 ||
+			addStep.Inputs[0] < 0 || addStep.Inputs[1] < 0 || addStep.Outputs[0] < 0 ||
+			p.stepAlreadyClaimedByPhaseB(addStep.Index) {
+			continue
+		}
+		if _, ok := p.fusedLinearSkip[addStep.Index]; ok {
+			continue
+		}
+		if _, ok := p.fusedLinearFinal[addStep.Index]; ok {
+			continue
+		}
+
+		// Skip 1D bias adds; residual adds have matching tensor inputs.
+		if (constants[addStep.Inputs[0]] != nil && constants[addStep.Inputs[0]].Rank() <= 1) ||
+			(constants[addStep.Inputs[1]] != nil && constants[addStep.Inputs[1]].Rank() <= 1) {
+			continue
+		}
+
+		sumIdx := addStep.Outputs[0]
+		for _, cand := range g.consumersByVal[sumIdx] {
+			if cand.Operator != "LayerNormalization" || len(cand.Inputs) < 2 || len(cand.Outputs) < 1 ||
+				cand.Inputs[0] != sumIdx || cand.Inputs[1] < 0 || cand.Outputs[0] < 0 ||
+				(len(cand.Outputs) > 1 && cand.Outputs[1] >= 0) || (len(cand.Outputs) > 2 && cand.Outputs[2] >= 0) ||
+				!(cand.Epsilon > 0) || math.IsNaN(float64(cand.Epsilon)) || math.IsInf(float64(cand.Epsilon), 0) ||
+				p.stepAlreadyClaimedByPhaseB(cand.Index) ||
+				p.stepNeedsFloat32[addStep.Index] != p.stepNeedsFloat32[cand.Index] {
+				continue
+			}
+			if _, ok := p.fusedAddLNFinal[cand.Index]; ok {
+				continue
+			}
+
+			wIdx := cand.Inputs[1]
+			bIdx := -1
+			if len(cand.Inputs) > 2 && cand.Inputs[2] >= 0 {
+				bIdx = cand.Inputs[2]
+			}
+			if !g.isAvailableBefore(wIdx, addStep.Index) || (bIdx >= 0 && !g.isAvailableBefore(bIdx, addStep.Index)) {
+				continue
+			}
+
+			p.fusedAddLN[addStep.Index] = fusedAddLNInfo{
+				addStepIndex: addStep.Index,
+				lnStepIndex:  cand.Index,
+				weightIndex:  wIdx,
+				biasIndex:    bIdx,
+				lnAxis:       cand.Axis,
+				epsilon:      cand.Epsilon,
+				needResOut:   !g.isInternal1(sumIdx),
+			}
+			p.fusedAddLNFinal[cand.Index] = addStep.Index
+			break
+		}
+	}
 }
 
 func (p *metalPlan) detectFusedConvActivation(
@@ -2151,4 +2512,309 @@ func (p *metalPlan) detectFusedGatherDQ(
 	}
 
 	return nil
+}
+
+func (m *metalEvaluation) tryFusedLinearStart(
+	e *evaluation,
+	step operators.Step,
+	info fusedLinearInfo,
+) (handled bool, err error) {
+	var (
+		leftIdx       = step.Inputs[0]
+		rightIdx      = step.Inputs[1]
+		leftType      DataType
+		rightType     DataType
+		leftShape     []int64
+		rightShape    []int64
+		outShape      []int64
+		deferred      deferredTranspose
+		isDeferred    bool
+		preTransposed bool
+		rightTransp   bool
+	)
+
+	leftType, leftShape = m.valueMeta(e, leftIdx)
+	if step.Operator == "MatMul" && m.deferredTransposes != nil {
+		deferred, isDeferred = m.deferredTransposes[rightIdx]
+	}
+
+	if isDeferred {
+		rightType = Float32
+		rightShape = m.shapes[rightIdx]
+		if len(deferred.srcShape) != 2 {
+			return false, nil
+		}
+	} else {
+		rightType, rightShape = m.valueMeta(e, rightIdx)
+	}
+
+	if leftType != Float32 || rightType != Float32 || !validGPUShape(leftShape) || !validGPUShape(rightShape) {
+		return false, nil
+	}
+
+	if step.Operator == "MatMul" {
+		if len(leftShape) < 2 || len(leftShape) > 6 || len(rightShape) != 2 {
+			return false, nil
+		}
+
+		if outShape, err = tensor.MatMulShape(leftShape, rightShape); err != nil || len(outShape) > 6 || !validGPUShape(outShape) {
+			return false, nil
+		}
+	} else {
+		// Gemm
+		if len(leftShape) != 2 || len(rightShape) != 2 || step.Gemm.TransposeA || step.Gemm.Alpha != 1 {
+			return false, nil
+		}
+
+		rows := leftShape[0]
+		kDim := leftShape[1]
+		var cols int64
+		if step.Gemm.TransposeB {
+			if rightShape[1] != kDim {
+				return false, nil
+			}
+			cols = rightShape[0]
+			rightTransp = true
+		} else {
+			if rightShape[0] != kDim {
+				return false, nil
+			}
+			cols = rightShape[1]
+		}
+
+		outShape = []int64{rows, cols}
+		if !validGPUShape(outShape) {
+			return false, nil
+		}
+	}
+
+	nDim := outShape[len(outShape)-1]
+	if info.biasIndex >= 0 {
+		biasType, biasShape := m.valueMeta(e, info.biasIndex)
+		if biasType != Float32 || len(biasShape) != 1 || biasShape[0] != nDim {
+			return false, nil
+		}
+	}
+
+	if err = m.validateAndReserve(e, outShape); err != nil {
+		return true, err
+	}
+
+	var (
+		left         *gpu.Tensor
+		leftTmpRoot  *gpu.Tensor
+		right        *gpu.Tensor
+		rightTmpRoot *gpu.Tensor
+		bias         *gpu.Tensor
+		biasTmpRoot  *gpu.Tensor
+		dst          *gpu.Tensor
+		dstRoot      *gpu.Tensor
+	)
+
+	target := m.stepActivationDType(step.Index)
+	if isDeferred {
+		right = deferred.srcTensor
+		rightTransp = true
+	} else if !rightTransp {
+		if weightT, ok := m.plan.transposedWeights[rightIdx]; ok {
+			right = weightT
+			preTransposed = true
+			rightTransp = true
+		} else if right, err = m.ensureDeviceInput(e, rightIdx); err != nil {
+			return true, err
+		}
+	} else {
+		if right, err = m.ensureDeviceInput(e, rightIdx); err != nil {
+			return true, err
+		}
+	}
+
+	_, rightIsWeight := m.plan.weights[rightIdx]
+	if target == gpu.Float16 && (preTransposed || rightIsWeight) && right.DType() != gpu.Float16 {
+		target = gpu.Float32
+	}
+
+	if left, err = m.ensureDeviceInput(e, leftIdx); err != nil {
+		return true, err
+	}
+
+	if left, leftTmpRoot, err = m.ensureDType(left, target); err != nil {
+		return true, err
+	}
+
+	defer m.releaseBuffer(leftTmpRoot)
+	if isDeferred || (!preTransposed && !rightIsWeight) {
+		if right, rightTmpRoot, err = m.ensureDType(right, target); err != nil {
+			return true, err
+		}
+
+		defer m.releaseBuffer(rightTmpRoot)
+	}
+
+	if info.biasIndex >= 0 {
+		if bias, err = m.ensureDeviceInput(e, info.biasIndex); err != nil {
+			return true, err
+		}
+
+		if bias, biasTmpRoot, err = m.ensureDType(bias, target); err != nil {
+			return true, err
+		}
+
+		defer m.releaseBuffer(biasTmpRoot)
+	}
+
+	if dst, dstRoot, err = m.acquireBufferForDType(target, outShape); err != nil {
+		return true, fmt.Errorf("allocate Metal fused linear destination: %w", err)
+	}
+
+	if err = m.ensureScope(); err != nil {
+		return true, err
+	}
+
+	leftOp := left
+	dstOp := dst
+	if len(leftShape) > 2 {
+		outerRows := int64(1)
+		for _, dim := range leftShape[:len(leftShape)-1] {
+			outerRows *= dim
+		}
+		kDim := leftShape[len(leftShape)-1]
+		left2DShape := [2]int64{outerRows, kDim}
+		dst2DShape := [2]int64{outerRows, nDim}
+		if leftOp, err = m.scopeView(left, left2DShape[:]); err != nil {
+			return true, fmt.Errorf("view Metal fused linear left: %w", err)
+		}
+		if dstOp, err = m.scopeView(dst, dst2DShape[:]); err != nil {
+			return true, fmt.Errorf("view Metal fused linear dst: %w", err)
+		}
+	}
+
+	if rightTransp {
+		err = m.scope.MatMulRightTransposeBiasAct(leftOp, right, bias, dstOp, info.activation)
+	} else {
+		err = m.scope.MatMulBiasAct(leftOp, right, bias, dstOp, info.activation)
+	}
+	if err != nil {
+		return true, fmt.Errorf("encode Metal fused linear: %w", err)
+	}
+
+	if m.fusedLinearOut == nil {
+		m.fusedLinearOut = make(map[int]fusedLNResult)
+	}
+	m.fusedLinearOut[step.Index] = fusedLNResult{
+		tensor: dst,
+		root:   dstRoot,
+		shape:  outShape,
+	}
+	return true, nil
+}
+
+func (m *metalEvaluation) tryFusedAddLayerNormStart(
+	e *evaluation,
+	step operators.Step,
+	info fusedAddLNInfo,
+) (handled bool, err error) {
+	aIdx := step.Inputs[0]
+	bIdx := step.Inputs[1]
+	aType, aShape := m.valueMeta(e, aIdx)
+	bType, bShape := m.valueMeta(e, bIdx)
+	if aType != Float32 || bType != Float32 || !validGPUShape(aShape) || !slices.Equal(aShape, bShape) {
+		return false, nil
+	}
+
+	axis, axisErr := tensor.NormalizeAxis(info.lnAxis, len(aShape))
+	if axisErr != nil || axis != len(aShape)-1 {
+		return false, nil
+	}
+
+	width := aShape[len(aShape)-1]
+	wType, wShape := m.valueMeta(e, info.weightIndex)
+	if wType != Float32 || len(wShape) != 1 || wShape[0] != width {
+		return false, nil
+	}
+
+	if info.biasIndex >= 0 {
+		biasType, biasShape := m.valueMeta(e, info.biasIndex)
+		if biasType != Float32 || len(biasShape) != 1 || biasShape[0] != width {
+			return false, nil
+		}
+	}
+
+	if err = m.validateAndReserve(e, aShape); err != nil {
+		return true, err
+	}
+
+	var (
+		res         *gpu.Tensor
+		resTmpRoot  *gpu.Tensor
+		x           *gpu.Tensor
+		xTmpRoot    *gpu.Tensor
+		weight      *gpu.Tensor
+		bias        *gpu.Tensor
+		resOut      *gpu.Tensor
+		resOutRoot  *gpu.Tensor
+		normOut     *gpu.Tensor
+		normOutRoot *gpu.Tensor
+	)
+
+	target := m.stepActivationDType(step.Index)
+	if res, err = m.ensureDeviceInput(e, aIdx); err != nil {
+		return true, err
+	}
+	if res, resTmpRoot, err = m.ensureDType(res, target); err != nil {
+		return true, err
+	}
+	defer m.releaseBuffer(resTmpRoot)
+
+	if x, err = m.ensureDeviceInput(e, bIdx); err != nil {
+		return true, err
+	}
+	if x, xTmpRoot, err = m.ensureDType(x, target); err != nil {
+		return true, err
+	}
+	defer m.releaseBuffer(xTmpRoot)
+
+	if weight, err = m.ensureDeviceInput(e, info.weightIndex); err != nil {
+		return true, err
+	}
+	if info.biasIndex >= 0 {
+		if bias, err = m.ensureDeviceInput(e, info.biasIndex); err != nil {
+			return true, err
+		}
+	}
+
+	if info.needResOut {
+		if resOut, resOutRoot, err = m.acquireBufferForDType(target, aShape); err != nil {
+			return true, fmt.Errorf("allocate Metal AddLayerNorm residualOut: %w", err)
+		}
+	}
+	if normOut, normOutRoot, err = m.acquireBufferForDType(target, aShape); err != nil {
+		m.releaseBuffer(resOutRoot)
+		return true, fmt.Errorf("allocate Metal AddLayerNorm normOut: %w", err)
+	}
+
+	if err = m.ensureScope(); err != nil {
+		return true, err
+	}
+
+	if err = m.scope.AddLayerNorm(resOut, normOut, res, x, weight, bias, info.epsilon); err != nil {
+		return true, fmt.Errorf("encode Metal AddLayerNorm: %w", err)
+	}
+
+	outShape := slices.Clone(aShape)
+	if info.needResOut {
+		if err = m.publishGPUValue(e, step.Outputs[0], resOut, resOutRoot, outShape); err != nil {
+			return true, err
+		}
+	}
+
+	if m.fusedAddLNOut == nil {
+		m.fusedAddLNOut = make(map[int]fusedLNResult)
+	}
+	m.fusedAddLNOut[step.Index] = fusedLNResult{
+		tensor: normOut,
+		root:   normOutRoot,
+		shape:  slices.Clone(aShape),
+	}
+	return true, nil
 }
