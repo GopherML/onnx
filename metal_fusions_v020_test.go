@@ -495,6 +495,19 @@ func TestMetalFusedLinearAndAddLayerNormEdgeCases(t *testing.T) {
 								},
 							},
 						},
+						{
+							Name: proto.String("shp2"),
+							Type: &onnxpb.TypeProto{
+								Value: &onnxpb.TypeProto_TensorType{
+									TensorType: &onnxpb.TypeProto_Tensor{
+										ElemType: proto.Int32(int32(onnxpb.TensorProto_INT64)),
+										Shape: &onnxpb.TensorShapeProto{
+											Dim: []*onnxpb.TensorShapeProto_Dimension{{Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: 2}}},
+										},
+									},
+								},
+							},
+						},
 					},
 					Initializer: []*onnxpb.TensorProto{
 						makeFloatTensorProto("w_nt", []int64{N, K}, makeVals(N*K, 0.05, 1)),
@@ -532,8 +545,9 @@ func TestMetalFusedLinearAndAddLayerNormEdgeCases(t *testing.T) {
 						{OpType: proto.String("MatMul"), Input: []string{"g2", "w_dyn_t"}, Output: []string{"mm_dyn"}},
 						{OpType: proto.String("Add"), Input: []string{"mm_dyn", "b_dyn"}, Output: []string{"add_dyn"}},
 						{OpType: proto.String("Gelu"), Input: []string{"add_dyn"}, Output: []string{"gelu_dyn"}},
-						// 4. AddLayerNorm without bias (single consumer)
+						// 4. AddLayerNorm without bias (single consumer) with intervening host Shape op to exercise promoteScopeViews on fusedAddLNOut!
 						{OpType: proto.String("Add"), Input: []string{"g2", "gelu_dyn"}, Output: []string{"res_nb"}},
+						{OpType: proto.String("Shape"), Input: []string{"g2"}, Output: []string{"shp2"}},
 						{
 							OpType: proto.String("LayerNormalization"),
 							Input:  []string{"res_nb", "ln_w"},
@@ -643,6 +657,65 @@ func TestMetalFusedLinearAndAddLayerNormEdgeCases(t *testing.T) {
 				t.Fatal(err)
 			}
 			compareOutputsAgainstCPU(t, cpuNN, gpuNN, 1e-4, 1e-4)
+
+			// Exercise FP16 activations with FP32 weights (triggers target=Float32 fallback in tryFusedLinearStart)
+			// and Add -> LayerNormalization(axis=0) on 2D input (triggers axis != last-axis fallback in tryFusedAddLayerNormStart).
+			wireFB := &onnxpb.ModelProto{
+				IrVersion:   proto.Int64(8),
+				OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(20)}},
+				Graph: &onnxpb.GraphProto{
+					Name: proto.String("fused_runtime_fallbacks"),
+					Input: []*onnxpb.ValueInfoProto{
+						makeFixedFloatValueInfo("x", []int64{M, K}),
+						makeFixedFloatValueInfo("y", []int64{M, K}),
+					},
+					Output: []*onnxpb.ValueInfoProto{
+						makeFixedFloatValueInfo("out", []int64{M, N}),
+					},
+					Initializer: []*onnxpb.TensorProto{
+						makeFloatTensorProto("w", []int64{K, N}, makeVals(K*N, 0.05, 1)),
+						makeFloatTensorProto("b", []int64{N}, makeVals(N, 0.02, 2)),
+						makeFloatTensorProto("ln_w0", []int64{M, N}, makeVals(M*N, 0.05, 3)),
+						makeFloatTensorProto("ln_b0", []int64{M, N}, makeVals(M*N, 0.02, 4)),
+					},
+					Node: []*onnxpb.NodeProto{
+						{OpType: proto.String("MatMul"), Input: []string{"x", "w"}, Output: []string{"mm"}},
+						{OpType: proto.String("Add"), Input: []string{"mm", "b"}, Output: []string{"mmb"}},
+						{OpType: proto.String("Gelu"), Input: []string{"mmb"}, Output: []string{"act"}},
+						{OpType: proto.String("Add"), Input: []string{"act", "y"}, Output: []string{"sum"}},
+						{
+							OpType: proto.String("LayerNormalization"),
+							Input:  []string{"sum", "ln_w0", "ln_b0"},
+							Output: []string{"out"},
+							Attribute: []*onnxpb.AttributeProto{
+								{Name: proto.String("axis"), Type: onnxpb.AttributeProto_INT.Enum(), I: proto.Int64(0)},
+								{Name: proto.String("epsilon"), Type: onnxpb.AttributeProto_FLOAT.Enum(), F: proto.Float32(1e-5)},
+							},
+						},
+					},
+				},
+			}
+			dataFB, err := proto.Marshal(wireFB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			inFB := map[string]*Tensor{"x": xT, "y": xT}
+			cpuFB, err := modelSession(t, loadedModel(t, dataFB, Options{})).Run(context.Background(), inFB, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			gpuFBModel, err := LoadBytes(context.Background(), dataFB, Options{
+				Execution: ExecutionOptions{Device: dev, WeightPrecision: WeightFloat16, ActivationPrecision: ActivationFloat16},
+			})
+			if err != nil {
+				t.Fatalf("load FB %s: %v", dev, err)
+			}
+			defer func() { _ = gpuFBModel.Close() }()
+			gpuFB, err := modelSession(t, gpuFBModel).Run(context.Background(), inFB, RunOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			compareOutputsAgainstCPU(t, cpuFB, gpuFB, 2e-2, 2e-2)
 		})
 	}
 }
