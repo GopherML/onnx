@@ -710,3 +710,8 @@ func TestVulkanDETRProposalValidityMaskSingleScope(t *testing.T) {
 	requireVulkan(t)
 	verifyDETRProposalValidityMaskSingleScope(t, DeviceVulkan)
 }
+
+func TestVulkanDETRZeroElemAndMultiAxisSliceSingleScope(t *testing.T) {
+	requireVulkan(t)
+	verifyDETRZeroElemAndMultiAxisSliceSingleScope(t, DeviceVulkan)
+}

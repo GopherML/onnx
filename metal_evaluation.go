@@ -1414,6 +1414,12 @@ func (m *metalEvaluation) tryCast(e *evaluation, step operators.Step) (handled b
 		return false, nil
 	}
 
+	if len(step.Inputs) > 0 && step.Inputs[0] >= 0 && len(step.Outputs) > 0 && step.Outputs[0] >= 0 {
+		if _, inShape := m.valueMeta(e, step.Inputs[0]); isZeroElementShape(inShape) && isSupportedEmptyHostDType(step.CastTo) {
+			return true, m.publishEmptyHostValue(e, step.Outputs[0], step.CastTo, inShape)
+		}
+	}
+
 	if step.CastTo == Bool {
 		return m.tryCastToBool(e, step)
 	}
@@ -2474,7 +2480,12 @@ func (m *metalEvaluation) tryTranspose(e *evaluation, step operators.Step) (hand
 
 	inType, inShape = m.valueMeta(e, inIdx)
 	isInt64AsInt32 := inType == Int64 && m.values[inIdx] != nil && m.int64AsInt32[inIdx]
-	if (inType != Float32 && !isInt64AsInt32) || len(inShape) == 0 || len(inShape) > 6 || !validGPUShape(inShape) {
+	isZeroIn := isZeroElementShape(inShape)
+	if isZeroIn {
+		if !isSupportedEmptyHostDType(inType) || len(inShape) == 0 {
+			return false, nil
+		}
+	} else if (inType != Float32 && !isInt64AsInt32) || len(inShape) == 0 || len(inShape) > 6 || !validGPUShape(inShape) {
 		return false, nil
 	}
 
@@ -2491,7 +2502,15 @@ func (m *metalEvaluation) tryTranspose(e *evaluation, step operators.Step) (hand
 		return false, nil
 	}
 
-	if outShape, err = tensor.TransposeShape(inShape, rawPerm); err != nil || !validGPUShape(outShape) {
+	if outShape, err = tensor.TransposeShape(inShape, rawPerm); err != nil {
+		return false, nil
+	}
+
+	if isZeroElementShape(outShape) {
+		return true, m.publishEmptyHostValue(e, step.Outputs[0], inType, outShape)
+	}
+
+	if !validGPUShape(outShape) {
 		return false, nil
 	}
 
@@ -2671,11 +2690,16 @@ func (m *metalEvaluation) tryShapeView(e *evaluation, step operators.Step) (hand
 	inType, inShape = m.valueMeta(e, inIdx)
 	isInt64 := inType == Int64
 	isBool := inType == Bool
-	if inType != Float32 && !isInt64 && !isBool {
+	isZeroIn := isZeroElementShape(inShape)
+	if !isSupportedEmptyHostDType(inType) {
 		return false, nil
 	}
 
-	if (isInt64 || isBool) && m.values[inIdx] == nil && m.plan.allConsumersCPUOnly != nil && m.plan.allConsumersCPUOnly[step.Outputs[0]] {
+	if !isZeroIn && inType == Int32 {
+		return false, nil
+	}
+
+	if (isInt64 || isBool) && !isZeroIn && m.values[inIdx] == nil && m.plan.allConsumersCPUOnly != nil && m.plan.allConsumersCPUOnly[step.Outputs[0]] {
 		return false, nil
 	}
 
@@ -2683,7 +2707,7 @@ func (m *metalEvaluation) tryShapeView(e *evaluation, step operators.Step) (hand
 		return false, nil
 	}
 
-	if isBool && m.values[inIdx] == nil {
+	if isBool && !isZeroIn && m.values[inIdx] == nil {
 		return false, nil
 	}
 
@@ -2691,7 +2715,7 @@ func (m *metalEvaluation) tryShapeView(e *evaluation, step operators.Step) (hand
 		if step.Operator != "Reshape" && step.Operator != "Unsqueeze" {
 			return false, nil
 		}
-	} else if !validGPUShape(inShape) {
+	} else if !isZeroIn && !validGPUShape(inShape) {
 		return false, nil
 	}
 
@@ -2743,7 +2767,15 @@ func (m *metalEvaluation) tryShapeView(e *evaluation, step operators.Step) (hand
 		outShape, err = tensor.UnsqueezeShape(inShape, axes)
 	}
 
-	if err != nil || !validGPUShape(outShape) {
+	if err != nil {
+		return false, nil
+	}
+
+	if isZeroElementShape(outShape) {
+		return true, m.publishEmptyHostValue(e, step.Outputs[0], inType, outShape)
+	}
+
+	if !validGPUShape(outShape) {
 		return false, nil
 	}
 
@@ -4085,6 +4117,7 @@ func (m *metalEvaluation) tryConcat(e *evaluation, step operators.Step) (handled
 		axis           int
 		outShape       []int64
 		nonEmptyIdxs   []int
+		concatType     DataType
 		isInt64AsInt32 bool
 	)
 
@@ -4100,14 +4133,11 @@ func (m *metalEvaluation) tryConcat(e *evaluation, step operators.Step) (handled
 
 		inType, inShape = m.valueMeta(e, idx)
 		if slot == 0 {
+			concatType = inType
 			isInt64AsInt32 = inType == Int64
 		}
 
-		if isInt64AsInt32 {
-			if inType != Int64 || len(inShape) == 0 || len(inShape) > 6 {
-				return false, nil
-			}
-		} else if inType != Float32 || len(inShape) == 0 || len(inShape) > 6 {
+		if inType != concatType || !isSupportedEmptyHostDType(inType) || len(inShape) == 0 || len(inShape) > 6 {
 			return false, nil
 		}
 
@@ -4136,8 +4166,12 @@ func (m *metalEvaluation) tryConcat(e *evaluation, step operators.Step) (handled
 			outShape[axis] += inShape[axis]
 		}
 
-		if inShape[axis] > 0 {
+		if !isZeroElementShape(inShape) {
 			if !validGPUShape(inShape) {
+				return false, nil
+			}
+
+			if concatType != Float32 && !isInt64AsInt32 {
 				return false, nil
 			}
 
@@ -4147,6 +4181,10 @@ func (m *metalEvaluation) tryConcat(e *evaluation, step operators.Step) (handled
 
 			nonEmptyIdxs = append(nonEmptyIdxs, idx)
 		}
+	}
+
+	if isZeroElementShape(outShape) {
+		return true, m.publishEmptyHostValue(e, step.Outputs[0], concatType, outShape)
 	}
 
 	if !validGPUShape(outShape) || len(nonEmptyIdxs) == 0 {
@@ -4239,11 +4277,12 @@ func (m *metalEvaluation) tryExpand(e *evaluation, step operators.Step) (handled
 
 	dataType, dataShape = m.valueMeta(e, dataIdx)
 	isInt64 := dataType == Int64
-	if (dataType != Float32 && !isInt64) || len(dataShape) == 0 || len(dataShape) > 6 || !validGPUShape(dataShape) {
+	isZeroIn := isZeroElementShape(dataShape)
+	if !isSupportedEmptyHostDType(dataType) || len(dataShape) == 0 || len(dataShape) > 6 || (!isZeroIn && !validGPUShape(dataShape)) {
 		return false, nil
 	}
 
-	if isInt64 && m.values[dataIdx] == nil && m.plan.allConsumersCPUOnly != nil && m.plan.allConsumersCPUOnly[step.Outputs[0]] {
+	if isInt64 && !isZeroIn && m.values[dataIdx] == nil && m.plan.allConsumersCPUOnly != nil && m.plan.allConsumersCPUOnly[step.Outputs[0]] {
 		return false, nil
 	}
 
@@ -4265,7 +4304,11 @@ func (m *metalEvaluation) tryExpand(e *evaluation, step operators.Step) (handled
 		return false, nil
 	}
 
-	if len(outShape) == 0 || len(outShape) > 6 || !validGPUShape(outShape) {
+	if isZeroElementShape(outShape) {
+		return true, m.publishEmptyHostValue(e, step.Outputs[0], dataType, outShape)
+	}
+
+	if (dataType != Float32 && !isInt64) || len(outShape) == 0 || len(outShape) > 6 || !validGPUShape(outShape) {
 		return false, nil
 	}
 
@@ -5483,6 +5526,101 @@ func (m *metalEvaluation) tryResize(e *evaluation, step operators.Step) (handled
 	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
 }
 
+type sliceAxisPlan struct {
+	axis   int
+	start  int64
+	step   int64
+	outDim int64
+}
+
+func isZeroElementShape(shape []int64) (empty bool) {
+	for _, dim := range shape {
+		if dim < 0 {
+			return false
+		}
+
+		if dim == 0 {
+			empty = true
+		}
+	}
+
+	return empty
+}
+
+func isSupportedEmptyHostDType(dataType DataType) (ok bool) {
+	return dataType == Float32 || dataType == Int64 || dataType == Bool || dataType == Int32
+}
+
+func (m *metalEvaluation) publishEmptyHostValue(e *evaluation, outIdx int, dataType DataType, shape []int64) (err error) {
+	if err = e.checkValueShape(e.plan.values[outIdx], dataType, shape, ErrInvalidModel); err != nil {
+		return operationError("run", err, e.plan.values[outIdx].Name)
+	}
+
+	outShape := slices.Clone(shape)
+	m.values[outIdx] = nil
+	m.roots[outIdx] = nil
+	m.shapes[outIdx] = nil
+	m.int32AsFloat32[outIdx] = false
+	m.int32AsInt32[outIdx] = false
+	m.int64AsFloat32[outIdx] = false
+	m.int64AsInt32[outIdx] = false
+	m.boolAsFloat32[outIdx] = false
+	m.boolAsInt32[outIdx] = false
+	m.dynQuantShifted[outIdx] = false
+
+	switch dataType {
+	case Float32, Int64:
+		var empty *tensor.Tensor
+		if empty, err = tensor.New(dataType, outShape); err != nil {
+			return operationError("run", err, e.plan.values[outIdx].Name)
+		}
+
+		e.storage.values[outIdx] = empty
+	case Bool:
+		var bt *boolTensor
+		if bt, err = newZeroBoolTensor(outShape); err != nil {
+			return operationError("run", err, e.plan.values[outIdx].Name)
+		}
+
+		e.storage.values[outIdx] = nil
+		e.storage.setExt(outIdx, extValue{bools: bt})
+	case Int32:
+		var st *scalarTensor[int32]
+		if st, err = newZeroScalarTensor[int32](Int32, outShape); err != nil {
+			return operationError("run", err, e.plan.values[outIdx].Name)
+		}
+
+		e.storage.values[outIdx] = nil
+		e.storage.setExt(outIdx, extValue{int32s: st})
+	default:
+		return fmt.Errorf("unsupported empty tensor dtype %v", dataType)
+	}
+
+	m.stats.DeviceOps++
+	return nil
+}
+
+func (m *metalEvaluation) publishInt64AsFloat32(e *evaluation, outIdx int, dst, root *gpu.Tensor, shape []int64) (err error) {
+	if err = e.checkValueShape(e.plan.values[outIdx], Int64, shape, ErrInvalidModel); err != nil {
+		m.releaseBuffer(root)
+		return operationError("run", err, e.plan.values[outIdx].Name)
+	}
+
+	m.values[outIdx] = dst
+	m.roots[outIdx] = root
+	m.shapes[outIdx] = shape
+	m.int32AsFloat32[outIdx] = false
+	m.int32AsInt32[outIdx] = false
+	m.int64AsFloat32[outIdx] = true
+	m.int64AsInt32[outIdx] = false
+	m.boolAsFloat32[outIdx] = false
+	m.boolAsInt32[outIdx] = false
+	m.dynQuantShifted[outIdx] = false
+	e.storage.values[outIdx] = nil
+	m.stats.DeviceOps++
+	return nil
+}
+
 func (m *metalEvaluation) trySlice(e *evaluation, step operators.Step) (handled bool, err error) {
 	if len(step.Inputs) < 3 || step.Inputs[0] < 0 || step.Inputs[1] < 0 || step.Inputs[2] < 0 ||
 		len(step.Outputs) == 0 || step.Outputs[0] < 0 {
@@ -5496,13 +5634,23 @@ func (m *metalEvaluation) trySlice(e *evaluation, step operators.Step) (handled 
 	)
 
 	dataType, inShape = m.valueMeta(e, dataIdx)
-	isInt64AsInt32 := dataType == Int64 && m.values[dataIdx] != nil && m.int64AsInt32[dataIdx]
-	if (dataType != Float32 && !isInt64AsInt32) || len(inShape) == 0 || !validGPUShape(inShape) {
+	if !isSupportedEmptyHostDType(dataType) || len(inShape) == 0 || (!validGPUShape(inShape) && !isZeroElementShape(inShape)) {
 		return false, nil
 	}
 
-	outShape, ax, start, stepVal, isIdentity, ok := resolveSingleAxisSlicePlan(e, step, inShape)
+	outShape, activeAxes, isZeroElem, ok := resolveMultiAxisSlicePlan(e, step, inShape)
 	if !ok {
+		return false, nil
+	}
+
+	if isZeroElem {
+		return true, m.publishEmptyHostValue(e, step.Outputs[0], dataType, outShape)
+	}
+
+	isInt64AsInt32 := dataType == Int64 && m.values[dataIdx] != nil && m.int64AsInt32[dataIdx]
+	isBoolAsInt32 := dataType == Bool && m.values[dataIdx] != nil && m.boolAsInt32[dataIdx]
+	isInt64AsFloat32 := dataType == Int64 && m.values[dataIdx] != nil && m.int64AsFloat32[dataIdx]
+	if dataType != Float32 && !isInt64AsInt32 && !isBoolAsInt32 && !isInt64AsFloat32 {
 		return false, nil
 	}
 
@@ -5518,9 +5666,13 @@ func (m *metalEvaluation) trySlice(e *evaluation, step operators.Step) (handled 
 	)
 
 	target := m.stepActivationDType(step.Index)
-	if isInt64AsInt32 {
+	switch {
+	case isInt64AsInt32 || isBoolAsInt32:
 		target = gpu.Int32
+	case isInt64AsFloat32:
+		target = gpu.Float32
 	}
+
 	if input, err = m.ensureDeviceInput(e, dataIdx); err != nil {
 		return true, err
 	}
@@ -5539,85 +5691,131 @@ func (m *metalEvaluation) trySlice(e *evaluation, step operators.Step) (handled 
 		return true, err
 	}
 
-	if isIdentity {
+	publish := func() (bool, error) {
+		switch {
+		case isInt64AsInt32:
+			return true, m.publishInt64AsInt32(e, step.Outputs[0], dst, dstRoot, outShape)
+		case isBoolAsInt32:
+			return true, m.publishInt32Logical(e, step.Outputs[0], Bool, dst, dstRoot, outShape)
+		case isInt64AsFloat32:
+			return true, m.publishInt64AsFloat32(e, step.Outputs[0], dst, dstRoot, outShape)
+		default:
+			return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
+		}
+	}
+
+	if len(activeAxes) == 0 {
 		if err = m.scope.Copy(input, dst); err != nil {
 			m.releaseBuffer(dstRoot)
 			return true, fmt.Errorf("encode Metal Slice copy: %w", err)
 		}
 
-		if isInt64AsInt32 {
-			return true, m.publishInt64AsInt32(e, step.Outputs[0], dst, dstRoot, outShape)
-		}
-
-		return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
+		return publish()
 	}
 
-	if canUseMetalSliceAxis(len(inShape), start, stepVal) {
-		if err = m.scope.SliceAxis(input, dst, ax, int(start), int(stepVal)); err != nil {
+	if len(activeAxes) == 1 {
+		plan := activeAxes[0]
+		if canUseMetalSliceAxis(len(inShape), plan.start, plan.step) {
+			if err = m.scope.SliceAxis(input, dst, plan.axis, int(plan.start), int(plan.step)); err != nil {
+				m.releaseBuffer(dstRoot)
+				return true, fmt.Errorf("encode Metal SliceAxis: %w", err)
+			}
+
+			return publish()
+		}
+
+		var (
+			axisLen      = inShape[plan.axis]
+			inner        = metalShapeElements(inShape[plan.axis+1:])
+			inView       *gpu.Tensor
+			outView      *gpu.Tensor
+			inViewShape  = [2]int64{axisLen, inner}
+			outViewShape = [2]int64{outShape[plan.axis], inner}
+		)
+
+		if inView, err = m.scopeView(input, inViewShape[:]); err != nil {
+			m.releaseBuffer(dstRoot)
+			return true, fmt.Errorf("create Metal Slice input view: %w", err)
+		}
+
+		if outView, err = m.scopeView(dst, outViewShape[:]); err != nil {
+			m.releaseBuffer(dstRoot)
+			return true, fmt.Errorf("create Metal Slice output view: %w", err)
+		}
+
+		rows := make([]int64, outShape[plan.axis])
+		for j := range rows {
+			rows[j] = plan.start + int64(j)*plan.step
+		}
+
+		if err = m.scope.GatherRows(inView, rows, outView); err != nil {
+			m.releaseBuffer(dstRoot)
+			return true, fmt.Errorf("encode Metal Slice GatherRows: %w", err)
+		}
+
+		return publish()
+	}
+
+	var (
+		curSrc   = input
+		curShape = slices.Clone(inShape)
+		tmpRoots = make([]*gpu.Tensor, 0, len(activeAxes)-1)
+	)
+	defer func() {
+		for _, root := range tmpRoots {
+			m.releaseBuffer(root)
+		}
+	}()
+
+	for i, plan := range activeAxes {
+		nextShape := slices.Clone(curShape)
+		nextShape[plan.axis] = plan.outDim
+
+		stepDst := dst
+		if i < len(activeAxes)-1 {
+			var (
+				tmp     *gpu.Tensor
+				tmpRoot *gpu.Tensor
+			)
+
+			if tmp, tmpRoot, err = m.acquireBufferForDType(target, nextShape); err != nil {
+				m.releaseBuffer(dstRoot)
+				return true, fmt.Errorf("allocate Metal Slice intermediate: %w", err)
+			}
+
+			tmpRoots = append(tmpRoots, tmpRoot)
+			stepDst = tmp
+		}
+
+		if err = m.scope.SliceAxis(curSrc, stepDst, plan.axis, int(plan.start), int(plan.step)); err != nil {
 			m.releaseBuffer(dstRoot)
 			return true, fmt.Errorf("encode Metal SliceAxis: %w", err)
 		}
 
-		if isInt64AsInt32 {
-			return true, m.publishInt64AsInt32(e, step.Outputs[0], dst, dstRoot, outShape)
-		}
-
-		return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
+		curSrc = stepDst
+		curShape = nextShape
 	}
 
-	var (
-		axisLen      = inShape[ax]
-		inner        = metalShapeElements(inShape[ax+1:])
-		inView       *gpu.Tensor
-		outView      *gpu.Tensor
-		inViewShape  = [2]int64{axisLen, inner}
-		outViewShape = [2]int64{outShape[ax], inner}
-	)
-
-	if inView, err = m.scopeView(input, inViewShape[:]); err != nil {
-		m.releaseBuffer(dstRoot)
-		return true, fmt.Errorf("create Metal Slice input view: %w", err)
-	}
-
-	if outView, err = m.scopeView(dst, outViewShape[:]); err != nil {
-		m.releaseBuffer(dstRoot)
-		return true, fmt.Errorf("create Metal Slice output view: %w", err)
-	}
-
-	rows := make([]int64, outShape[ax])
-	for j := range rows {
-		rows[j] = start + int64(j)*stepVal
-	}
-
-	if err = m.scope.GatherRows(inView, rows, outView); err != nil {
-		m.releaseBuffer(dstRoot)
-		return true, fmt.Errorf("encode Metal Slice GatherRows: %w", err)
-	}
-
-	if isInt64AsInt32 {
-		return true, m.publishInt64AsInt32(e, step.Outputs[0], dst, dstRoot, outShape)
-	}
-
-	return true, m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
+	return publish()
 }
 
-func resolveSingleAxisSlicePlan(
+func resolveMultiAxisSlicePlan(
 	e *evaluation,
 	step operators.Step,
 	inShape []int64,
-) (outShape []int64, slicedAxis int, start, stepVal int64, isIdentity, ok bool) {
+) (outShape []int64, activeAxes []sliceAxisPlan, isZeroElem, ok bool) {
 	rank := len(inShape)
 	startsTensor := e.storage.values[step.Inputs[1]]
 	endsTensor := e.storage.values[step.Inputs[2]]
 	if startsTensor == nil || endsTensor == nil ||
 		startsTensor.DataType() != Int64 || endsTensor.DataType() != Int64 ||
 		startsTensor.Rank() != 1 || endsTensor.Rank() != 1 {
-		return nil, 0, 0, 0, false, false
+		return nil, nil, false, false
 	}
 
 	k := startsTensor.Len()
 	if endsTensor.Len() != k || k > int64(rank) {
-		return nil, 0, 0, 0, false, false
+		return nil, nil, false, false
 	}
 
 	var (
@@ -5630,14 +5828,14 @@ func resolveSingleAxisSlicePlan(
 	if hasAxes {
 		axesT = e.storage.values[step.Inputs[3]]
 		if axesT == nil || axesT.DataType() != Int64 || axesT.Rank() != 1 || axesT.Len() != k {
-			return nil, 0, 0, 0, false, false
+			return nil, nil, false, false
 		}
 	}
 
 	if hasSteps {
 		stepsT = e.storage.values[step.Inputs[4]]
 		if stepsT == nil || stepsT.DataType() != Int64 || stepsT.Rank() != 1 || stepsT.Len() != k {
-			return nil, 0, 0, 0, false, false
+			return nil, nil, false, false
 		}
 	}
 
@@ -5650,29 +5848,29 @@ func resolveSingleAxisSlicePlan(
 	)
 
 	if starts, err = startsTensor.Int64Values(); err != nil {
-		return nil, 0, 0, 0, false, false
+		return nil, nil, false, false
 	}
 
 	if ends, err = endsTensor.Int64Values(); err != nil {
-		return nil, 0, 0, 0, false, false
+		return nil, nil, false, false
 	}
 
 	if hasAxes {
 		if axes, err = axesT.Int64Values(); err != nil {
-			return nil, 0, 0, 0, false, false
+			return nil, nil, false, false
 		}
 	}
 
 	if hasSteps {
 		if steps, err = stepsT.Int64Values(); err != nil {
-			return nil, 0, 0, 0, false, false
+			return nil, nil, false, false
 		}
 	}
 
 	var normAxes []int
 	if hasAxes {
 		if normAxes, err = operators.NormalizeAxes(axes, rank); err != nil {
-			return nil, 0, 0, 0, false, false
+			return nil, nil, false, false
 		}
 	} else {
 		normAxes = make([]int, k)
@@ -5693,7 +5891,7 @@ func resolveSingleAxisSlicePlan(
 		if hasSteps {
 			sVal = steps[index]
 			if sVal == 0 {
-				return nil, 0, 0, 0, false, false
+				return nil, nil, false, false
 			}
 		}
 
@@ -5703,33 +5901,45 @@ func resolveSingleAxisSlicePlan(
 		axisStep[axis] = sVal
 	}
 
-	if !validGPUShape(outShape) {
-		return nil, 0, 0, 0, false, false
+	if isZeroElementShape(outShape) {
+		return outShape, nil, true, true
 	}
 
-	slicedCount := 0
+	if !validGPUShape(outShape) {
+		return nil, nil, false, false
+	}
+
 	for axis := range inShape {
 		if outShape[axis] != inShape[axis] || axisStart[axis] != 0 || axisStep[axis] != 1 {
-			slicedAxis = axis
-			slicedCount++
+			activeAxes = append(activeAxes, sliceAxisPlan{
+				axis:   axis,
+				start:  axisStart[axis],
+				step:   axisStep[axis],
+				outDim: outShape[axis],
+			})
 		}
 	}
 
-	if slicedCount == 0 {
-		return outShape, 0, 0, 1, true, true
+	if len(activeAxes) == 0 {
+		return outShape, nil, false, true
 	}
 
-	if slicedCount != 1 {
-		return nil, 0, 0, 0, false, false
+	if len(activeAxes) == 1 {
+		plan := activeAxes[0]
+		if !canUseMetalSliceAxis(rank, plan.start, plan.step) && metalShapeElements(inShape[:plan.axis]) != 1 {
+			return nil, nil, false, false
+		}
+
+		return outShape, activeAxes, false, true
 	}
 
-	s := axisStart[slicedAxis]
-	st := axisStep[slicedAxis]
-	if !canUseMetalSliceAxis(rank, s, st) && metalShapeElements(inShape[:slicedAxis]) != 1 {
-		return nil, 0, 0, 0, false, false
+	for _, plan := range activeAxes {
+		if !canUseMetalSliceAxis(rank, plan.start, plan.step) {
+			return nil, nil, false, false
+		}
 	}
 
-	return outShape, slicedAxis, s, st, false, true
+	return outShape, activeAxes, false, true
 }
 
 func canUseMetalSliceAxis(rank int, start, step int64) (ok bool) {

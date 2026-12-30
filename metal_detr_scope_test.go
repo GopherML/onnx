@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/GopherML/onnx/internal/graph"
@@ -775,4 +776,350 @@ func TestGPUCompareLogicalCastReduceOutputsMetal(t *testing.T) {
 			t.Errorf("out_f32[%d]=%g want %g", i, gotF32[i], wantF32[i])
 		}
 	}
+}
+
+func buildDETRZeroElemAndMultiAxisSliceModel() *onnxpb.ModelProto {
+	f32 := int32(onnxpb.TensorProto_FLOAT)
+	i64 := int32(onnxpb.TensorProto_INT64)
+	intAttr := onnxpb.AttributeProto_INT
+	intsAttr := onnxpb.AttributeProto_INTS
+
+	vi := func(name string, elem int32, dims ...int64) *onnxpb.ValueInfoProto {
+		shape := make([]*onnxpb.TensorShapeProto_Dimension, len(dims))
+		for i, d := range dims {
+			shape[i] = &onnxpb.TensorShapeProto_Dimension{
+				Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: d},
+			}
+		}
+		return &onnxpb.ValueInfoProto{
+			Name: proto.String(name),
+			Type: &onnxpb.TypeProto{
+				Value: &onnxpb.TypeProto_TensorType{
+					TensorType: &onnxpb.TypeProto_Tensor{
+						ElemType: proto.Int32(elem),
+						Shape:    &onnxpb.TensorShapeProto{Dim: shape},
+					},
+				},
+			},
+		}
+	}
+
+	i64Init := func(name string, vals ...int64) *onnxpb.TensorProto {
+		return &onnxpb.TensorProto{
+			Name:      proto.String(name),
+			DataType:  proto.Int32(i64),
+			Dims:      []int64{int64(len(vals))},
+			Int64Data: vals,
+		}
+	}
+	f32Init := func(name string, vals ...float32) *onnxpb.TensorProto {
+		return &onnxpb.TensorProto{
+			Name:      proto.String(name),
+			DataType:  proto.Int32(f32),
+			Dims:      []int64{int64(len(vals))},
+			FloatData: vals,
+		}
+	}
+
+	graph := &onnxpb.GraphProto{
+		Name: proto.String("detr_zero_elem_and_multiaxis_slice"),
+		Input: []*onnxpb.ValueInfoProto{
+			vi("x", f32, 1, 300, 4),
+		},
+		Output: []*onnxpb.ValueInfoProto{
+			vi("out", f32, 1, 150, 2),
+		},
+		Initializer: []*onnxpb.TensorProto{
+			f32Init("bias", 0.5),
+			// 1-axis zero-element slice [1, 300, 4] -> [1, 0, 4]
+			i64Init("z1_starts", 0),
+			i64Init("z1_ends", 0),
+			i64Init("z1_axes", 1),
+			i64Init("z1_steps", 1),
+			// Zero-element consumer shapes
+			i64Init("z_reshape_4d", 1, 0, 2, 2),
+			i64Init("z_reshape_3d", 1, 0, 4),
+			i64Init("z_expand_shape", 1, 0, 4),
+			// 2-axis empty slice [1, 300, 4] -> [1, 0, 2]
+			i64Init("z2_starts", 0, 0),
+			i64Init("z2_ends", 0, 2),
+			i64Init("z2_axes", 1, 2),
+			i64Init("z2_steps", 1, 1),
+			// 2-axis non-empty slice [1, 300, 4] -> [1, 200, 2]
+			i64Init("m2_starts", 10, 1),
+			i64Init("m2_ends", 210, 3),
+			i64Init("m2_axes", 1, 2),
+			i64Init("m2_steps", 1, 1),
+			// 2-axis identity slice [1, 200, 2] -> [1, 200, 2]
+			i64Init("id2_starts", 0, 0),
+			i64Init("id2_ends", 200, 2),
+			i64Init("id2_axes", 1, 2),
+			i64Init("id2_steps", 1, 1),
+			// 2-axis with 1 full-span no-op + 1 active axis [1, 200, 2] -> [1, 150, 2]
+			i64Init("s1_starts", 10, 0),
+			i64Init("s1_ends", 160, 2),
+			i64Init("s1_axes", 1, 2),
+			i64Init("s1_steps", 1, 1),
+		},
+		Node: []*onnxpb.NodeProto{
+			// Force x onto GPU inside m.scope.
+			{OpType: proto.String("Add"), Input: []string{"x", "bias"}, Output: []string{"gpu_x"}},
+			// 1-axis zero-element Slice [1, 300, 4] -> [1, 0, 4].
+			{OpType: proto.String("Slice"), Input: []string{"gpu_x", "z1_starts", "z1_ends", "z1_axes", "z1_steps"}, Output: []string{"empty_1d"}},
+			// Zero-element downstream consumers (must not flush or fallback).
+			{OpType: proto.String("Reshape"), Input: []string{"empty_1d", "z_reshape_4d"}, Output: []string{"empty_4d"}},
+			{OpType: proto.String("Reshape"), Input: []string{"empty_4d", "z_reshape_3d"}, Output: []string{"empty_3d"}},
+			{OpType: proto.String("Transpose"), Input: []string{"empty_3d"}, Output: []string{"empty_tr1"}, Attribute: []*onnxpb.AttributeProto{
+				{Name: proto.String("perm"), Type: &intsAttr, Ints: []int64{0, 2, 1}},
+			}},
+			{OpType: proto.String("Transpose"), Input: []string{"empty_tr1"}, Output: []string{"empty_tr2"}, Attribute: []*onnxpb.AttributeProto{
+				{Name: proto.String("perm"), Type: &intsAttr, Ints: []int64{0, 2, 1}},
+			}},
+			{OpType: proto.String("Expand"), Input: []string{"empty_tr2", "z_expand_shape"}, Output: []string{"empty_exp"}},
+			{OpType: proto.String("Cast"), Input: []string{"empty_exp"}, Output: []string{"empty_cast"}, Attribute: []*onnxpb.AttributeProto{
+				{Name: proto.String("to"), Type: &intAttr, I: proto.Int64(int64(onnxpb.TensorProto_FLOAT))},
+			}},
+			{OpType: proto.String("Concat"), Input: []string{"empty_cast", "empty_1d"}, Output: []string{"empty_cat"}, Attribute: []*onnxpb.AttributeProto{
+				{Name: proto.String("axis"), Type: &intAttr, I: proto.Int64(1)},
+			}},
+			// Concat([1, 0, 4], [1, 300, 4]) -> [1, 300, 4] in-scope.
+			{OpType: proto.String("Concat"), Input: []string{"empty_cat", "gpu_x"}, Output: []string{"merged"}, Attribute: []*onnxpb.AttributeProto{
+				{Name: proto.String("axis"), Type: &intAttr, I: proto.Int64(1)},
+			}},
+			// 2-axis empty Slice [1, 300, 4] -> [1, 0, 2].
+			{OpType: proto.String("Slice"), Input: []string{"merged", "z2_starts", "z2_ends", "z2_axes", "z2_steps"}, Output: []string{"empty_2d"}},
+			// 2-axis non-empty Slice [1, 300, 4] -> [1, 200, 2].
+			{OpType: proto.String("Slice"), Input: []string{"merged", "m2_starts", "m2_ends", "m2_axes", "m2_steps"}, Output: []string{"sliced_2d"}},
+			// 2-axis identity Slice [1, 200, 2] -> [1, 200, 2].
+			{OpType: proto.String("Slice"), Input: []string{"sliced_2d", "id2_starts", "id2_ends", "id2_axes", "id2_steps"}, Output: []string{"sliced_id"}},
+			// 2-axis with 1 full-span no-op elided -> 1 active SliceAxis [1, 150, 2].
+			{OpType: proto.String("Slice"), Input: []string{"sliced_id", "s1_starts", "s1_ends", "s1_axes", "s1_steps"}, Output: []string{"sliced_1a"}},
+			// Concat([1, 0, 2], [1, 150, 2]) -> [1, 150, 2].
+			{OpType: proto.String("Concat"), Input: []string{"empty_2d", "sliced_1a"}, Output: []string{"out"}, Attribute: []*onnxpb.AttributeProto{
+				{Name: proto.String("axis"), Type: &intAttr, I: proto.Int64(1)},
+			}},
+		},
+	}
+
+	return &onnxpb.ModelProto{
+		IrVersion:   proto.Int64(8),
+		OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+		Graph:       graph,
+	}
+}
+
+func verifyDETRZeroElemAndMultiAxisSliceSingleScope(t *testing.T, device Device) {
+	t.Helper()
+	raw, err := proto.Marshal(buildDETRZeroElemAndMultiAxisSliceModel())
+	if err != nil {
+		t.Fatalf("marshal model: %v", err)
+	}
+
+	xData := make([]float32, 1*300*4)
+	for i := range xData {
+		xData[i] = float32(i%97)*0.03125 - 1.25
+	}
+	x, err := NewFloat32([]int64{1, 300, 4}, xData)
+	if err != nil {
+		t.Fatalf("new input: %v", err)
+	}
+	inputs := map[string]*Tensor{"x": x}
+	ctx := context.Background()
+
+	cpuModel, err := LoadBytes(ctx, raw, Options{Execution: ExecutionOptions{Device: DeviceCPU}})
+	if err != nil {
+		t.Fatalf("load CPU: %v", err)
+	}
+	defer func() { _ = cpuModel.Close() }()
+	cpuSess, err := cpuModel.NewSession()
+	if err != nil {
+		t.Fatalf("CPU session: %v", err)
+	}
+	defer func() { _ = cpuSess.Close() }()
+	cpuOuts, err := cpuSess.Run(ctx, inputs, RunOptions{})
+	if err != nil {
+		t.Fatalf("CPU run: %v", err)
+	}
+	want, err := cpuOuts[0].Tensor.Float32Values()
+	if err != nil {
+		t.Fatalf("CPU out: %v", err)
+	}
+
+	gpuModel, err := LoadBytes(ctx, raw, Options{Execution: ExecutionOptions{Device: device}})
+	if errors.Is(err, ErrUnavailable) {
+		t.Skipf("device %v unavailable: %v", device, err)
+	}
+	if err != nil {
+		t.Fatalf("load GPU (%v): %v", device, err)
+	}
+	defer func() { _ = gpuModel.Close() }()
+	gpuSess, err := gpuModel.NewSession()
+	if err != nil {
+		t.Fatalf("GPU session: %v", err)
+	}
+	defer func() { _ = gpuSess.Close() }()
+	gpuOuts, err := gpuSess.Run(ctx, inputs, RunOptions{})
+	if err != nil {
+		t.Fatalf("GPU run: %v", err)
+	}
+	stats, err := gpuSess.GPUStats()
+	if err != nil || !stats.Active {
+		t.Fatalf("GPUStats = (%+v, %v), want Active=true", stats, err)
+	}
+	if stats.ScopeSubmits != 1 || stats.HostFallbackOps != 0 || stats.HostDownloads != 1 {
+		t.Fatalf("device=%v stats=%+v, want ScopeSubmits=1 HostFallbackOps=0 HostDownloads=1", device, stats)
+	}
+
+	got, err := gpuOuts[0].Tensor.Float32Values()
+	if err != nil {
+		t.Fatalf("GPU out: %v", err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("len(got)=%d want %d", len(got), len(want))
+	}
+	var maxAbsErr float64
+	nanCount := 0
+	for i := range want {
+		if math.IsNaN(float64(got[i])) || math.IsInf(float64(got[i]), 0) {
+			nanCount++
+			continue
+		}
+		if d := math.Abs(float64(got[i] - want[i])); d > maxAbsErr {
+			maxAbsErr = d
+		}
+	}
+	if nanCount != 0 || maxAbsErr > 1e-5 {
+		t.Fatalf("device=%v nan=%d maxAbsErr=%g", device, nanCount, maxAbsErr)
+	}
+	t.Logf("device=%v submits=%d fb_ops=%d host_downloads=%d nan=%d max_abs_err=%.3e",
+		device, stats.ScopeSubmits, stats.HostFallbackOps, stats.HostDownloads, nanCount, maxAbsErr)
+
+	// Also verify rank-7 outer==1 Slice (GatherRows path) and GPU Bool/Int64 multi-axis Slice.
+	t.Run("rank7_and_bool_int64_slice", func(t *testing.T) {
+		f32 := int32(onnxpb.TensorProto_FLOAT)
+		i64 := int32(onnxpb.TensorProto_INT64)
+		boolT := int32(onnxpb.TensorProto_BOOL)
+		intAttr := onnxpb.AttributeProto_INT
+
+		vi := func(name string, elem int32, dims ...int64) *onnxpb.ValueInfoProto {
+			shape := make([]*onnxpb.TensorShapeProto_Dimension, len(dims))
+			for i, d := range dims {
+				shape[i] = &onnxpb.TensorShapeProto_Dimension{
+					Value: &onnxpb.TensorShapeProto_Dimension_DimValue{DimValue: d},
+				}
+			}
+			return &onnxpb.ValueInfoProto{
+				Name: proto.String(name),
+				Type: &onnxpb.TypeProto{
+					Value: &onnxpb.TypeProto_TensorType{
+						TensorType: &onnxpb.TypeProto_Tensor{
+							ElemType: proto.Int32(elem),
+							Shape:    &onnxpb.TensorShapeProto{Dim: shape},
+						},
+					},
+				},
+			}
+		}
+		i64Init := func(name string, vals ...int64) *onnxpb.TensorProto {
+			return &onnxpb.TensorProto{Name: proto.String(name), DataType: proto.Int32(i64), Dims: []int64{int64(len(vals))}, Int64Data: vals}
+		}
+		f32Init := func(name string, vals ...float32) *onnxpb.TensorProto {
+			return &onnxpb.TensorProto{Name: proto.String(name), DataType: proto.Int32(f32), Dims: []int64{int64(len(vals))}, FloatData: vals}
+		}
+
+		m2 := &onnxpb.ModelProto{
+			IrVersion:   proto.Int64(8),
+			OpsetImport: []*onnxpb.OperatorSetIdProto{{Version: proto.Int64(17)}},
+			Graph: &onnxpb.GraphProto{
+				Name: proto.String("rank7_and_bool_int64_slice"),
+				Input: []*onnxpb.ValueInfoProto{
+					vi("r7", f32, 1, 4, 2, 1, 1, 1, 1),
+					vi("m", f32, 1, 4, 4),
+				},
+				Output: []*onnxpb.ValueInfoProto{
+					vi("r7_out", f32, 1, 2, 2, 1, 1, 1, 1),
+					vi("b_out", boolT, 1, 2, 2),
+					vi("i_out", i64, 1, 2, 2),
+				},
+				Initializer: []*onnxpb.TensorProto{
+					f32Init("zero", 0.0),
+					i64Init("r7_s", 1),
+					i64Init("r7_e", 3),
+					i64Init("r7_a", 1),
+					i64Init("m_s", 1, 1),
+					i64Init("m_e", 3, 3),
+					i64Init("m_a", 1, 2),
+				},
+				Node: []*onnxpb.NodeProto{
+					{OpType: proto.String("Slice"), Input: []string{"r7", "r7_s", "r7_e", "r7_a"}, Output: []string{"r7_out"}},
+					{OpType: proto.String("Greater"), Input: []string{"m", "zero"}, Output: []string{"mask"}},
+					{OpType: proto.String("Slice"), Input: []string{"mask", "m_s", "m_e", "m_a"}, Output: []string{"b_out"}},
+					{OpType: proto.String("Cast"), Input: []string{"mask"}, Output: []string{"mask_i64"}, Attribute: []*onnxpb.AttributeProto{
+						{Name: proto.String("to"), Type: &intAttr, I: proto.Int64(int64(onnxpb.TensorProto_INT64))},
+					}},
+					{OpType: proto.String("Slice"), Input: []string{"mask_i64", "m_s", "m_e", "m_a"}, Output: []string{"i_out"}},
+				},
+			},
+		}
+		raw2, err := proto.Marshal(m2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r7In, _ := NewFloat32([]int64{1, 4, 2, 1, 1, 1, 1}, []float32{1, 2, 3, 4, 5, 6, 7, 8})
+		mIn, _ := NewFloat32([]int64{1, 4, 4}, []float32{-1, 2, -3, 4, 5, -6, 7, -8, -9, 10, -11, 12, 13, -14, 15, -16})
+		in2 := map[string]*Tensor{"r7": r7In, "m": mIn}
+
+		cm2, err := LoadBytes(ctx, raw2, Options{Execution: ExecutionOptions{Device: DeviceCPU}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = cm2.Close() }()
+		cs2, err := cm2.NewSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = cs2.Close() }()
+		cout2, err := cs2.Run(ctx, in2, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		gm2, err := LoadBytes(ctx, raw2, Options{Execution: ExecutionOptions{Device: device}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = gm2.Close() }()
+		gs2, err := gm2.NewSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = gs2.Close() }()
+		gout2, err := gs2.Run(ctx, in2, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		st2, err := gs2.GPUStats()
+		if err != nil || st2.ScopeSubmits != 1 || st2.HostFallbackOps != 0 {
+			t.Fatalf("device=%v rank7/bool/int64 slice stats = (%+v, %v), want ScopeSubmits=1 HostFallbackOps=0", device, st2, err)
+		}
+		wF32, _ := cout2[0].Tensor.Float32Values()
+		gF32, _ := gout2[0].Tensor.Float32Values()
+		if !slices.Equal(wF32, gF32) {
+			t.Fatalf("r7_out mismatch: got %v want %v", gF32, wF32)
+		}
+		wB, _ := cout2[1].Tensor.BoolValues()
+		gB, _ := gout2[1].Tensor.BoolValues()
+		if !slices.Equal(wB, gB) {
+			t.Fatalf("b_out mismatch: got %v want %v", gB, wB)
+		}
+		wI, _ := cout2[2].Tensor.Int64Values()
+		gI, _ := gout2[2].Tensor.Int64Values()
+		if !slices.Equal(wI, gI) {
+			t.Fatalf("i_out mismatch: got %v want %v", gI, wI)
+		}
+	})
+}
+
+func TestDETRZeroElemAndMultiAxisSliceSingleScopeMetal(t *testing.T) {
+	verifyDETRZeroElemAndMultiAxisSliceSingleScope(t, DeviceMetal)
 }

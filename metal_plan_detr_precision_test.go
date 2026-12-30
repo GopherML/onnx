@@ -738,17 +738,17 @@ func TestMetalPlanDETRPostTopKDecoderFP32(t *testing.T) {
 		}
 	}
 
-	// Verify W16A32 weight-protection path protects the exact same post-TopK decoder weights.
+	// Verify W16A32 weight-protection path protects post-TopK decoder weights and all DETR LayerNorm weights.
 	w16Needs := make([]bool, numValues)
 	p.markDETRWeightNeedsFloat32(values, steps, constants, outputNames, w16Needs)
-	for _, wIdx := range []int{1, 3, 4, 6, 10, 51} {
+	for _, wIdx := range []int{1, 6, 10, 51} {
 		if w16Needs[wIdx] {
 			t.Fatalf("W16A32: expected pre-TopK/Conv weight v%d to stay FP16, got true", wIdx)
 		}
 	}
-	for _, wIdx := range []int{13, 21, 27, 28, 30, 32, 37, 40, 43, 44, 46, 47} {
+	for _, wIdx := range []int{3, 4, 13, 21, 27, 28, 30, 32, 37, 40, 43, 44, 46, 47} {
 		if !w16Needs[wIdx] {
-			t.Fatalf("W16A32: expected post-TopK decoder weight v%d to require Float32, got false", wIdx)
+			t.Fatalf("W16A32: expected DETR LayerNorm/post-TopK decoder weight v%d to require Float32, got false", wIdx)
 		}
 	}
 
@@ -773,5 +773,109 @@ func TestMetalPlanDETRPostTopKDecoderFP32(t *testing.T) {
 	}
 	if nonDETRNeeds[4] || nonDETRNeeds[6] || nonDETRNeeds[7] {
 		t.Fatalf("expected non-DETR TopK-only downstream weights to stay FP16, got needs=%v", nonDETRNeeds)
+	}
+}
+
+func TestMetalPlanDETRPreTopKProposalHeadFP32(t *testing.T) {
+	// Two-stage DETR graph with backbone Conv + LN + Gelu + Softmax + trunk MatMul (FP16),
+	// followed by pre-TopK enc_output -> enc_output_norm -> enc_score_head -> ReduceMax -> TopK
+	// and enc_bbox_head (2-layer Relu MLP + Sigmoid) -> GatherElements (all FP32).
+	smallWeight := func(name string, r, c int64) *graph.Constant {
+		return graph.NewConstant(name, mustTensorF32(t, []int64{r, c}, make([]float32, r*c)))
+	}
+	vecConst := func(name string, n int64) *graph.Constant {
+		return graph.NewConstant(name, mustTensorF32(t, []int64{n}, make([]float32, n)))
+	}
+
+	const numValues = 36
+	values := make([]operators.Value, numValues)
+	constants := make([]*graph.Constant, numValues)
+	constants[1] = graph.NewConstant("conv_w", mustTensorF32(t, []int64{16, 16, 1, 1}, make([]float32, 256)))
+	constants[3] = vecConst("backbone_ln_s", 64)
+	constants[4] = vecConst("backbone_ln_b", 64)
+	constants[7] = smallWeight("enc_out_w", 64, 64)
+	constants[9] = vecConst("enc_out_b", 64)
+	constants[11] = vecConst("enc_out_ln_s", 64)
+	constants[12] = vecConst("enc_out_ln_b", 64)
+	constants[14] = smallWeight("enc_score_w", 64, 16)
+	constants[16] = vecConst("enc_score_b", 16)
+	constants[21] = smallWeight("enc_bbox_w0", 64, 64)
+	constants[23] = vecConst("enc_bbox_b0", 64)
+	constants[26] = smallWeight("enc_bbox_w1", 64, 4)
+	constants[28] = vecConst("enc_bbox_b1", 4)
+
+	constFP16Eligible := make([]bool, numValues)
+	for i, c := range constants {
+		if c != nil {
+			constFP16Eligible[i] = true
+		}
+	}
+
+	steps := []operators.Step{
+		// Backbone (must stay FP16 activations; LN scale/bias weights protected in FP32 by markDETRLayerNormWeightsFloat32).
+		{Index: 0, Operator: "Conv", Inputs: []int{0, 1}, Outputs: []int{2}},
+		{Index: 1, Operator: "LayerNormalization", Inputs: []int{2, 3, 4}, Outputs: []int{5}},
+		{Index: 2, Operator: "Gelu", Inputs: []int{5}, Outputs: []int{6}},
+		// Pre-TopK encoder proposal projection: enc_output + enc_output_norm.
+		{Index: 3, Operator: "MatMul", Inputs: []int{6, 7}, Outputs: []int{8}},
+		{Index: 4, Operator: "Add", Inputs: []int{8, 9}, Outputs: []int{10}},
+		{Index: 5, Operator: "LayerNormalization", Inputs: []int{10, 11, 12}, Outputs: []int{13}},
+		// Pre-TopK encoder score head: enc_score_head -> ReduceMax -> TopK.
+		{Index: 6, Operator: "MatMul", Inputs: []int{13, 14}, Outputs: []int{15}},
+		{Index: 7, Operator: "Add", Inputs: []int{15, 16}, Outputs: []int{17}},
+		{Index: 8, Operator: "ReduceMax", Inputs: []int{17}, Outputs: []int{18}},
+		{Index: 9, Operator: "TopK", Inputs: []int{18, 19}, Outputs: []int{20, 31}},
+		// Pre-TopK encoder bbox MLP: layers.0 -> Relu -> layers.1 -> Sigmoid -> GatherElements.
+		{Index: 10, Operator: "MatMul", Inputs: []int{13, 21}, Outputs: []int{22}},
+		{Index: 11, Operator: "Add", Inputs: []int{22, 23}, Outputs: []int{24}},
+		{Index: 12, Operator: "Relu", Inputs: []int{24}, Outputs: []int{25}},
+		{Index: 13, Operator: "MatMul", Inputs: []int{25, 26}, Outputs: []int{27}},
+		{Index: 14, Operator: "Add", Inputs: []int{27, 28}, Outputs: []int{29}},
+		{Index: 15, Operator: "Sigmoid", Inputs: []int{29}, Outputs: []int{30}},
+		{Index: 16, Operator: "GatherElements", Inputs: []int{30, 31}, Outputs: []int{32}},
+		// Minimal GridSample marker.
+		{Index: 17, Operator: "GridSample", Inputs: []int{2, 32}, Outputs: []int{33}},
+	}
+
+	p := &metalPlan{
+		options: ExecutionOptions{Device: DeviceMetal, WeightPrecision: WeightFloat16, ActivationPrecision: ActivationFloat16},
+	}
+	needs, stepNeeds := p.computeActivationFloat32NeedsWithOutputs(values, steps, constants, map[string]int{"out": 33}, constFP16Eligible)
+
+	// Backbone Conv, LN, and Gelu MUST stay FP16 activations.
+	for _, fp16Step := range []int{0, 1, 2} {
+		if stepNeeds[fp16Step] {
+			t.Fatalf("expected backbone step %d (%s) to stay FP16, got true", fp16Step, steps[fp16Step].Operator)
+		}
+	}
+
+	// Pre-TopK enc_output, enc_output_norm, enc_score_head, enc_bbox_head MUST be FP32.
+	for _, f32Step := range []int{3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17} {
+		if !stepNeeds[f32Step] {
+			t.Fatalf("expected pre-TopK proposal step %d (%s) in FP32, got false", f32Step, steps[f32Step].Operator)
+		}
+	}
+
+	// Proposal head weights MUST require FP32; backbone Conv weight MUST stay FP16.
+	if needs[1] {
+		t.Fatal("expected backbone Conv weight v1 to stay FP16")
+	}
+	for _, wIdx := range []int{7, 9, 11, 12, 14, 16, 21, 23, 26, 28} {
+		if !needs[wIdx] {
+			t.Fatalf("expected proposal head weight v%d in FP32, got false", wIdx)
+		}
+	}
+
+	// Helper edge cases: isDETRProposalHeadOp, hasDETRMarker, markDETRLayerNormWeightsFloat32.
+	if !isDETRProposalHeadOp(operators.Step{Operator: "Relu"}) || isDETRProposalHeadOp(operators.Step{Operator: "Softmax"}) || isDETRProposalHeadOp(operators.Step{Operator: "Gelu"}) {
+		t.Fatal("isDETRProposalHeadOp mismatch")
+	}
+	if hasDETRMarker([]operators.Step{{Operator: "Conv"}}) || !hasDETRMarker(steps) {
+		t.Fatal("hasDETRMarker mismatch")
+	}
+	lnNeeds := make([]bool, numValues)
+	markDETRLayerNormWeightsFloat32(steps, constants, lnNeeds)
+	if !lnNeeds[3] || !lnNeeds[4] || !lnNeeds[11] || !lnNeeds[12] || lnNeeds[1] {
+		t.Fatalf("markDETRLayerNormWeightsFloat32 mismatch: %v", lnNeeds)
 	}
 }
