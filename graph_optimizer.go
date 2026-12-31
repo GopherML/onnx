@@ -90,6 +90,10 @@ func (o *graphOptimizer) optimize() (err error) {
 		return err
 	}
 
+	if err = o.fuseConsecutiveTransposesAndCasts(); err != nil {
+		return err
+	}
+
 	if err = o.pruneDeadSteps(); err != nil {
 		return err
 	}
@@ -1763,6 +1767,9 @@ func (o *graphOptimizer) finishGeluFusion(
 	}
 
 	erfStep := o.plan.steps[erfPos]
+	if erfStep.Operator == "Tanh" && len(erfStep.Inputs) == 1 && erfStep.Inputs[0] >= 0 {
+		return o.finishGeluTanhFusion(finalPos, midMulPos, midMulIdx, addPos, addIdx, erfPos, erfIdx, xIdx, erfStep.Inputs[0], consumers, producerPos)
+	}
 	if erfStep.Operator != "Erf" || len(erfStep.Inputs) != 1 || erfStep.Inputs[0] < 0 {
 		return false
 	}
@@ -1774,7 +1781,17 @@ func (o *graphOptimizer) finishGeluFusion(
 	}
 
 	divStep := o.plan.steps[divPos]
-	if divStep.Operator != "Div" || len(divStep.Inputs) != 2 || divStep.Inputs[0] != xIdx || !o.isScalarClose(divStep.Inputs[1], math.Sqrt2) {
+	scaledOK := false
+	switch divStep.Operator {
+	case "Div":
+		scaledOK = len(divStep.Inputs) == 2 && divStep.Inputs[0] == xIdx && o.isScalarClose(divStep.Inputs[1], math.Sqrt2)
+	case "Mul":
+		const invSqrt2 = 1.0 / math.Sqrt2
+		scaledOK = len(divStep.Inputs) == 2 &&
+			((divStep.Inputs[0] == xIdx && o.isScalarClose(divStep.Inputs[1], invSqrt2)) ||
+				(divStep.Inputs[1] == xIdx && o.isScalarClose(divStep.Inputs[0], invSqrt2)))
+	}
+	if !scaledOK {
 		return false
 	}
 
@@ -1803,6 +1820,388 @@ func (o *graphOptimizer) finishGeluFusion(
 		Approximate:   "none",
 	}
 	return true
+}
+
+// finishGeluTanhFusion matches Tanh-approximated GELU:
+// 0.5 * x * (1 + Tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+// supporting both Pow(x, 3) and Mul(Mul(x, x), x) cubic forms.
+func (o *graphOptimizer) finishGeluTanhFusion(
+	finalPos, midMulPos, midMulIdx, addPos, addIdx, tanhPos, tanhIdx, xIdx, innerIdx int,
+	consumers, producerPos []int,
+) bool {
+	const (
+		sqrt2OverPi = 0.7978845608028654
+		cubicCoeff  = 0.044715
+	)
+	scalePos, ok := o.canEliminateIntermediate(innerIdx, 1, consumers, producerPos)
+	if !ok {
+		return false
+	}
+	scaleStep := o.plan.steps[scalePos]
+	if scaleStep.Operator != "Mul" || len(scaleStep.Inputs) != 2 {
+		return false
+	}
+	var sumIdx int
+	switch {
+	case o.isScalarClose(scaleStep.Inputs[0], sqrt2OverPi):
+		sumIdx = scaleStep.Inputs[1]
+	case o.isScalarClose(scaleStep.Inputs[1], sqrt2OverPi):
+		sumIdx = scaleStep.Inputs[0]
+	default:
+		return false
+	}
+
+	sumPos, ok := o.canEliminateIntermediate(sumIdx, 1, consumers, producerPos)
+	if !ok {
+		return false
+	}
+	sumStep := o.plan.steps[sumPos]
+	if sumStep.Operator != "Add" || len(sumStep.Inputs) != 2 {
+		return false
+	}
+	var termIdx int
+	switch {
+	case sumStep.Inputs[0] == xIdx:
+		termIdx = sumStep.Inputs[1]
+	case sumStep.Inputs[1] == xIdx:
+		termIdx = sumStep.Inputs[0]
+	default:
+		return false
+	}
+
+	termPos, ok := o.canEliminateIntermediate(termIdx, 1, consumers, producerPos)
+	if !ok {
+		return false
+	}
+	termStep := o.plan.steps[termPos]
+	if termStep.Operator != "Mul" || len(termStep.Inputs) != 2 {
+		return false
+	}
+	var cubeIdx int
+	switch {
+	case o.isScalarClose(termStep.Inputs[0], cubicCoeff):
+		cubeIdx = termStep.Inputs[1]
+	case o.isScalarClose(termStep.Inputs[1], cubicCoeff):
+		cubeIdx = termStep.Inputs[0]
+	default:
+		return false
+	}
+
+	cubePos, ok := o.canEliminateIntermediate(cubeIdx, 1, consumers, producerPos)
+	if !ok {
+		return false
+	}
+	cubeStep := o.plan.steps[cubePos]
+	extraPos := -1
+	extraIdx := -1
+	switch cubeStep.Operator {
+	case "Pow":
+		if len(cubeStep.Inputs) != 2 || cubeStep.Inputs[0] != xIdx || !o.isScalarClose(cubeStep.Inputs[1], 3.0) {
+			return false
+		}
+	case "Mul":
+		if len(cubeStep.Inputs) != 2 {
+			return false
+		}
+		var sqIdx int
+		switch {
+		case cubeStep.Inputs[0] == xIdx:
+			sqIdx = cubeStep.Inputs[1]
+		case cubeStep.Inputs[1] == xIdx:
+			sqIdx = cubeStep.Inputs[0]
+		default:
+			return false
+		}
+		sqPos, sqOK := o.canEliminateIntermediate(sqIdx, 1, consumers, producerPos)
+		if !sqOK {
+			return false
+		}
+		sqStep := o.plan.steps[sqPos]
+		if sqStep.Operator != "Mul" || len(sqStep.Inputs) != 2 || sqStep.Inputs[0] != xIdx || sqStep.Inputs[1] != xIdx {
+			return false
+		}
+		extraPos = sqPos
+		extraIdx = sqIdx
+	default:
+		return false
+	}
+
+	xInfo := o.plan.values[xIdx].Info
+	for _, vIdx := range []int{midMulIdx, addIdx, tanhIdx, innerIdx, sumIdx, termIdx, cubeIdx} {
+		if !o.intermediateDeclarationsSafe(vIdx, Float32, xInfo) {
+			return false
+		}
+	}
+	if extraIdx >= 0 && !o.intermediateDeclarationsSafe(extraIdx, Float32, xInfo) {
+		return false
+	}
+
+	finalStep := o.plan.steps[finalPos]
+	o.eliminated[cubePos] = true
+	if extraPos >= 0 {
+		o.eliminated[extraPos] = true
+	}
+	o.eliminated[termPos] = true
+	o.eliminated[sumPos] = true
+	o.eliminated[scalePos] = true
+	o.eliminated[tanhPos] = true
+	o.eliminated[addPos] = true
+	o.eliminated[midMulPos] = true
+	o.plan.steps[finalPos] = operators.Step{
+		Index:         finalStep.Index,
+		Name:          finalStep.Name,
+		Domain:        finalStep.Domain,
+		Operator:      "Gelu",
+		Opset:         finalStep.Opset,
+		SchemaVersion: finalStep.SchemaVersion,
+		Inputs:        []int{xIdx},
+		Outputs:       finalStep.Outputs,
+		Approximate:   "tanh",
+	}
+	return true
+}
+
+// fuseConsecutiveTransposesAndCasts eliminates redundant Cast ops, composes
+// consecutive Transpose->Transpose pairs (canceling identity pairs), and
+// collapses the 4-op DINOv2 window-unpartition pattern
+// Reshape([a,b,c,d,e]) -> Transpose([0,2,1,3,4]) -> Reshape([1,a*c,b*d,e]) -> Transpose([0,3,1,2])
+// into a single 5D Transpose([4,0,2,1,3]) -> Reshape([1,e,a*c,b*d]).
+func (o *graphOptimizer) fuseConsecutiveTransposesAndCasts() error {
+	consumers, producerPos, singleConsumerPos, err := o.buildStepGraphIndex()
+	if err != nil {
+		return err
+	}
+
+	// 1. Collapse consecutive Cast(x, to=T1) -> Cast(y, to=T2) when T1 == x.DataType (redundant first Cast).
+	for pos := range o.plan.steps {
+		if err = o.ctx.Err(); err != nil {
+			return err
+		}
+		if o.eliminated[pos] {
+			continue
+		}
+		step := o.plan.steps[pos]
+		if step.Operator == "Cast" && len(step.Inputs) == 1 && len(step.Outputs) == 1 && step.Inputs[0] >= 0 && step.Outputs[0] >= 0 {
+			midIdx := step.Inputs[0]
+			prevPos, ok := o.canEliminateIntermediate(midIdx, 1, consumers, producerPos)
+			if !ok {
+				continue
+			}
+			prev := o.plan.steps[prevPos]
+			if prev.Operator == "Cast" && len(prev.Inputs) == 1 && prev.Inputs[0] >= 0 {
+				srcIdx := prev.Inputs[0]
+				if srcInfo := o.plan.values[srcIdx].Info; srcInfo.DataType != Invalid && srcInfo.DataType == prev.CastTo {
+					o.eliminated[prevPos] = true
+					o.plan.steps[pos].Inputs = []int{srcIdx}
+				}
+			}
+		}
+	}
+
+	// 2. Compose consecutive single-consumer Transpose -> Transpose.
+	for pos := range o.plan.steps {
+		if err = o.ctx.Err(); err != nil {
+			return err
+		}
+		if o.eliminated[pos] {
+			continue
+		}
+		o.rewriteInputs(pos)
+		step := o.plan.steps[pos]
+		if step.Operator != "Transpose" || len(step.Inputs) != 1 || len(step.Outputs) != 1 || step.Inputs[0] < 0 || step.Outputs[0] < 0 {
+			continue
+		}
+		midIdx, outIdx := step.Inputs[0], step.Outputs[0]
+		prevPos, ok := o.canEliminateIntermediate(midIdx, 1, consumers, producerPos)
+		if !ok {
+			continue
+		}
+		prevStep := o.plan.steps[prevPos]
+		if prevStep.Operator != "Transpose" || len(prevStep.Inputs) != 1 || prevStep.Inputs[0] < 0 {
+			continue
+		}
+		srcIdx := prevStep.Inputs[0]
+		srcInfo := o.plan.values[srcIdx].Info
+		if !srcInfo.ShapeKnown {
+			continue
+		}
+		rank := len(srcInfo.Dimensions)
+		p1 := prevStep.Permutation
+		if !prevStep.PermutationSet {
+			p1 = operators.ReversePermutation(rank)
+		}
+		p2 := step.Permutation
+		if !step.PermutationSet {
+			p2 = operators.ReversePermutation(rank)
+		}
+		if operators.ValidatePermutation(p1, rank) != nil || operators.ValidatePermutation(p2, rank) != nil {
+			continue
+		}
+		// Preserve trailing last-2-axis swap Transpose feeding a MatMul right operand
+		// so CPU/GPU Transpose+MatMul & SDPA K-transpose-skip fusion can absorb it at zero cost.
+		if rank >= 2 && p2[rank-2] == int64(rank-1) && p2[rank-1] == int64(rank-2) && consumers[outIdx] == 1 {
+			isPureLast2Swap := true
+			for a := 0; a < rank-2; a++ {
+				if p2[a] != int64(a) {
+					isPureLast2Swap = false
+					break
+				}
+			}
+			if isPureLast2Swap {
+				if cPos := singleConsumerPos[outIdx]; cPos >= 0 && !o.eliminated[cPos] {
+					cStep := o.plan.steps[cPos]
+					if cStep.Operator == "MatMul" && len(cStep.Inputs) == 2 && cStep.Inputs[1] == outIdx {
+						continue
+					}
+				}
+			}
+		}
+		composed := make([]int64, rank)
+		isIdentity := true
+		for i := range rank {
+			composed[i] = p1[p2[i]]
+			if composed[i] != int64(i) {
+				isIdentity = false
+			}
+		}
+		if isIdentity && o.canBypassOutput(srcIdx, outIdx) {
+			o.eliminated[prevPos] = true
+			root := o.resolveAlias(srcIdx)
+			o.aliases[outIdx] = root
+			if !o.isOutput[outIdx] {
+				o.eliminated[pos] = true
+			} else {
+				o.plan.steps[pos] = operators.Step{
+					Index:         step.Index,
+					Name:          step.Name,
+					Domain:        step.Domain,
+					Operator:      "Identity",
+					Opset:         step.Opset,
+					SchemaVersion: step.SchemaVersion,
+					Inputs:        []int{root},
+					Outputs:       []int{outIdx},
+				}
+			}
+			continue
+		}
+		o.eliminated[prevPos] = true
+		o.plan.steps[pos].Inputs = []int{srcIdx}
+		o.plan.steps[pos].Permutation = composed
+		o.plan.steps[pos].PermutationSet = true
+	}
+
+	// 3. Collapse DINOv2 window unpartition:
+	// t1: Transpose(x [a,b,c,d,e], [0,2,1,3,4]) -> [a,c,b,d,e]
+	// r1: Reshape(t1, [1, a*c, b*d, e])
+	// t2: Transpose(r1, [0,3,1,2]) -> [1, e, a*c, b*d]
+	// ==> t1': Transpose(x, [4,0,2,1,3]) -> [e,a,c,b,d]
+	// ==> r1': Reshape(t1', [1, e, a*c, b*d]) (eliminates t2!)
+	for t1Pos := range o.plan.steps {
+		if err = o.ctx.Err(); err != nil {
+			return err
+		}
+		if o.eliminated[t1Pos] {
+			continue
+		}
+		o.rewriteInputs(t1Pos)
+		t1 := o.plan.steps[t1Pos]
+		if t1.Operator != "Transpose" || !t1.PermutationSet || !slices.Equal(t1.Permutation, []int64{0, 2, 1, 3, 4}) ||
+			len(t1.Inputs) != 1 || len(t1.Outputs) != 1 || t1.Inputs[0] < 0 || t1.Outputs[0] < 0 {
+			continue
+		}
+		xIdx := t1.Inputs[0]
+		xShape, xConcrete := concreteFixedShape(o.plan.values[xIdx].Info)
+		if !xConcrete || len(xShape) != 5 {
+			continue
+		}
+		a, b, c, d, e := xShape[0], xShape[1], xShape[2], xShape[3], xShape[4]
+		t1Out := t1.Outputs[0]
+		if o.isOutput[t1Out] || consumers[t1Out] != 1 || o.aliases[t1Out] != t1Out {
+			continue
+		}
+		r1Pos := singleConsumerPos[t1Out]
+		if r1Pos < 0 || o.eliminated[r1Pos] {
+			continue
+		}
+		r1 := o.plan.steps[r1Pos]
+		if r1.Operator != "Reshape" || len(r1.Inputs) != 2 || r1.Inputs[0] != t1Out || r1.Inputs[1] < 0 || len(r1.Outputs) != 1 || r1.Outputs[0] < 0 {
+			continue
+		}
+		r1Out := r1.Outputs[0]
+		r1Shape, r1Concrete := concreteFixedShape(o.plan.values[r1Out].Info)
+		if !r1Concrete || len(r1Shape) != 4 || r1Shape[0] != 1 || r1Shape[1] != a*c || r1Shape[2] != b*d || r1Shape[3] != e {
+			continue
+		}
+		if o.isOutput[r1Out] || consumers[r1Out] != 1 || o.aliases[r1Out] != r1Out {
+			continue
+		}
+		t2Pos := singleConsumerPos[r1Out]
+		if t2Pos < 0 || o.eliminated[t2Pos] {
+			continue
+		}
+		t2 := o.plan.steps[t2Pos]
+		if t2.Operator != "Transpose" || !t2.PermutationSet || !slices.Equal(t2.Permutation, []int64{0, 3, 1, 2}) ||
+			len(t2.Inputs) != 1 || t2.Inputs[0] != r1Out || len(t2.Outputs) != 1 || t2.Outputs[0] < 0 {
+			continue
+		}
+		if len(o.plan.values[t1Out].Declarations) > 0 || len(o.plan.values[r1Out].Declarations) > 0 {
+			continue
+		}
+		shapeT, shapeErr := tensor.FromInt64([]int64{4}, []int64{1, e, a * c, b * d})
+		if shapeErr != nil {
+			continue
+		}
+		shapeConst := graph.NewConstant(t2.Name+"_fused_unpart_shape", shapeT)
+		// Append a new constant value slot for the fused reshape target.
+		newShapeValIdx := len(o.plan.values)
+		o.plan.values = append(o.plan.values, operators.Value{
+			Name:     t2.Name + "_fused_unpart_shape",
+			Producer: -1,
+			Default:  shapeConst,
+			Info: graph.ValueInfo{
+				DataType:   Int64,
+				ShapeKnown: true,
+				Dimensions: []graph.Dimension{{Kind: graph.FixedDimension, Value: 4}},
+			},
+		})
+		o.constants = append(o.constants, shapeConst)
+		o.isOutput = append(o.isOutput, false)
+		o.aliases = append(o.aliases, newShapeValIdx)
+		o.origConsumers = append(o.origConsumers, 1)
+
+		// Rewrite t1 to Transpose([4,0,2,1,3]), update t1Out info, eliminate r1, rewrite t2 to Reshape(t1Out, [1,e,a*c,b*d]).
+		o.plan.steps[t1Pos].Permutation = []int64{4, 0, 2, 1, 3}
+		o.plan.values[t1Out].Info = graph.ValueInfo{
+			DataType:   o.plan.values[xIdx].Info.DataType,
+			ShapeKnown: true,
+			Dimensions: []graph.Dimension{
+				{Kind: graph.FixedDimension, Value: e},
+				{Kind: graph.FixedDimension, Value: a},
+				{Kind: graph.FixedDimension, Value: c},
+				{Kind: graph.FixedDimension, Value: b},
+				{Kind: graph.FixedDimension, Value: d},
+			},
+		}
+		o.eliminated[r1Pos] = true
+		o.plan.steps[t2Pos] = operators.Step{
+			Index:         t2.Index,
+			Name:          t2.Name,
+			Domain:        t2.Domain,
+			Operator:      "Reshape",
+			Opset:         r1.Opset,
+			SchemaVersion: r1.SchemaVersion,
+			Inputs:        []int{t1Out, newShapeValIdx},
+			Outputs:       t2.Outputs,
+		}
+	}
+
+	// Final rewrite of inputs in case any aliases were created above.
+	for pos := range o.plan.steps {
+		if !o.eliminated[pos] {
+			o.rewriteInputs(pos)
+		}
+	}
+	return nil
 }
 
 func (o *graphOptimizer) fuseLayerNorm() (err error) {

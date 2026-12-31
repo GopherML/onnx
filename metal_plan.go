@@ -81,11 +81,25 @@ func newMetalPlanWithDevice(
 	p.fusedSDPAFinal = make(map[int]int)
 	p.fusedSDPATransposeSkip = make(map[int]int)
 	p.fusedSDPATransposeRewrite = make(map[int][]int64)
+	p.fusedSDPAPreSkip = make(map[int]int)
 	p.fusedLinear = make(map[int]fusedLinearInfo)
 	p.fusedLinearSkip = make(map[int]int)
 	p.fusedLinearFinal = make(map[int]int)
 	p.fusedAddLN = make(map[int]fusedAddLNInfo)
 	p.fusedAddLNFinal = make(map[int]int)
+	p.fusedLayerScale = make(map[int]fusedLayerScaleInfo)
+	p.fusedLayerScaleSkip = make(map[int]int)
+	p.fusedLayerScaleFinal = make(map[int]int)
+	p.fusedSplitQKV = make(map[int]fusedSplitQKVInfo)
+	p.fusedSplitQKVSkip = make(map[int]int)
+	p.fusedSplitQKVFinal = make(map[int]fusedSplitQKVOut)
+	p.fusedGridSample = make(map[int]fusedGridSampleInfo)
+	p.fusedGridSampleSkip = make(map[int]int)
+	p.fusedGridSampleFinal = make(map[int]int)
+	p.fusedGridSampleAffineSkip = make(map[int]int)
+	p.fusedInvSigAddSig = make(map[int]fusedInvSigAddSigInfo)
+	p.fusedInvSigAddSigSkip = make(map[int]int)
+	p.fusedInvSigAddSigFinal = make(map[int]int)
 	p.fusedQDQSkip = make(map[int]fusedQDQInfo)
 	p.fusedQDQFinal = make(map[int]fusedQDQInfo)
 	p.dynQuantSteps = make(map[int]bool)
@@ -153,11 +167,25 @@ type metalPlan struct {
 	fusedSDPAFinal            map[int]int
 	fusedSDPATransposeSkip    map[int]int
 	fusedSDPATransposeRewrite map[int][]int64
+	fusedSDPAPreSkip          map[int]int
 	fusedLinear               map[int]fusedLinearInfo
 	fusedLinearSkip           map[int]int
 	fusedLinearFinal          map[int]int
 	fusedAddLN                map[int]fusedAddLNInfo
 	fusedAddLNFinal           map[int]int
+	fusedLayerScale           map[int]fusedLayerScaleInfo
+	fusedLayerScaleSkip       map[int]int
+	fusedLayerScaleFinal      map[int]int
+	fusedSplitQKV             map[int]fusedSplitQKVInfo
+	fusedSplitQKVSkip         map[int]int
+	fusedSplitQKVFinal        map[int]fusedSplitQKVOut
+	fusedGridSample           map[int]fusedGridSampleInfo
+	fusedGridSampleSkip       map[int]int
+	fusedGridSampleFinal      map[int]int
+	fusedGridSampleAffineSkip map[int]int
+	fusedInvSigAddSig         map[int]fusedInvSigAddSigInfo
+	fusedInvSigAddSigSkip     map[int]int
+	fusedInvSigAddSigFinal    map[int]int
 	fusedQDQSkip              map[int]fusedQDQInfo
 	fusedQDQFinal             map[int]fusedQDQInfo
 	dynQuantSteps             map[int]bool
@@ -227,7 +255,7 @@ func (p *metalPlan) uploadConstants(
 			return err
 		}
 
-		if constant != nil && constant.Rank() == 0 {
+		if constant != nil && (constant.Rank() == 0 || (constant.Rank() == 1 && constant.Len() == 1)) {
 			var vals []float32
 			if vals, err = constant.Float32Values(); err != nil {
 				return fmt.Errorf("read scalar constant %q: %w", values[index].Name, err)
@@ -1064,6 +1092,17 @@ func (p *metalPlan) close() (err error) {
 		}
 
 		delete(p.fusedGatherDQSkip, index)
+	}
+
+	for index, info := range p.fusedSplitQKV {
+		if info.bias != nil {
+			err = errors.Join(err, info.bias.Close())
+		}
+		if info.biasF32 != nil && info.biasF32 != info.bias {
+			err = errors.Join(err, info.biasF32.Close())
+		}
+
+		delete(p.fusedSplitQKV, index)
 	}
 
 	if p.ownedDevice && p.device != nil {

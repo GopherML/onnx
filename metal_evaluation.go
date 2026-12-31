@@ -64,10 +64,18 @@ func (m *metalEvaluation) reset(ctx context.Context, plan *metalPlan, cache *met
 	clear(m.fusedConvActRan)
 	clear(m.fusedLNOut)
 	clear(m.fusedSDPAHeld)
+	clear(m.fusedSDPAOut)
 	clear(m.fusedQDQActive)
 	clear(m.fusedGatherDQOut)
 	clear(m.fusedLinearOut)
 	clear(m.fusedAddLNOut)
+	clear(m.fusedLayerScaleOut)
+	clear(m.fusedLayerScaleResOut)
+	clear(m.fusedSplitQKVOut)
+	clear(m.fusedGridSampleHeld)
+	clear(m.fusedGridSampleOut)
+	clear(m.fusedInvSigHeld)
+	clear(m.fusedInvSigOut)
 	clear(m.deferredTransposes)
 	m.shapeMemoCache = nil
 	m.shapeMemoKey = ""
@@ -90,42 +98,50 @@ type deferredTranspose struct {
 // metalEvaluation tracks resident Metal tensors and batches consecutive
 // GPU-supported operators into one gpu.Scope during a single Session.Run.
 type metalEvaluation struct {
-	ctx                context.Context
-	plan               *metalPlan
-	cache              *metalCache
-	scope              *gpu.Scope
-	values             []*gpu.Tensor
-	roots              []*gpu.Tensor
-	shapes             [][]int64
-	int32AsFloat32     []bool
-	int32AsInt32       []bool
-	int64AsFloat32     []bool
-	int64AsInt32       []bool
-	boolAsFloat32      []bool
-	boolAsInt32        []bool
-	dynQuantShifted    []bool
-	refs               map[*gpu.Tensor]int
-	scopeLeased        map[*gpu.Tensor]bool
-	views              []*gpu.Tensor
-	scopeOwnedViews    map[*gpu.Tensor]struct{}
-	parent             *metalEvaluation
-	foldedConvRan      map[int]bool
-	fusedConvActRan    map[int]bool
-	fusedLNOut         map[int]fusedLNResult
-	fusedSDPAHeld      map[int]*fusedSDPAHeld
-	fusedQDQActive     map[int]bool
-	fusedGatherDQOut   map[int]fusedGatherDQResult
-	fusedLinearOut     map[int]fusedLNResult
-	fusedAddLNOut      map[int]fusedLNResult
-	deferredTransposes map[int]deferredTranspose
-	shapeMemoCache     *shapeMemoCache
-	shapeMemoKey       string
-	shapeMemoHit       bool
-	shapeMemoRecording bool
-	shapeMemoPending   *shapeMemoEntry
-	stepPosition       int
-	stats              SessionGPUStats
-	testOps            *metalTestOps
+	ctx                   context.Context
+	plan                  *metalPlan
+	cache                 *metalCache
+	scope                 *gpu.Scope
+	values                []*gpu.Tensor
+	roots                 []*gpu.Tensor
+	shapes                [][]int64
+	int32AsFloat32        []bool
+	int32AsInt32          []bool
+	int64AsFloat32        []bool
+	int64AsInt32          []bool
+	boolAsFloat32         []bool
+	boolAsInt32           []bool
+	dynQuantShifted       []bool
+	refs                  map[*gpu.Tensor]int
+	scopeLeased           map[*gpu.Tensor]bool
+	views                 []*gpu.Tensor
+	scopeOwnedViews       map[*gpu.Tensor]struct{}
+	parent                *metalEvaluation
+	foldedConvRan         map[int]bool
+	fusedConvActRan       map[int]bool
+	fusedLNOut            map[int]fusedLNResult
+	fusedSDPAHeld         map[int]*fusedSDPAHeld
+	fusedSDPAOut          map[int]fusedLNResult
+	fusedQDQActive        map[int]bool
+	fusedGatherDQOut      map[int]fusedGatherDQResult
+	fusedLinearOut        map[int]fusedLNResult
+	fusedAddLNOut         map[int]fusedLNResult
+	fusedLayerScaleOut    map[int]fusedLNResult
+	fusedLayerScaleResOut map[int]fusedLNResult
+	fusedSplitQKVOut      map[int]*fusedSplitQKVResult
+	fusedGridSampleHeld   map[int]*fusedGridSampleHeld
+	fusedGridSampleOut    map[int]fusedLNResult
+	fusedInvSigHeld       map[int]*fusedInvSigHeld
+	fusedInvSigOut        map[int]fusedLNResult
+	deferredTransposes    map[int]deferredTranspose
+	shapeMemoCache        *shapeMemoCache
+	shapeMemoKey          string
+	shapeMemoHit          bool
+	shapeMemoRecording    bool
+	shapeMemoPending      *shapeMemoEntry
+	stepPosition          int
+	stats                 SessionGPUStats
+	testOps               *metalTestOps
 }
 
 // metalTestOps is an optional package-internal seam used only by non-Metal
@@ -303,6 +319,29 @@ func (m *metalEvaluation) tryStep(e *evaluation, step operators.Step) (handled b
 	}
 
 	// Phase B fused ScaledDotProductAttention dispatch.
+	if _, ok := m.plan.fusedSDPAPreSkip[step.Index]; ok {
+		inIdx := step.Inputs[0]
+		if _, isScalar := m.plan.scalarFloat32Constants[inIdx]; isScalar && len(step.Inputs) > 1 {
+			inIdx = step.Inputs[1]
+		}
+		outIdx := step.Outputs[0]
+		inType, inShape := m.valueMeta(e, inIdx)
+		if inType == Float32 && (len(inShape) == 3 || len(inShape) == 4) && validGPUShape(inShape) {
+			var src *gpu.Tensor
+			if src, err = m.ensureDeviceInput(e, inIdx); err != nil {
+				return true, err
+			}
+			root := m.roots[inIdx]
+			if root != nil {
+				m.refs[root]++
+			}
+			m.values[outIdx] = src
+			m.roots[outIdx] = root
+			m.shapes[outIdx] = slices.Clone(inShape)
+			return true, nil
+		}
+	}
+
 	if _, ok := m.plan.fusedSDPATransposeSkip[step.Index]; ok {
 		inIdx := step.Inputs[0]
 		outIdx := step.Outputs[0]
@@ -333,7 +372,14 @@ func (m *metalEvaluation) tryStep(e *evaluation, step operators.Step) (handled b
 
 	if mm1Idx, ok := m.plan.fusedSDPASkip[step.Index]; ok {
 		if m.fusedSDPAHeld != nil && m.fusedSDPAHeld[mm1Idx] != nil {
-			if err = m.handleFusedSDPASkipStep(e, step, mm1Idx, m.plan.fusedSDPA[mm1Idx]); err != nil {
+			info := m.plan.fusedSDPA[mm1Idx]
+			if info.transposeOut && step.Index == info.mm2StepIndex {
+				if err = m.runFusedSDPATransposeOut(e, mm1Idx, info); err != nil {
+					return true, err
+				}
+				return true, nil
+			}
+			if err = m.handleFusedSDPASkipStep(e, step, mm1Idx, info); err != nil {
 				return true, err
 			}
 
@@ -342,6 +388,12 @@ func (m *metalEvaluation) tryStep(e *evaluation, step operators.Step) (handled b
 	}
 
 	if mm1Idx, ok := m.plan.fusedSDPAFinal[step.Index]; ok {
+		if m.fusedSDPAOut != nil {
+			if res, ran := m.fusedSDPAOut[mm1Idx]; ran {
+				delete(m.fusedSDPAOut, mm1Idx)
+				return true, m.publishGPUValue(e, step.Outputs[0], res.tensor, res.root, res.shape)
+			}
+		}
 		if m.fusedSDPAHeld != nil && m.fusedSDPAHeld[mm1Idx] != nil {
 			return true, m.finishFusedSDPA(e, step, mm1Idx, m.plan.fusedSDPA[mm1Idx])
 		}
@@ -407,6 +459,141 @@ func (m *metalEvaluation) tryStep(e *evaluation, step operators.Step) (handled b
 				return true, m.publishGPUValueRecord(e, step.Outputs[0], res.tensor, res.root, res.shape)
 			}
 
+			return true, m.publishGPUValue(e, step.Outputs[0], res.tensor, res.root, res.shape)
+		}
+	}
+
+	// Phase B v0.21.0 fused SplitQKVTranspose4D dispatch.
+	if info, ok := m.plan.fusedSplitQKV[step.Index]; ok {
+		if handled, err = m.tryFusedSplitQKVStart(e, step, info); handled || err != nil {
+			return handled, err
+		}
+	}
+	if splitIdx, ok := m.plan.fusedSplitQKVSkip[step.Index]; ok {
+		if m.fusedSplitQKVOut != nil && m.fusedSplitQKVOut[splitIdx] != nil {
+			return true, nil
+		}
+	}
+	if outInfo, ok := m.plan.fusedSplitQKVFinal[step.Index]; ok {
+		if res := m.fusedSplitQKVOut[outInfo.splitStepIndex]; res != nil {
+			b := outInfo.branch
+			ten, root := res.tensors[b], res.roots[b]
+			res.tensors[b], res.roots[b] = nil, nil
+			if res.tensors[0] == nil && res.tensors[1] == nil && res.tensors[2] == nil {
+				delete(m.fusedSplitQKVOut, outInfo.splitStepIndex)
+			}
+			outShape := slices.Clone(res.shape)
+			if _, isSDPARewrite := m.plan.fusedSDPATransposeRewrite[step.Index]; isSDPARewrite {
+				outIdx := step.Outputs[0]
+				m.values[outIdx] = ten
+				m.roots[outIdx] = root
+				m.shapes[outIdx] = outShape
+				if step.Index == m.plan.fusedSplitQKV[outInfo.splitStepIndex].firstFinalStep {
+					m.stats.DeviceOps++
+				}
+				return true, nil
+			}
+			if step.Index == m.plan.fusedSplitQKV[outInfo.splitStepIndex].firstFinalStep {
+				return true, m.publishGPUValue(e, step.Outputs[0], ten, root, outShape)
+			}
+			return true, m.publishGPUValueRecord(e, step.Outputs[0], ten, root, outShape)
+		}
+	}
+
+	// Phase B v0.21.0 fused LayerScale (ChannelScaleResidualAdd / ChannelScaleAddLayerNorm) dispatch.
+	if info, ok := m.plan.fusedLayerScale[step.Index]; ok {
+		if handled, err = m.tryFusedLayerScaleStart(e, step, info); handled || err != nil {
+			return handled, err
+		}
+	}
+	if mulIdx, ok := m.plan.fusedLayerScaleSkip[step.Index]; ok {
+		if _, ran := m.fusedLayerScaleOut[mulIdx]; ran {
+			if resOut, hasRes := m.fusedLayerScaleResOut[mulIdx]; hasRes {
+				delete(m.fusedLayerScaleResOut, mulIdx)
+				return true, m.publishGPUValueRecord(e, step.Outputs[0], resOut.tensor, resOut.root, resOut.shape)
+			}
+			return true, nil
+		}
+	}
+	if mulIdx, ok := m.plan.fusedLayerScaleFinal[step.Index]; ok {
+		if res, ran := m.fusedLayerScaleOut[mulIdx]; ran {
+			delete(m.fusedLayerScaleOut, mulIdx)
+			return true, m.publishGPUValue(e, step.Outputs[0], res.tensor, res.root, res.shape)
+		}
+	}
+
+	// Phase B v0.21.0 fused GridSample2DWeightedReduce dispatch.
+	if _, ok := m.plan.fusedGridSampleAffineSkip[step.Index]; ok {
+		inIdx := step.Inputs[0]
+		if _, isScalar := m.plan.scalarFloat32Constants[inIdx]; isScalar && len(step.Inputs) > 1 {
+			inIdx = step.Inputs[1]
+		}
+		outIdx := step.Outputs[0]
+		inType, inShape := m.valueMeta(e, inIdx)
+		if inType == Float32 && validGPUShape(inShape) {
+			var src *gpu.Tensor
+			if src, err = m.ensureDeviceInput(e, inIdx); err != nil {
+				return true, err
+			}
+			root := m.roots[inIdx]
+			if root != nil {
+				m.refs[root]++
+			}
+			m.values[outIdx] = src
+			m.roots[outIdx] = root
+			m.shapes[outIdx] = slices.Clone(inShape)
+			return true, nil
+		}
+	}
+	if info, ok := m.plan.fusedGridSample[step.Index]; ok {
+		if handled, err = m.tryFusedGridSampleStart(e, step, info); handled || err != nil {
+			return handled, err
+		}
+	}
+	if gsIdx, ok := m.plan.fusedGridSampleSkip[step.Index]; ok {
+		if m.fusedGridSampleHeld != nil && m.fusedGridSampleHeld[gsIdx] != nil {
+			info := m.plan.fusedGridSample[gsIdx]
+			if step.Index == info.mulStepIndex {
+				if err = m.runFusedGridSample(e, gsIdx, info); err != nil {
+					return true, err
+				}
+			}
+			return true, nil
+		}
+		if _, ran := m.fusedGridSampleOut[gsIdx]; ran {
+			return true, nil
+		}
+	}
+	if gsIdx, ok := m.plan.fusedGridSampleFinal[step.Index]; ok {
+		if res, ran := m.fusedGridSampleOut[gsIdx]; ran {
+			delete(m.fusedGridSampleOut, gsIdx)
+			return true, m.publishGPUValue(e, step.Outputs[0], res.tensor, res.root, res.shape)
+		}
+	}
+
+	// Phase B v0.21.0 fused InverseSigmoidAddSigmoid dispatch.
+	if info, ok := m.plan.fusedInvSigAddSig[step.Index]; ok {
+		if handled, err = m.tryFusedInvSigStart(e, step, info); handled || err != nil {
+			return handled, err
+		}
+	}
+	if clipIdx, ok := m.plan.fusedInvSigAddSigSkip[step.Index]; ok {
+		if m.fusedInvSigHeld != nil && m.fusedInvSigHeld[clipIdx] != nil {
+			info := m.plan.fusedInvSigAddSig[clipIdx]
+			if step.Index == info.addStepIndex {
+				if err = m.runFusedInvSig(e, clipIdx, info); err != nil {
+					return true, err
+				}
+			}
+			return true, nil
+		}
+		if _, ran := m.fusedInvSigOut[clipIdx]; ran {
+			return true, nil
+		}
+	}
+	if clipIdx, ok := m.plan.fusedInvSigAddSigFinal[step.Index]; ok {
+		if res, ran := m.fusedInvSigOut[clipIdx]; ran {
+			delete(m.fusedInvSigOut, clipIdx)
 			return true, m.publishGPUValue(e, step.Outputs[0], res.tensor, res.root, res.shape)
 		}
 	}
@@ -2589,6 +2776,18 @@ func (m *metalEvaluation) tryTranspose(e *evaluation, step operators.Step) (hand
 		return true, err
 	}
 
+	// Zero-copy view when Transpose only permutes size-1 axes on an already GPU-resident tensor.
+	if !isSDPARewrite && !isInt64AsInt32 && m.values[inIdx] != nil && isIdentityTransposeForShape(inShape, rawPerm) {
+		var view *gpu.Tensor
+		if slices.Equal(m.values[inIdx].Shape(), outShape) {
+			view = m.values[inIdx]
+		} else if view, err = m.scopeValueView(m.values[inIdx], outShape); err != nil {
+			return true, fmt.Errorf("create Metal identity Transpose view: %w", err)
+		}
+		m.bindAlias(step.Outputs[0], inIdx)
+		return true, m.publishGPUValueRecord(e, step.Outputs[0], view, m.roots[step.Outputs[0]], outShape)
+	}
+
 	perm := make([]int, len(rawPerm))
 	for i, axis := range rawPerm {
 		perm[i] = int(axis)
@@ -3102,6 +3301,18 @@ func (m *metalEvaluation) tryGather(e *evaluation, step operators.Step) (handled
 
 	if err = m.validateAndReserve(e, outShape); err != nil {
 		return true, err
+	}
+
+	// Zero-copy squeeze view when Gathering scalar index 0 on a size-1 axis of a GPU-resident tensor.
+	if axisDim == 1 && len(normIndices) == 1 && normIndices[0] == 0 && !isDataInt32 && m.values[dataIdx] != nil {
+		var view *gpu.Tensor
+		if slices.Equal(m.values[dataIdx].Shape(), outShape) {
+			view = m.values[dataIdx]
+		} else if view, err = m.scopeValueView(m.values[dataIdx], outShape); err != nil {
+			return true, fmt.Errorf("create Metal size-1 Gather view: %w", err)
+		}
+		m.bindAlias(step.Outputs[0], dataIdx)
+		return true, m.publishGPUValueRecord(e, step.Outputs[0], view, m.roots[step.Outputs[0]], outShape)
 	}
 
 	var (
@@ -5744,6 +5955,7 @@ func (m *metalEvaluation) trySlice(e *evaluation, step operators.Step) (handled 
 		target = gpu.Float32
 	}
 
+	wasAlreadyResident := m.values[dataIdx] != nil
 	if input, err = m.ensureDeviceInput(e, dataIdx); err != nil {
 		return true, err
 	}
@@ -5753,6 +5965,14 @@ func (m *metalEvaluation) trySlice(e *evaluation, step operators.Step) (handled 
 	}
 
 	defer m.releaseBuffer(inputTmpRoot)
+
+	// Zero-copy alias for identity Slice (full extent, step=1) when already GPU-resident with matching dtype.
+	if len(activeAxes) == 0 && wasAlreadyResident && inputTmpRoot == nil &&
+		!isInt64AsInt32 && !isBoolAsInt32 && !isInt64AsFloat32 {
+		m.bindAlias(step.Outputs[0], dataIdx)
+		return true, m.publishGPUValueRecord(e, step.Outputs[0], input, m.roots[step.Outputs[0]], outShape)
+	}
+
 	if dst, dstRoot, err = m.acquireBufferForDType(target, outShape); err != nil {
 		return true, fmt.Errorf("allocate Metal Slice destination: %w", err)
 	}
@@ -6285,6 +6505,72 @@ func (m *metalEvaluation) promoteScopeViews() (err error) {
 			}
 
 			cur.fusedAddLNOut[idx] = res
+		}
+
+		for idx, res := range cur.fusedSDPAOut {
+			if res.tensor, err = m.promoteScopeView(res.tensor); err != nil {
+				return err
+			}
+			cur.fusedSDPAOut[idx] = res
+		}
+
+		for idx, res := range cur.fusedLayerScaleOut {
+			if res.tensor, err = m.promoteScopeView(res.tensor); err != nil {
+				return err
+			}
+			cur.fusedLayerScaleOut[idx] = res
+		}
+		for idx, res := range cur.fusedLayerScaleResOut {
+			if res.tensor, err = m.promoteScopeView(res.tensor); err != nil {
+				return err
+			}
+			cur.fusedLayerScaleResOut[idx] = res
+		}
+		for idx, res := range cur.fusedSplitQKVOut {
+			if res == nil {
+				continue
+			}
+			for b := range 3 {
+				if res.tensors[b] != nil {
+					if res.tensors[b], err = m.promoteScopeView(res.tensors[b]); err != nil {
+						return err
+					}
+				}
+			}
+			cur.fusedSplitQKVOut[idx] = res
+		}
+		for idx, held := range cur.fusedGridSampleHeld {
+			if held == nil {
+				continue
+			}
+			if held.input, err = m.promoteScopeView(held.input); err != nil {
+				return err
+			}
+			if held.grid, err = m.promoteScopeView(held.grid); err != nil {
+				return err
+			}
+			cur.fusedGridSampleHeld[idx] = held
+		}
+		for idx, held := range cur.fusedInvSigHeld {
+			if held == nil {
+				continue
+			}
+			if held.ref, err = m.promoteScopeView(held.ref); err != nil {
+				return err
+			}
+			cur.fusedInvSigHeld[idx] = held
+		}
+		for idx, res := range cur.fusedGridSampleOut {
+			if res.tensor, err = m.promoteScopeView(res.tensor); err != nil {
+				return err
+			}
+			cur.fusedGridSampleOut[idx] = res
+		}
+		for idx, res := range cur.fusedInvSigOut {
+			if res.tensor, err = m.promoteScopeView(res.tensor); err != nil {
+				return err
+			}
+			cur.fusedInvSigOut[idx] = res
 		}
 
 		for idx, dt := range cur.deferredTransposes {
@@ -7088,11 +7374,17 @@ func (m *metalEvaluation) close() (err error) {
 		m.releaseFusedSDPAHeld(held)
 		delete(m.fusedSDPAHeld, idx)
 	}
+	for idx, res := range m.fusedSDPAOut {
+		m.releaseBuffer(res.root)
+		delete(m.fusedSDPAOut, idx)
+	}
 
 	for idx, res := range m.fusedGatherDQOut {
 		m.releaseBuffer(res.root)
 		delete(m.fusedGatherDQOut, idx)
 	}
+
+	m.releasePendingV021Fusions(m)
 
 	for buf := range m.refs {
 		delete(m.refs, buf)
@@ -7181,11 +7473,17 @@ func (m *metalEvaluation) tryIf(e *evaluation, step operators.Step) (handled boo
 			m.releaseFusedSDPAHeld(held)
 			delete(subMetal.fusedSDPAHeld, idx)
 		}
+		for idx, res := range subMetal.fusedSDPAOut {
+			m.releaseBuffer(res.root)
+			delete(subMetal.fusedSDPAOut, idx)
+		}
 
 		for idx, res := range subMetal.fusedGatherDQOut {
 			m.releaseBuffer(res.root)
 			delete(subMetal.fusedGatherDQOut, idx)
 		}
+
+		m.releasePendingV021Fusions(&subMetal)
 
 		for idx, root := range subMetal.roots {
 			if root != nil {
