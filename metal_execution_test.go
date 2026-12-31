@@ -848,8 +848,8 @@ func TestMetalUnitOperatorsParity(t *testing.T) {
 		{"softmax_axis_0", "m1/softmax_axis_0", 1},
 		{"softmax_axis_1", "m1/softmax_axis_1", 1},
 		{"matmul_batch", "m1/matmul_batch", 1},
-		{"mlp_initializers", "m1/mlp_initializers", 3},
-		{"residual", "m1/residual", 3},
+		{"mlp_initializers", "m1/mlp_initializers", 2},
+		{"residual", "m1/residual", 2},
 	}
 
 	for index, tt := range tests {
@@ -2620,8 +2620,9 @@ func TestMetalLifetimePoolingMemoryReduction(t *testing.T) {
 		// Before ONNX-06: 26 buffers, 548,864 bytes.
 		// After ONNX-06: 9 buffers (-65.4%), 229,376 bytes (-58.2%).
 		// After Phase B fused SDPA: 7 buffers (-73.1%), 212,992 bytes (-61.2%).
-		if sStats.ActivationBuffers != 7 || sStats.ActivationBytes != 212992 {
-			t.Fatalf("expected 7 pooled buffers / 212992 bytes on Transformer block, got %d / %d", sStats.ActivationBuffers, sStats.ActivationBytes)
+		// After v0.20.0 fused Linear + AddLayerNorm: 6 buffers (-76.9%), 147,456 bytes (-73.1%).
+		if sStats.ActivationBuffers != 6 || sStats.ActivationBytes != 147456 {
+			t.Fatalf("expected 6 pooled buffers / 147456 bytes on Transformer block, got %d / %d", sStats.ActivationBuffers, sStats.ActivationBytes)
 		}
 
 		if sStats.HostFallbackOps != 0 || sStats.ScopeSubmits != 1 {
@@ -3215,7 +3216,7 @@ func TestMetalGeluTransformerBlockParity(t *testing.T) {
 						t.Fatal(statsErr)
 					}
 
-					if sessStats.DeviceOps != 26 || sessStats.HostFallbackOps != 0 || sessStats.ScopeSubmits != 1 || sessStats.HostDownloads != 1 {
+					if sessStats.DeviceOps != 18 || sessStats.HostFallbackOps != 0 || sessStats.ScopeSubmits != 1 || sessStats.HostDownloads != 1 {
 						t.Fatalf("expected 100%% resident 1-Scope opset-20 GELU Transformer block, got %+v", sessStats)
 					}
 
@@ -4104,7 +4105,7 @@ func TestMetalONNX12HybridInterop(t *testing.T) {
 		}
 
 		stats, err := gpuSess.GPUStats()
-		if err != nil || stats.DeviceOps != 6 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
+		if err != nil || stats.DeviceOps != 3 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
 			t.Fatalf("unexpected fused decomposed stats: %+v err=%v", stats, err)
 		}
 
@@ -4377,7 +4378,7 @@ func TestMetalDecomposedTransformerBlockFusion(t *testing.T) {
 			}
 
 			stats, statsErr := gpuSess.GPUStats()
-			if statsErr != nil || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 || stats.DeviceOps != 26 {
+			if statsErr != nil || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 || stats.DeviceOps != 18 {
 				t.Fatalf("unexpected Metal decomposed transformer stats (%s): %+v err=%v", prec.name, stats, statsErr)
 			}
 
@@ -4637,10 +4638,10 @@ func TestMetalONNX16HybridInterop(t *testing.T) {
 			}
 
 			stats, statsErr := gpuSess.GPUStats()
-			// DeviceOps: mm_in, h_shift, expand_bias, cast_i64, cast_f32, pad_reflect, pad_crop, add_cast, add_bias, mm_out, act = 11.
+			// DeviceOps: mm_in, h_shift, expand_bias, cast_i64, cast_f32, pad_reflect, pad_crop, add_cast, add_bias, fused(mm_out+act) = 10.
 			// HostFallbackOps: 0 (cast_i64 now lowered in-scope to GPU Int32 via neuralnetwork v0.41.0; h_shape reads GPU metadata).
 			// ScopeSubmits: 1 (single uninterrupted GPU scope).
-			if statsErr != nil || stats.DeviceOps != 11 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
+			if statsErr != nil || stats.DeviceOps != 10 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 {
 				t.Fatalf("unexpected Metal ONNX-16 hybrid stats (%s): %+v err=%v", prec.name, stats, statsErr)
 			}
 		})

@@ -81,6 +81,11 @@ func newMetalPlanWithDevice(
 	p.fusedSDPAFinal = make(map[int]int)
 	p.fusedSDPATransposeSkip = make(map[int]int)
 	p.fusedSDPATransposeRewrite = make(map[int][]int64)
+	p.fusedLinear = make(map[int]fusedLinearInfo)
+	p.fusedLinearSkip = make(map[int]int)
+	p.fusedLinearFinal = make(map[int]int)
+	p.fusedAddLN = make(map[int]fusedAddLNInfo)
+	p.fusedAddLNFinal = make(map[int]int)
 	p.fusedQDQSkip = make(map[int]fusedQDQInfo)
 	p.fusedQDQFinal = make(map[int]fusedQDQInfo)
 	p.dynQuantSteps = make(map[int]bool)
@@ -148,6 +153,11 @@ type metalPlan struct {
 	fusedSDPAFinal            map[int]int
 	fusedSDPATransposeSkip    map[int]int
 	fusedSDPATransposeRewrite map[int][]int64
+	fusedLinear               map[int]fusedLinearInfo
+	fusedLinearSkip           map[int]int
+	fusedLinearFinal          map[int]int
+	fusedAddLN                map[int]fusedAddLNInfo
+	fusedAddLNFinal           map[int]int
 	fusedQDQSkip              map[int]fusedQDQInfo
 	fusedQDQFinal             map[int]fusedQDQInfo
 	dynQuantSteps             map[int]bool
