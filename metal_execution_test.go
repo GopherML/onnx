@@ -3216,7 +3216,7 @@ func TestMetalGeluTransformerBlockParity(t *testing.T) {
 						t.Fatal(statsErr)
 					}
 
-					if sessStats.DeviceOps != 18 || sessStats.HostFallbackOps != 0 || sessStats.ScopeSubmits != 1 || sessStats.HostDownloads != 1 {
+					if sessStats.DeviceOps != 17 || sessStats.HostFallbackOps != 0 || sessStats.ScopeSubmits != 1 || sessStats.HostDownloads != 1 {
 						t.Fatalf("expected 100%% resident 1-Scope opset-20 GELU Transformer block, got %+v", sessStats)
 					}
 
@@ -4378,7 +4378,7 @@ func TestMetalDecomposedTransformerBlockFusion(t *testing.T) {
 			}
 
 			stats, statsErr := gpuSess.GPUStats()
-			if statsErr != nil || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 || stats.DeviceOps != 18 {
+			if statsErr != nil || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 || stats.DeviceOps != 17 {
 				t.Fatalf("unexpected Metal decomposed transformer stats (%s): %+v err=%v", prec.name, stats, statsErr)
 			}
 

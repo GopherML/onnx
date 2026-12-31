@@ -39,16 +39,19 @@ type fusedSDPAReshapeStep struct {
 }
 
 type fusedSDPAInfo struct {
-	mm1StepIndex int
-	mm2StepIndex int
-	rank         int // 3 ([B*H, S, D]) or 4 ([B, H, S, D])
-	qIndex       int
-	kIndex       int // input to use as K ([...,Sk,D] if kNeedsTrans==false, else [...,D,Sk])
-	kNeedsTrans  bool
-	maskSteps    []fusedSDPAMaskStep
-	reshapeSteps []fusedSDPAReshapeStep
-	vIndex       int
-	scale        float32
+	mm1StepIndex         int
+	mm2StepIndex         int
+	finalStepIndex       int
+	rank                 int // 3 ([B*H, S, D]) or 4 ([B, H, S, D])
+	qIndex               int
+	kIndex               int // input to use as K ([...,Sk,D] if kNeedsTrans==false, else [...,D,Sk])
+	kNeedsTrans          bool
+	transposeOut         bool // true: emit ScaledDotProductAttentionTransposeOut
+	transposeOutPerm2013 bool // true: output shape is [Sq, 1, H, Dv] (B==1)
+	maskSteps            []fusedSDPAMaskStep
+	reshapeSteps         []fusedSDPAReshapeStep
+	vIndex               int
+	scale                float32
 }
 
 type fusedLNResult struct {
@@ -395,9 +398,18 @@ func (p *metalPlan) detectPhaseBFusions(
 	if err = p.detectFusedLayerNormChannelFirst(ctx, values, steps, constants, lifetimes, outputNames); err != nil {
 		return err
 	}
+	if err = p.detectFusedLayerNormChannelFirstTranspose(ctx, values, steps, constants, lifetimes, outputNames); err != nil {
+		return err
+	}
 
 	p.detectFusedSDPA(values, steps, lifetimes, outputNames)
+	if err = p.detectFusedSplitQKV(ctx, values, steps, constants, lifetimes, outputNames); err != nil {
+		return err
+	}
+	p.detectFusedGridSampleWeightedReduce(values, steps, constants, lifetimes, outputNames)
+	p.detectFusedInverseSigmoidAddSigmoid(values, steps, constants, lifetimes, outputNames)
 	p.detectFusedLinear(values, steps, constants, lifetimes, outputNames)
+	p.detectFusedLayerScale(values, steps, constants, lifetimes, outputNames)
 	p.detectFusedAddLayerNorm(values, steps, constants, lifetimes, outputNames)
 	return nil
 }
@@ -406,6 +418,8 @@ func matchMatMulActivation(step operators.Step) (act gpu.MatMulActivation, ok bo
 	switch step.Operator {
 	case "Relu":
 		return gpu.MatMulActivationReLU, true
+	case "Silu":
+		return gpu.MatMulActivationSiLU, true
 	case "Gelu":
 		if step.Approximate == "tanh" {
 			return gpu.MatMulActivationGELUTanh, true
@@ -427,6 +441,62 @@ func (p *metalPlan) stepAlreadyClaimedByPhaseB(stepIdx int) bool {
 	}
 
 	if _, ok := p.fusedSDPAFinal[stepIdx]; ok {
+		return true
+	}
+
+	if _, ok := p.fusedSDPAPreSkip[stepIdx]; ok {
+		return true
+	}
+
+	if _, ok := p.fusedLayerScale[stepIdx]; ok {
+		return true
+	}
+
+	if _, ok := p.fusedLayerScaleSkip[stepIdx]; ok {
+		return true
+	}
+
+	if _, ok := p.fusedLayerScaleFinal[stepIdx]; ok {
+		return true
+	}
+
+	if _, ok := p.fusedSplitQKV[stepIdx]; ok {
+		return true
+	}
+
+	if _, ok := p.fusedSplitQKVSkip[stepIdx]; ok {
+		return true
+	}
+
+	if _, ok := p.fusedSplitQKVFinal[stepIdx]; ok {
+		return true
+	}
+
+	if _, ok := p.fusedGridSample[stepIdx]; ok {
+		return true
+	}
+
+	if _, ok := p.fusedGridSampleSkip[stepIdx]; ok {
+		return true
+	}
+
+	if _, ok := p.fusedGridSampleFinal[stepIdx]; ok {
+		return true
+	}
+
+	if _, ok := p.fusedGridSampleAffineSkip[stepIdx]; ok {
+		return true
+	}
+
+	if _, ok := p.fusedInvSigAddSig[stepIdx]; ok {
+		return true
+	}
+
+	if _, ok := p.fusedInvSigAddSigSkip[stepIdx]; ok {
+		return true
+	}
+
+	if _, ok := p.fusedInvSigAddSigFinal[stepIdx]; ok {
 		return true
 	}
 
@@ -781,6 +851,11 @@ func (p *metalPlan) detectFusedConvActivation(
 			act = gpu.Conv2DActivationReLU
 		case "Silu":
 			act = gpu.Conv2DActivationSiLU
+		case "Gelu":
+			if step.Approximate == "tanh" {
+				continue
+			}
+			act = gpu.Conv2DActivationGELU
 		default:
 			continue
 		}
@@ -1226,8 +1301,60 @@ func (p *metalPlan) detectFusedSDPA(
 			continue
 		}
 
+		// Check if Q or K^T is produced by a single-consumer scalar Mul/Div pre-scaling
+		// (e.g. PyTorch SDPA exports Mul(Q, scale^0.5) and Mul(K^T, scale^0.5)).
+		// Absorb those into info.scale so we skip both Mul dispatches AND expose any
+		// underlying K Transpose([0,2,3,1] / [0,1,3,2] / [0,2,1]) to zero-cost bypass/rewrite.
+		var preSkipSteps []int
+		unwrapPreScale := func(valIdx int) (unwrapped int, factor float32, skipIdx int) {
+			skipIdx = -1
+			factor = 1.0
+			unwrapped = valIdx
+			if !isInternal1(valIdx) {
+				return unwrapped, factor, skipIdx
+			}
+			prod, ok := producerByVal[valIdx]
+			if !ok || p.stepNeedsFloat32[prod.Index] != p.stepNeedsFloat32[sMM1.Index] {
+				return unwrapped, factor, skipIdx
+			}
+			if prod.Operator == "Mul" && len(prod.Inputs) == 2 && len(prod.Outputs) == 1 {
+				if c, okC := p.scalarFloat32Constants[prod.Inputs[1]]; okC && c != 0 && !math.IsNaN(float64(c)) && !math.IsInf(float64(c), 0) {
+					return prod.Inputs[0], c, prod.Index
+				}
+				if c, okC := p.scalarFloat32Constants[prod.Inputs[0]]; okC && c != 0 && !math.IsNaN(float64(c)) && !math.IsInf(float64(c), 0) {
+					return prod.Inputs[1], c, prod.Index
+				}
+			} else if prod.Operator == "Div" && len(prod.Inputs) == 2 && len(prod.Outputs) == 1 {
+				if c, okC := p.scalarFloat32Constants[prod.Inputs[1]]; okC && c != 0 && !math.IsNaN(float64(c)) && !math.IsInf(float64(c), 0) {
+					return prod.Inputs[0], 1.0 / c, prod.Index
+				}
+			}
+			return unwrapped, factor, skipIdx
+		}
+
+		origQIdx, origKtIdx := qIdx, ktIdx
+		if qInfo.ShapeKnown && kInfo.ShapeKnown && vInfo.ShapeKnown &&
+			len(qInfo.Dimensions) == rank && len(kInfo.Dimensions) == rank &&
+			sdpaStaticDimsReadyForPreScale(qInfo, vInfo, rank) {
+			if rawQ, fq, skQ := unwrapPreScale(qIdx); skQ >= 0 {
+				if rawQInfo := values[rawQ].Info; rawQInfo.ShapeKnown && len(rawQInfo.Dimensions) == rank {
+					qInfo = rawQInfo
+					scale *= fq
+					preSkipSteps = append(preSkipSteps, skQ)
+				}
+			}
+			if rawKt, fk, skK := unwrapPreScale(ktIdx); skK >= 0 {
+				if rawKtInfo := values[rawKt].Info; rawKtInfo.ShapeKnown && len(rawKtInfo.Dimensions) == rank {
+					ktIdx = rawKt
+					kInfo = rawKtInfo
+					scale *= fk
+					preSkipSteps = append(preSkipSteps, skK)
+				}
+			}
+		}
+
 		// Check if ktIdx is produced by a single-consumer Transpose we can optimize.
-		kIndex := ktIdx
+		kIndex := origKtIdx
 		kNeedsTrans := true
 		if trStep, hasTr := producerByVal[ktIdx]; hasTr && trStep.Operator == "Transpose" && trStep.PermutationSet && len(trStep.Inputs) == 1 && isInternal1(ktIdx) {
 			rawKInfo := values[trStep.Inputs[0]].Info
@@ -1258,24 +1385,68 @@ func (p *metalPlan) detectFusedSDPA(
 			}
 		}
 
+		// Optional post-SDPA single-consumer Transpose([0,2,1,3]) or Transpose([2,0,1,3]) (B==1)
+		// fused directly into ScaledDotProductAttentionTransposeOut!
+		finalStepIdx := sMM2.Index
+		transposeOut := false
+		transposeOutPerm2013 := false
+		if rank == 4 && isInternal1(sMM2.Outputs[0]) {
+			postTr := consumersByVal[sMM2.Outputs[0]][0]
+			if postTr.Operator == "Transpose" && postTr.PermutationSet && len(postTr.Inputs) == 1 &&
+				postTr.Inputs[0] == sMM2.Outputs[0] && len(postTr.Outputs) == 1 && postTr.Outputs[0] >= 0 &&
+				p.stepNeedsFloat32[postTr.Index] == p.stepNeedsFloat32[sMM1.Index] {
+				if slices.Equal(postTr.Permutation, []int64{0, 2, 1, 3}) {
+					transposeOut = true
+					skipSteps = append(skipSteps, sMM2.Index)
+					finalStepIdx = postTr.Index
+				} else if slices.Equal(postTr.Permutation, []int64{2, 0, 1, 3}) &&
+					qInfo.ShapeKnown && len(qInfo.Dimensions) == 4 &&
+					qInfo.Dimensions[0].Kind == graph.FixedDimension && qInfo.Dimensions[0].Value == 1 {
+					transposeOut = true
+					transposeOutPerm2013 = true
+					skipSteps = append(skipSteps, sMM2.Index)
+					finalStepIdx = postTr.Index
+				}
+			}
+		}
+
 		p.fusedSDPA[sMM1.Index] = fusedSDPAInfo{
-			mm1StepIndex: sMM1.Index,
-			mm2StepIndex: sMM2.Index,
-			rank:         rank,
-			qIndex:       qIdx,
-			kIndex:       kIndex,
-			kNeedsTrans:  kNeedsTrans,
-			maskSteps:    maskSteps,
-			reshapeSteps: reshapeSteps,
-			vIndex:       vIdx,
-			scale:        scale,
+			mm1StepIndex:         sMM1.Index,
+			mm2StepIndex:         sMM2.Index,
+			finalStepIndex:       finalStepIdx,
+			rank:                 rank,
+			qIndex:               origQIdx,
+			kIndex:               kIndex,
+			kNeedsTrans:          kNeedsTrans,
+			transposeOut:         transposeOut,
+			transposeOutPerm2013: transposeOutPerm2013,
+			maskSteps:            maskSteps,
+			reshapeSteps:         reshapeSteps,
+			vIndex:               vIdx,
+			scale:                scale,
+		}
+		for _, sk := range preSkipSteps {
+			p.fusedSDPAPreSkip[sk] = sMM1.Index
 		}
 		for _, sk := range skipSteps {
 			p.fusedSDPASkip[sk] = sMM1.Index
 		}
 
-		p.fusedSDPAFinal[sMM2.Index] = sMM1.Index
+		p.fusedSDPAFinal[finalStepIdx] = sMM1.Index
 	}
+}
+
+func sdpaStaticDimsReadyForPreScale(qInfo, vInfo graph.ValueInfo, rank int) bool {
+	if !qInfo.ShapeKnown || !vInfo.ShapeKnown || len(qInfo.Dimensions) != rank || len(vInfo.Dimensions) != rank {
+		return false
+	}
+	dimAxis := rank - 1
+	hd := qInfo.Dimensions[dimAxis]
+	vd := vInfo.Dimensions[dimAxis]
+	if hd.Kind != graph.FixedDimension || vd.Kind != graph.FixedDimension {
+		return false
+	}
+	return hd.Value > 0 && hd.Value <= 128 && vd.Value > 0 && vd.Value <= 128
 }
 
 func (m *metalEvaluation) tryFusedLNChFirstStart(e *evaluation, step operators.Step, info fusedLNChFirstInfo) (handled bool, err error) {
@@ -2004,6 +2175,71 @@ func (m *metalEvaluation) finishFusedSDPA(e *evaluation, step operators.Step, mm
 	}
 
 	return m.publishGPUValue(e, step.Outputs[0], dst, dstRoot, outShape)
+}
+
+func (m *metalEvaluation) runFusedSDPATransposeOut(e *evaluation, mm1StepIdx int, info fusedSDPAInfo) (err error) {
+	held := m.fusedSDPAHeld[mm1StepIdx]
+	delete(m.fusedSDPAHeld, mm1StepIdx)
+	defer m.releaseFusedSDPAHeld(held)
+
+	vType, vShape := m.valueMeta(e, info.vIndex)
+	_, ok := sdpaOutputShape(4, held.qShape, held.kShape, vShape)
+	if vType != Float32 || !ok {
+		return fmt.Errorf("invalid Metal SDPA V shape %v", vShape)
+	}
+	var outShape []int64
+	if info.transposeOutPerm2013 && held.qShape[0] == 1 {
+		outShape = []int64{held.qShape[2], 1, held.qShape[1], vShape[3]}
+	} else {
+		outShape = []int64{held.qShape[0], held.qShape[2], held.qShape[1], vShape[3]}
+	}
+	if err = m.validateAndReserve(e, outShape); err != nil {
+		return err
+	}
+
+	var (
+		v        *gpu.Tensor
+		vTmpRoot *gpu.Tensor
+		dst      *gpu.Tensor
+		dstRoot  *gpu.Tensor
+	)
+	if v, err = m.ensureDeviceInput(e, info.vIndex); err != nil {
+		return err
+	}
+	if v, vTmpRoot, err = m.ensureDType(v, held.target); err != nil {
+		return err
+	}
+	defer m.releaseBuffer(vTmpRoot)
+	if dst, dstRoot, err = m.acquireBufferForDType(held.target, outShape); err != nil {
+		return fmt.Errorf("allocate Metal SDPA TransposeOut destination: %w", err)
+	}
+	if err = m.ensureScope(); err != nil {
+		m.releaseBuffer(dstRoot)
+		return err
+	}
+
+	dstIn := dst
+	if info.transposeOutPerm2013 && held.qShape[0] == 1 {
+		view, viewErr := m.scopeView(dst, []int64{1, held.qShape[2], held.qShape[1], vShape[3]})
+		if viewErr != nil {
+			m.releaseBuffer(dstRoot)
+			return fmt.Errorf("create Metal SDPA TransposeOut 4D view: %w", viewErr)
+		}
+		dstIn = view
+	}
+	if err = m.scope.ScaledDotProductAttentionTransposeOut(held.q, held.k, v, held.mask, dstIn, info.scale); err != nil {
+		m.releaseBuffer(dstRoot)
+		return fmt.Errorf("encode Metal ScaledDotProductAttentionTransposeOut: %w", err)
+	}
+	if m.fusedSDPAOut == nil {
+		m.fusedSDPAOut = make(map[int]fusedLNResult, len(m.plan.fusedSDPA))
+	}
+	m.fusedSDPAOut[mm1StepIdx] = fusedLNResult{
+		tensor: dst,
+		root:   dstRoot,
+		shape:  outShape,
+	}
+	return nil
 }
 
 func (m *metalEvaluation) releaseFusedSDPAHeld(held *fusedSDPAHeld) {

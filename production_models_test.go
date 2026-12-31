@@ -231,11 +231,10 @@ func TestProductionMiniLMEncoderMetal(t *testing.T) {
 			}
 
 			// After ONNX-08 constant folding (3 nodes), partial Shape-15 folding,
-			// Phase B fused SDPA (collapsing 4 attention ops into 1), v0.20.0 fused
-			// Linear + AddLayerNorm (collapsing 7 ops), and shape-only subgraph
-			// memoization (dropping 3 pure shape fallbacks on repeat runs),
-			// Total: 31 DeviceOps, 0 HostFallbackOps, 1 ScopeSubmits (100% GPU-resident).
-			if stats.DeviceOps != 31 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 || stats.ActivationBuffers == 0 {
+			// Phase B fused SDPA + v0.21.0 SDPA TransposeOut (collapsing attention + trailing Transpose),
+			// v0.20.0 fused Linear + AddLayerNorm, and shape-only subgraph memoization,
+			// Total: 24 DeviceOps, 0 HostFallbackOps, 1 ScopeSubmits (100% GPU-resident).
+			if stats.DeviceOps != 24 || stats.HostFallbackOps != 0 || stats.ScopeSubmits != 1 || stats.ActivationBuffers == 0 {
 				t.Fatalf("unexpected MiniLMEncoder Metal stats (%s): %+v", prec.name, stats)
 			}
 		})

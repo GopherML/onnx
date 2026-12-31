@@ -240,3 +240,71 @@ func TestVulkanPlanDETRBenchmarkParity(t *testing.T) {
 		}
 	}
 }
+
+func TestVulkanPlanYOLOv8nBenchmark(t *testing.T) {
+	if os.Getenv("GOPHERML_BENCH_WORKERS") != "1" {
+		t.Skip("set GOPHERML_BENCH_WORKERS=1 to run YOLOv8n Vulkan benchmark")
+	}
+	modelPath := ".benchmarks/gauntlet2/models/yolov8n.onnx"
+	if _, err := os.Stat(modelPath); err != nil {
+		t.Skipf("yolov8n model not present: %v", err)
+	}
+	ctx := context.Background()
+	inVals := make([]float32, 1*3*640*640)
+	for i := range inVals {
+		inVals[i] = float32(i%255) / 255.0
+	}
+	inT, err := NewFloat32([]int64{1, 3, 640, 640}, inVals)
+	if err != nil {
+		t.Fatalf("NewFloat32: %v", err)
+	}
+	inputs := map[string]*Tensor{"images": inT}
+
+	for _, tc := range []struct {
+		name string
+		wp   WeightPrecision
+		ap   ActivationPrecision
+	}{
+		{"FP32", WeightFloat32, ActivationFloat32},
+		{"W16A32", WeightFloat16, ActivationFloat32},
+		{"FP16", WeightFloat16, ActivationFloat16},
+	} {
+		opts := Options{}.WithLargeModelLimits()
+		opts.Execution = ExecutionOptions{Device: DeviceVulkan, WeightPrecision: tc.wp, ActivationPrecision: tc.ap}
+		m, err := LoadFile(ctx, modelPath, opts)
+		if errors.Is(err, ErrUnavailable) {
+			t.Skipf("Vulkan unavailable: %v", err)
+		}
+		if err != nil {
+			t.Fatalf("load yolov8n %s: %v", tc.name, err)
+		}
+		sess, err := m.NewSession()
+		if err != nil {
+			_ = m.Close()
+			t.Fatalf("session yolov8n %s: %v", tc.name, err)
+		}
+		for range 5 {
+			if _, err := sess.Run(ctx, inputs, RunOptions{}); err != nil {
+				_ = sess.Close()
+				_ = m.Close()
+				t.Fatalf("warmup yolov8n %s: %v", tc.name, err)
+			}
+		}
+		stats, _ := sess.GPUStats()
+		times := make([]time.Duration, 20)
+		for i := range times {
+			t0 := time.Now()
+			if _, err := sess.Run(ctx, inputs, RunOptions{}); err != nil {
+				_ = sess.Close()
+				_ = m.Close()
+				t.Fatalf("run yolov8n %s: %v", tc.name, err)
+			}
+			times[i] = time.Since(t0)
+		}
+		sort.Slice(times, func(i, j int) bool { return times[i] < times[j] })
+		t.Logf("BENCH_YOLOV8N mode=%s w=1 p50=%v DeviceOps=%d ScopeSubmits=%d HostFallbackOps=%d",
+			tc.name, times[len(times)/2], stats.DeviceOps, stats.ScopeSubmits, stats.HostFallbackOps)
+		_ = sess.Close()
+		_ = m.Close()
+	}
+}
